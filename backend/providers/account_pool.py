@@ -1,0 +1,135 @@
+"""Multi-account pool: picks the active account, switches on rate limit / auth errors."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from .. import db
+from .base import ChatGPTProvider
+
+
+def kind_for(provider: str) -> str | None:
+    return {"api": "api", "web": "web", "gemini": "gemini"}.get(provider)
+
+
+def list_accounts(kind: str | None = None) -> list[dict]:
+    if kind:
+        return db.q("SELECT * FROM accounts WHERE kind=? ORDER BY priority, id", (kind,))
+    return db.q("SELECT * FROM accounts ORDER BY kind, priority, id")
+
+
+def _available(a: dict) -> bool:
+    if not a["enabled"] or a["status"] in ("auth_error", "bot_check"):
+        return False
+    cu = a.get("cooldown_until")
+    return not cu or datetime.fromisoformat(cu) <= datetime.now()
+
+
+def pick(provider: str, prefer_id: int | None = None, exclude: set[int] | None = None,
+         only: int | None = None, allowed: set[int] | None = None) -> dict | None:
+    """Active (prefer) account if available, else next available by priority & LRU."""
+    kind = kind_for(provider)
+    if not kind:
+        return None
+    excl = exclude or set()
+    accts = [
+        a for a in list_accounts(kind)
+        if _available(a)
+        and a["id"] not in excl
+        and (only is None or a["id"] == only)
+        and (not allowed or a["id"] in allowed)
+    ]
+    if not accts:
+        return None
+    if prefer_id:
+        has_logged_in = any(a.get("logged_in") for a in accts)
+        for a in accts:
+            if a["id"] == prefer_id and (kind != "web" or not has_logged_in or a.get("logged_in")):
+                return a
+    accts.sort(key=lambda a: (0 if (kind != "web" or a.get("logged_in")) else 1, a["priority"], a.get("last_used") or "", a["id"]))
+    return accts[0]
+
+
+def next_wake(provider: str, only: int | None = None, allowed: set[int] | None = None) -> datetime | None:
+    """Earliest time an account comes back from cooldown (None = none will)."""
+    times = [
+        datetime.fromisoformat(a["cooldown_until"])
+        for a in list_accounts(kind_for(provider) or "")
+        if a["enabled"] and a["status"] not in ("auth_error", "bot_check") and a.get("cooldown_until")
+        and (only is None or a["id"] == only)
+        and (not allowed or a["id"] in allowed)
+    ]
+    return min(times) if times else None
+
+
+import re
+
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def parse_retry_after_sec(text: str) -> int | None:
+    """Extract wait duration in seconds from API/ChatGPT English or Persian rate-limit messages."""
+    if not text:
+        return None
+    t = text.translate(_FA_DIGITS).lower()
+    # e.g. "2 hours 15 minutes", "1h 30m", "45 minutes", "90 seconds", "30s", "۲ ساعت و ۱۵ دقیقه"
+    h = re.search(r"(\d+)\s*(?:hours?|hrs?|h\b|ساعت)", t)
+    m = re.search(r"(\d+)\s*(?:minutes?|mins?|m\b|دقیقه)", t)
+    s = re.search(r"(\d+)\s*(?:seconds?|secs?|s\b|ثانیه)", t)
+    total = (int(h.group(1)) * 3600 if h else 0) + (int(m.group(1)) * 60 if m else 0) + (int(s.group(1)) if s else 0)
+    if total > 0:
+        return total
+    # e.g. "after 3:45 PM" or "at 14:30"
+    tm = re.search(r"(?:after|at|until)\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t)
+    if tm:
+        hr, mn, ap = int(tm.group(1)), int(tm.group(2)), tm.group(3)
+        if ap == "pm" and hr < 12:
+            hr += 12
+        elif ap == "am" and hr == 12:
+            hr = 0
+        if 0 <= hr <= 23 and 0 <= mn <= 59:
+            now_dt = datetime.now()
+            target = now_dt.replace(hour=hr, minute=mn, second=0, microsecond=0)
+            if target <= now_dt:
+                target += timedelta(days=1)
+            return max(60, int((target - now_dt).total_seconds()))
+    return None
+
+
+
+def mark_rate_limited(acct_id: int, minutes: int, err: str, retry_after_sec: int | None = None) -> datetime:
+    sec = retry_after_sec if (retry_after_sec and retry_after_sec > 0) else parse_retry_after_sec(err)
+    delta = timedelta(seconds=sec) if sec else timedelta(minutes=minutes)
+    until_dt = datetime.now() + delta
+    db.ex("UPDATE accounts SET status='limited', limited_at=?, cooldown_until=?, last_error=? WHERE id=?",
+          (db.now(), until_dt.isoformat(timespec="seconds"), err[:500], acct_id))
+    return until_dt
+
+
+def mark_auth_error(acct_id: int, err: str) -> None:
+    db.ex("UPDATE accounts SET status='auth_error', logged_in=0, last_error=? WHERE id=?", (err[:500], acct_id))
+
+
+def mark_bot_check(acct_id: int, err: str) -> None:
+    db.ex("UPDATE accounts SET status='bot_check', last_error=? WHERE id=?", (err[:500], acct_id))
+
+
+def mark_ok(acct_id: int, email: str | None = None) -> None:
+    db.ex("UPDATE accounts SET session_images=0, limited_at=NULL WHERE id=? AND status='limited'", (acct_id,))
+    db.ex("UPDATE accounts SET status='ok', logged_in=1, cooldown_until=NULL, last_error=NULL WHERE id=?", (acct_id,))
+    clean_email = (email or "").strip()
+    if clean_email:
+        db.ex("UPDATE accounts SET email=? WHERE id=?", (clean_email, acct_id))
+
+
+def make_provider(provider: str, account: dict | None, settings: dict) -> ChatGPTProvider:
+    if provider == "api":
+        from .api_provider import OpenAIAPIProvider
+        return OpenAIAPIProvider(account, settings)
+    if provider == "gemini":
+        from .gemini_provider import GeminiAPIProvider
+        return GeminiAPIProvider(account, settings)
+    if provider == "web":
+        from .web_provider import WebProvider
+        return WebProvider(account, settings)
+    from .mock_provider import MockProvider
+    return MockProvider(account, settings)

@@ -1,0 +1,528 @@
+"""Generation queue: parallel workers (one per account), pause/resume, retries,
+account leasing + failover and automatic resume after rate limits."""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Awaitable, Callable
+
+from .. import db, skill_loader
+from ..config import PLACEHOLDER
+from ..providers import account_pool as pool
+from ..providers.base import AuthError, BotCheckError, ChatGPTProvider, ProviderError, RateLimitError
+from . import storage
+from .prompt import build_image_prompt
+
+
+class QueuePaused(Exception):
+    pass
+
+
+class NoAccount(Exception):
+    pass
+
+
+def _pool_name(prov_name: str) -> str:
+    # Mock provider reuses API accounts (so failover can be tested offline).
+    return "api" if prov_name == "mock" else prov_name
+
+
+class QueueRunner:
+    def __init__(self):
+        self.state = "idle"          # idle | running | paused | waiting
+        self.message = ""
+        self.wake_at: str | None = None
+        self.blocked_account_id: int | None = None
+        self.blocked_account_name: str | None = None
+        self.workers: dict[int, dict] = {}      # worker idx -> current job info
+        self._busy: set[int] = set()            # leased account ids
+        self._resume = asyncio.Event()
+        self._resume.set()
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._worker_tasks: dict[int, asyncio.Task] = {}
+        self._providers: dict[tuple, ChatGPTProvider] = {}
+        self.log: list[str] = []
+
+    # ---- control -----------------------------------------------------------
+    def start(self):
+        if not self._task or self._task.done():
+            self._task = asyncio.create_task(self._supervisor())
+
+    def kick(self):
+        self._wake.set()
+
+    def pause(self, msg: str = "متوقف شده توسط کاربر"):
+        self._resume.clear()
+        self.state, self.message, self.wake_at = "paused", msg, None
+        self._log(msg)
+
+    def resume(self):
+        self.message = ""
+        self.wake_at = None
+        self.blocked_account_id = None
+        self.blocked_account_name = None
+        self.state = "running"
+        self._resume.set()
+        self.kick()
+
+    @property
+    def paused(self) -> bool:
+        return not self._resume.is_set()
+
+    @property
+    def current(self) -> dict | None:
+        return next(iter(self.workers.values()), None)
+
+    def _log(self, m: str):
+        self.log.append(f"{datetime.now():%H:%M:%S} {m}")
+        self.log = self.log[-200:]
+
+    def is_account_busy(self, account_id: int) -> bool:
+        return account_id in self._busy
+
+    async def reset_provider(self, account_id: int):
+        for key, p in list(self._providers.items()):
+            if key[1] == account_id:
+                try:
+                    await p.close()
+                except Exception:
+                    pass
+                self._providers.pop(key, None)
+
+    async def reset_providers(self):
+        for p in list(self._providers.values()):
+            try:
+                await p.close()
+            except Exception:
+                pass
+        self._providers.clear()
+
+    def desired_workers(self) -> int:
+        s = db.get_settings()
+        n = int(s.get("parallel_workers") or 0)
+        if n <= 0:
+            if not s.get("auto_switch_account", True):
+                return 1
+            active_providers = {_pool_name(s["provider"])}
+            for p in db.list_projects():
+                if p.get("image_provider"):
+                    active_providers.add(_pool_name(p["image_provider"]))
+            accts = [
+                a for a in pool.list_accounts()
+                if a["kind"] in active_providers
+                and a["enabled"]
+                and a["status"] not in ("auth_error", "bot_check")
+                and (a["kind"] != "web" or a.get("logged_in"))
+            ]
+            n = len(accts)
+        return max(1, n)
+
+    def status(self) -> dict:
+        counts = {r["state"]: r["n"] for r in db.q("SELECT state, COUNT(*) n FROM jobs GROUP BY state")}
+        return {"state": self.state, "message": self.message, "wake_at": self.wake_at,
+                "blocked_account_id": self.blocked_account_id, "blocked_account_name": self.blocked_account_name,
+                "current": self.current, "workers": list(self.workers.values()),
+                "parallel": self.desired_workers(), "busy_accounts": sorted(self._busy),
+                "counts": counts, "log": self.log[-50:]}
+
+    # ---- failover core -----------------------------------------------------
+    async def _wait_for_cooldown(self, pname: str, kind: str, settings: dict, only: int | None = None,
+                                 allowed: set[int] | None = None):
+        wake = pool.next_wake(pname, only=only, allowed=allowed)
+        if wake is None:
+            raise NoAccount("هیچ اکانت فعالی برای این حالت یا پروژه وجود ندارد. از تنظیمات اکانت اضافه یا فعال کنید.")
+        if not settings.get("auto_resume_after_limit", True):
+            self.pause(f"همه اکانت‌ها به محدودیت خورده‌اند (رفع محدودیت: {wake:%H:%M}).")
+            raise QueuePaused()
+        self.state = "waiting"
+        self.wake_at = wake.isoformat(timespec="seconds")
+        msg = f"همه اکانت‌ها به محدودیت خورده‌اند؛ ادامه خودکار ساعت {wake:%H:%M}"
+        if self.message != msg:
+            self.message = msg
+            self._log(msg)
+        while datetime.now() < wake:
+            if self.paused:
+                self.wake_at = None
+                raise QueuePaused()
+            # User manually enabled/reset an account -> continue immediately.
+            if pool.pick(pname, only=only, allowed=allowed):
+                break
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=min(5, max(0.2, (wake - datetime.now()).total_seconds())))
+                self._wake.clear()
+            except asyncio.TimeoutError:
+                pass
+        if self.state == "waiting":
+            self.state, self.message, self.wake_at = "running", "", None
+            self._log("تایم محدودیت تمام شد؛ ادامه خودکار صف...")
+
+    async def run_with_failover(self, op: Callable[[ChatGPTProvider], Awaitable], lease: bool = True,
+                                on_account: Callable[[dict | None], None] | None = None,
+                                allowed: set[int] | None = None,
+                                settings_override: dict | None = None,
+                                provider_override: str | None = None):
+        """Run op on an available account. With lease=True the account is reserved
+        for this call so parallel workers never share one ChatGPT/Gemini account."""
+        while True:
+            settings = db.get_settings()
+            if settings_override:
+                settings.update(settings_override)
+            prov_name = (provider_override or settings["provider"])
+            pname = _pool_name(prov_name)
+            kind = pool.kind_for(pname) or "api"
+            if self.paused:
+                raise QueuePaused()
+            prefer = settings.get(f"active_account_{kind}")
+            if allowed and prefer not in allowed:
+                prefer = None
+            only = None if settings.get("auto_switch_account", True) else prefer
+            acct = None
+            if prov_name == "mock" and not pool.list_accounts("api"):
+                acct = None
+            else:
+                exclude = self._busy if lease else set()
+                acct = pool.pick(pname, prefer, exclude=exclude, only=only, allowed=allowed)
+                if acct is None:
+                    if pool.pick(pname, prefer, only=only, allowed=allowed):   # free accounts exist but busy
+                        await asyncio.sleep(1)
+                        continue
+                    await self._wait_for_cooldown(pname, kind, settings, only=only, allowed=allowed)
+                    continue
+            aid = acct["id"] if acct else None
+            if lease and aid is not None:
+                self._busy.add(aid)
+            if on_account:
+                on_account(acct)
+            key = (prov_name, aid)
+            try:
+                prov = self._providers.get(key)
+                if prov is None:
+                    prov = pool.make_provider(prov_name, acct, settings)
+                    self._providers[key] = prov
+                else:
+                    prov.settings = settings
+                result = await op(prov)
+                if acct:
+                    pool.mark_ok(aid)
+                return result, acct
+            except RateLimitError as e:
+                if not acct:
+                    raise ProviderError(str(e))
+                until = pool.mark_rate_limited(aid, int(settings.get("cooldown_minutes", 30)), str(e), e.retry_after_sec)
+                sess_cnt = int(acct.get("session_images") or 0)
+                self._log(f"محدودیت در اکانت «{acct['name']}» تا {until:%H:%M} (تصاویر ساخته‌شده در این دوره: {sess_cnt})")
+                if not settings.get("auto_switch_account", True) and not settings.get("auto_resume_after_limit", True):
+                    self.pause(f"اکانت «{acct['name']}» به محدودیت خورد. اکانت دیگری انتخاب کنید و ادامه دهید.")
+                    raise QueuePaused()
+                if settings.get("auto_switch_account", True) and prefer == aid:
+                    db.set_settings({f"active_account_{kind}": None})
+                continue
+            except AuthError as e:
+                if not acct:
+                    raise
+                pool.mark_auth_error(aid, str(e))
+                self._log(f"خطای ورود در اکانت «{acct['name']}»: {e}")
+                p = self._providers.pop(key, None)
+                if p:
+                    try:
+                        await p.close()
+                    except Exception:
+                        pass
+                continue
+            except BotCheckError as e:
+                if acct:
+                    pool.mark_bot_check(aid, str(e))
+                    self._log(f"تأیید انسانی (CAPTCHA) در اکانت «{acct['name']}»")
+                    p = self._providers.pop(key, None)
+                    if p:
+                        try:
+                            await p.close()
+                        except Exception:
+                            pass
+                    if settings.get("auto_switch_account", True) and pool.pick(pname, only=only, allowed=allowed) is not None:
+                        self._log(f"سوییچ خودکار به اکانت دیگر پس از CAPTCHA در «{acct['name']}»...")
+                        continue
+                self.blocked_account_id = aid
+                self.blocked_account_name = acct["name"] if acct else None
+                self.pause(f"{e}" + (f" (اکانت «{acct['name']}»)" if acct else ""))
+                raise QueuePaused()
+            except ProviderError:
+                if prov_name == "web" and acct:
+                    p = self._providers.pop(key, None)
+                    if p:
+                        try:
+                            await p.close()
+                        except Exception:
+                            pass
+                raise
+            finally:
+                if lease and aid is not None:
+                    self._busy.discard(aid)
+
+    # ---- workers -----------------------------------------------------------
+    async def _supervisor(self):
+        while True:
+            try:
+                n = self.desired_workers()
+                for i in range(n):
+                    t = self._worker_tasks.get(i)
+                    if t is None or t.done():
+                        self._worker_tasks[i] = asyncio.create_task(self._worker(i))
+                if not self.workers and not self.paused and self.state != "waiting":
+                    if not db.one("SELECT id FROM jobs WHERE state IN ('queued','running') LIMIT 1"):
+                        self.state = "idle"
+            except Exception:
+                self._log("خطای داخلی: " + traceback.format_exc(limit=2))
+            await asyncio.sleep(2)
+
+    def _claim(self, idx: int = 0) -> dict | None:
+        s = db.get_settings()
+        with db._lock:
+            # Select the earliest queued job for EVERY active project so a large backlog
+            # in one project can never starve other projects regardless of queue size.
+            candidates = db.q(
+                "SELECT j.*, e.project_id FROM jobs j "
+                "JOIN images i ON i.id=j.image_id JOIN plans p ON p.id=i.plan_id "
+                "JOIN episodes e ON e.id=p.episode_id "
+                "WHERE j.id IN ("
+                "  SELECT MIN(j2.id) FROM jobs j2 "
+                "  JOIN images i2 ON i2.id=j2.image_id JOIN plans p2 ON p2.id=i2.plan_id "
+                "  JOIN episodes e2 ON e2.id=p2.episode_id "
+                "  WHERE j2.state='queued' AND e2.status NOT IN ('stopped','draft') "
+                "  GROUP BY e2.project_id"
+                ") "
+                "ORDER BY j.id"
+            )
+            if not candidates:
+                return None
+            if s["provider"] == "mock" and not pool.list_accounts("api"):
+                if idx != 0:
+                    return None
+                job = candidates[0]
+                db.ex("UPDATE jobs SET state='running' WHERE id=?", (job["id"],))
+                return job
+
+            proj_cache: dict[int, tuple[set[int] | None, str]] = {}
+            chosen = None
+            for job in candidates:
+                pid = int(job.get("project_id") or 1)
+                if pid not in proj_cache:
+                    proj = db.get_project(pid)
+                    aa = proj.get("allowed_accounts") if proj else []
+                    eff_prov = _pool_name((proj.get("image_provider") if proj else None) or s["provider"])
+                    proj_cache[pid] = (set(aa) if aa else None, eff_prov)
+                allowed, eff_prov = proj_cache[pid]
+                if pool.pick(eff_prov, exclude=self._busy, allowed=allowed) is not None:
+                    chosen = job
+                    break
+            if chosen is None and idx == 0:
+                chosen = candidates[0]
+            if chosen:
+                db.ex("UPDATE jobs SET state='running' WHERE id=?", (chosen["id"],))
+            return chosen
+
+    async def _worker(self, idx: int):
+        while True:
+            try:
+                if idx >= self.desired_workers():
+                    return
+                await self._resume.wait()
+                job = self._claim(idx)
+                if not job:
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=2)
+                    except asyncio.TimeoutError:
+                        pass
+                    if idx == 0:
+                        self._wake.clear()
+                    continue
+                if self.state in ("idle",):
+                    self.state = "running"
+                await self._process(job, idx)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._log("خطای داخلی: " + traceback.format_exc(limit=2))
+                await asyncio.sleep(1)
+
+    async def _process(self, job: dict, idx: int = 0):
+        img = db.one("SELECT * FROM images WHERE id=?", (job["image_id"],))
+        if not img:
+            db.ex("DELETE FROM jobs WHERE id=?", (job["id"],))
+            return
+        plan = db.one("SELECT * FROM plans WHERE id=?", (img["plan_id"],))
+        ep = db.one("SELECT * FROM episodes WHERE id=?", (plan["episode_id"],))
+        proj = db.get_project(int(ep.get("project_id") or 1))
+        pid = proj["id"] if proj else 1
+        allowed = set(proj["allowed_accounts"]) if (proj and proj.get("allowed_accounts")) else None
+        settings = db.get_settings()
+        if proj:
+            settings["crop_16_9"] = bool(proj["crop_16_9"])
+        db.ex("UPDATE images SET status='running', updated_at=? WHERE id=?", (db.now(), img["id"]))
+        db.ex("UPDATE plans SET status='running' WHERE id=?", (plan["id"],))
+        db.ex("UPDATE episodes SET status='running' WHERE id=? AND status!='running'", (ep["id"],))
+        info = {"worker": idx + 1, "episode": ep["name"], "episode_id": ep["id"],
+                "project_id": pid, "project_name": proj["name"] if proj else "",
+                "plan": plan["number"], "image": img["idx"], "account": None}
+        self.workers[idx] = info
+
+        def on_acct(a):
+            info["account"] = a["name"] if a else None
+
+        out = storage.plan_dir(ep["folder"], plan["number"]) / f"{img['idx']}.png"
+        try:
+            # Never silently overwrite an older file that isn't tracked by this image.
+            if out.exists() and img.get("path") != str(out):
+                old = out.parent / "old"
+                old.mkdir(exist_ok=True)
+                shutil.move(str(out), old / f"{out.stem}_{datetime.now():%H%M%S}{out.suffix}")
+            subject = (plan.get("prompt_en") or "").strip() or (plan.get("frame_text") or "").strip()
+            if not subject and settings.get("free_stage_testing"):
+                subject = (plan.get("narration") or "").strip() or f"Test scene for plan {plan['number']}"
+            template = skill_loader.get_prompt(pid)
+            if (not template or PLACEHOLDER not in template) and settings.get("free_stage_testing"):
+                template = PLACEHOLDER
+            prompt = build_image_prompt(template, subject,
+                                        int(settings.get("max_rules_injected", 15)), project_id=pid)
+            refs = skill_loader.get_refs(pid)
+            override = {
+                "crop_16_9": bool(proj["crop_16_9"]) if proj else bool(settings.get("crop_16_9", True)),
+                "aspect_ratio": (proj.get("aspect_ratio") if proj else None) or "16:9",
+                "target_width": int((proj.get("width") if proj else None) or 1920),
+                "target_height": int((proj.get("height") if proj else None) or 1080),
+                "project_id": pid,
+                "project_name": (proj.get("name") if proj else None) or "",
+                "english_slug": (proj.get("english_slug") if proj else None) or "",
+                "_log_fn": self._log,
+            }
+            eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
+            _, acct = await self.run_with_failover(
+                lambda p: p.generate_image(prompt, refs, out),
+                on_account=on_acct,
+                allowed=allowed,
+                settings_override=override,
+                provider_override=eff_prov,
+            )
+            db.ex("UPDATE images SET status='done', path=?, account_id=?, error=NULL, updated_at=? WHERE id=?",
+                  (str(out), acct["id"] if acct else None, db.now(), img["id"]))
+            if acct:
+                db.ex("UPDATE accounts SET images_done=images_done+1, session_images=session_images+1, last_used=? WHERE id=?",
+                      (db.now(), acct["id"]))
+            db.ex("DELETE FROM jobs WHERE id=?", (job["id"],))
+            self._log(f"پلان {plan['number']} / تصویر {img['idx']} ساخته شد" + (f" ({acct['name']})" if acct else ""))
+        except QueuePaused:
+            db.ex("UPDATE jobs SET state='queued' WHERE id=?", (job["id"],))
+            db.ex("UPDATE images SET status='pending' WHERE id=?", (img["id"],))
+        except NoAccount as e:
+            db.ex("UPDATE jobs SET state='queued' WHERE id=?", (job["id"],))
+            db.ex("UPDATE images SET status='pending' WHERE id=?", (img["id"],))
+            self.pause(str(e))
+        except Exception as e:
+            attempts = job["attempts"] + 1
+            retry = int(settings.get("retry_count", 2))
+            msg = str(e)[:500] or e.__class__.__name__
+            if attempts <= retry:
+                db.ex("UPDATE jobs SET state='queued', attempts=?, error=? WHERE id=?", (attempts, msg, job["id"]))
+                db.ex("UPDATE images SET status='pending', error=? WHERE id=?", (msg, img["id"]))
+                self._log(f"تلاش مجدد ({attempts}/{retry}) پلان {plan['number']}: {msg}")
+                await asyncio.sleep(min(30, 3 * attempts))
+            else:
+                db.ex("UPDATE jobs SET state='failed', attempts=?, error=? WHERE id=?", (attempts, msg, job["id"]))
+                db.ex("UPDATE images SET status='failed', error=? WHERE id=?", (msg, img["id"]))
+                self._log(f"ناموفق: پلان {plan['number']} تصویر {img['idx']}: {msg}")
+        finally:
+            self.workers.pop(idx, None)
+            refresh_status(plan["id"], ep["id"])
+
+
+def refresh_status(plan_id: int, episode_id: int):
+    st = [r["status"] for r in db.q("SELECT status FROM images WHERE plan_id=?", (plan_id,))]
+    ps = "done" if st and all(s == "done" for s in st) else "failed" if "failed" in st and not any(
+        s in ("pending", "running") for s in st) else "running" if "running" in st else "pending"
+    db.ex("UPDATE plans SET status=? WHERE id=?", (ps, plan_id))
+    prev_ep = db.one("SELECT status FROM episodes WHERE id=?", (episode_id,))
+    prev_status = prev_ep["status"] if prev_ep else None
+    pst = [r["status"] for r in db.q("SELECT status FROM plans WHERE episode_id=?", (episode_id,))]
+    es = "done" if pst and all(s == "done" for s in pst) else "running" if any(
+        s in ("running", "pending") for s in pst) else "failed"
+    db.ex("UPDATE episodes SET status=? WHERE id=? AND status NOT IN ('draft','decoupaging','stopped')", (es, episode_id))
+    if prev_status != "done" and es == "done" and prev_status not in ("draft", "decoupaging", "stopped"):
+        try:
+            s = db.get_settings()
+            if s.get("premiere_auto_open"):
+                from . import premiere
+                ep = db.one("SELECT * FROM episodes WHERE id=?", (episode_id,))
+                if ep:
+                    plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (episode_id,))
+                    for p in plans:
+                        p["images"] = db.q("SELECT * FROM images WHERE plan_id=? ORDER BY idx", (p["id"],))
+                    proj = db.get_project(int(ep.get("project_id") or 1))
+                    xml_path, summary = premiere.build_premiere_xml(
+                        ep,
+                        plans,
+                        fps=int(s.get("premiere_fps") or 25),
+                        default_sec=float(s.get("premiere_default_sec") or 4.0),
+                        width=int((proj or {}).get("width") or 1920),
+                        height=int((proj or {}).get("height") or 1080),
+                        audio_path=ep.get("audio_path"),
+                        timing_mode=str(s.get("premiere_timing_mode") or "fixed"),
+                    )
+                    res = premiere.launch_premiere(
+                        xml_path,
+                        preferred_version=str(s.get("premiere_version") or "auto"),
+                        episode_name=ep["name"],
+                    )
+                    runner._log(f"پریمیر ({res['name']}) به‌صورت خودکار با {summary['plans_included']} پلان ارسال شد.")
+        except Exception as e:
+            runner._log(f"خطا در باز کردن خودکار پریمیر: {e}")
+
+
+def enqueue_episode(episode_id: int, images_per_plan: int):
+    ep = db.one("SELECT * FROM episodes WHERE id=?", (episode_id,))
+    plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number", (episode_id,))
+    storage.write_decoupage_txt(ep["folder"], ep, plans)
+    db.ex("UPDATE episodes SET status='running', error=NULL WHERE id=?", (episode_id,))
+    for p in plans:
+        storage.plan_dir(ep["folder"], p["number"]).mkdir(parents=True, exist_ok=True)
+        rows = db.q("SELECT * FROM images WHERE plan_id=?", (p["id"],))
+        existing = {r["idx"] for r in rows}
+        for i in range(1, images_per_plan + 1):
+            if i in existing:
+                continue
+            iid = db.ex("INSERT INTO images(plan_id,idx,updated_at) VALUES(?,?,?)", (p["id"], i, db.now()))
+            db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (iid, db.now()))
+        # Resume stopped / edited episodes: re-queue unfinished images without a job.
+        for r in rows:
+            if r["status"] in ("pending", "failed", "running") and not db.one(
+                    "SELECT id FROM jobs WHERE image_id=? AND state IN ('queued','running')", (r["id"],)):
+                db.ex("DELETE FROM jobs WHERE image_id=?", (r["id"],))
+                db.ex("UPDATE images SET status='pending', error=NULL WHERE id=?", (r["id"],))
+                db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (r["id"], db.now()))
+        refresh_status(p["id"], episode_id)
+
+
+def enqueue_regenerate(image_id: int):
+    img = db.one("SELECT * FROM images WHERE id=?", (image_id,))
+    if not img:
+        raise ValueError("تصویر پیدا نشد")
+    if db.one("SELECT id FROM jobs WHERE image_id=? AND state IN ('queued','running')", (image_id,)):
+        return
+    if img["path"] and Path(img["path"]).exists():
+        p = Path(img["path"])
+        old = p.parent / "old"
+        old.mkdir(exist_ok=True)
+        shutil.move(str(p), old / f"{p.stem}_v{img['version']}{p.suffix}")
+    db.ex("UPDATE images SET status='pending', review='pending', path=NULL, error=NULL, version=version+1, updated_at=? WHERE id=?",
+          (db.now(), image_id))
+    db.ex("DELETE FROM jobs WHERE image_id=?", (image_id,))
+    db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (image_id, db.now()))
+    plan = db.one("SELECT episode_id FROM plans WHERE id=?", (img["plan_id"],))
+    db.ex("UPDATE plans SET status='pending' WHERE id=?", (img["plan_id"],))
+    db.ex("UPDATE episodes SET status='running' WHERE id=?", (plan["episode_id"],))
+
+
+runner = QueueRunner()

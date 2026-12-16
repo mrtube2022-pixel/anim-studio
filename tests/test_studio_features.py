@@ -1,0 +1,592 @@
+import asyncio
+import io
+import json
+import struct
+import tempfile
+import unittest
+import wave
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from backend import app as app_mod
+from backend import config, db, imaging, skill_loader
+from backend.pipeline import decoupage, premiere, storage, video_gen
+from backend.pipeline.queue import QueueRunner
+from backend.providers import account_pool as pool
+from backend.providers.web_provider import WebProvider, _ProjectMentionFallback
+
+
+def _png_bytes(w: int = 160, h: int = 160, color=(40, 120, 180)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _wav_bytes(duration_sec: float = 12.0, sample_rate: int = 8000) -> bytes:
+    nframes = int(duration_sec * sample_rate)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * nframes)
+    return buf.getvalue()
+
+
+class NewStudioFeaturesTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._root = Path(self._tmp.name)
+        self._orig_db_path = db.DB_PATH
+        self._orig_refs_dir = skill_loader.REFS_DIR
+        self._orig_cfg_refs = config.REFS_DIR
+        self._orig_profiles_dir = config.PROFILES_DIR
+        self._orig_app_profiles = app_mod.PROFILES_DIR
+        if db._conn is not None:
+            db._conn.close()
+            db._conn = None
+        db.DB_PATH = self._root / "test_features.db"
+        refs_dir = self._root / "refs"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        skill_loader.REFS_DIR = refs_dir
+        config.REFS_DIR = refs_dir
+        profs = self._root / "profiles"
+        profs.mkdir(parents=True, exist_ok=True)
+        config.PROFILES_DIR = profs
+        app_mod.PROFILES_DIR = profs
+        db.conn()
+        out_dir = str(self._root / "output")
+        db.set_settings({"output_dir": out_dir})
+        db.ex("UPDATE projects SET output_dir=? WHERE id=1", (out_dir,))
+
+    def tearDown(self):
+        if db._conn is not None:
+            db._conn.close()
+            db._conn = None
+        db.DB_PATH = self._orig_db_path
+        skill_loader.REFS_DIR = self._orig_refs_dir
+        config.REFS_DIR = self._orig_cfg_refs
+        config.PROFILES_DIR = self._orig_profiles_dir
+        app_mod.PROFILES_DIR = self._orig_app_profiles
+        self._tmp.cleanup()
+
+    def test_unlimited_auto_concurrency_starvation_cross_provider_and_chrome_badge(self):
+        client = TestClient(app_mod.app)
+        db.set_settings({"provider": "web", "parallel_workers": 0, "auto_switch_account": True})
+
+        # Add 7 logged-in web accounts + 2 unlogged web accounts
+        for i in range(7):
+            db.ex(
+                "INSERT INTO accounts(kind,name,email,enabled,status,logged_in,source) VALUES('web',?,?,1,'ok',1,'chrome')",
+                (f"Web{i+1}", f"web{i+1}@gmail.com"),
+            )
+        for i in range(2):
+            db.ex(
+                "INSERT INTO accounts(kind,name,email,enabled,status,logged_in) VALUES('web',?,?,1,'ok',0)",
+                (f"Unlogged{i+1}", f"u{i+1}@gmail.com"),
+            )
+
+        qr = QueueRunner()
+        # Unlimited auto mode: scales to all 7 logged-in accounts (not capped at 4, excludes 2 unlogged)
+        self.assertEqual(qr.desired_workers(), 7)
+
+        # Explicit high parallel_workers accepted without cap of 4
+        r_set = client.put("/api/settings", json={"parallel_workers": 10})
+        self.assertEqual(r_set.status_code, 200, r_set.text)
+        self.assertEqual(r_set.json()["parallel_workers"], 10)
+        self.assertEqual(qr.desired_workers(), 10)
+
+        # Multi-project queue starvation fix: 40 queued jobs in Project 1 (account busy) must NOT starve Project 2 at #41
+        db.set_settings({"provider": "api", "parallel_workers": 0})
+        a1 = db.ex("INSERT INTO accounts(kind,name,api_key,enabled,status) VALUES('api','A1','sk-1',1,'ok')")
+        a2 = db.ex("INSERT INTO accounts(kind,name,api_key,enabled,status) VALUES('api','A2','sk-2',1,'ok')")
+        p2 = client.post("/api/projects", json={"name": "Project Two", "allowed_accounts": [a2]}).json()
+        db.ex("UPDATE projects SET allowed_accounts=? WHERE id=1", (json.dumps([a1]),))
+
+        e1 = db.ex("INSERT INTO episodes(project_id,name,created_at,mode,status) VALUES(1,'E1',?,'direct','running')", (db.now(),))
+        pl1 = db.ex("INSERT INTO plans(episode_id,number,frame_text) VALUES(?,1,'f1')", (e1,))
+        for idx in range(1, 41):
+            im = db.ex("INSERT INTO images(plan_id,idx,status) VALUES(?,?,'pending')", (pl1, idx))
+            db.ex("INSERT INTO jobs(image_id,state,created_at) VALUES(?,'queued',?)", (im, db.now()))
+
+        e2 = db.ex("INSERT INTO episodes(project_id,name,created_at,mode,status) VALUES(?,'E2',?,'direct','running')", (p2["id"], db.now()))
+        pl2 = db.ex("INSERT INTO plans(episode_id,number,frame_text) VALUES(?,1,'f2')", (e2,))
+        im2 = db.ex("INSERT INTO images(plan_id,idx,status) VALUES(?,1,'pending')", (pl2,))
+        j2 = db.ex("INSERT INTO jobs(image_id,state,created_at) VALUES(?,'queued',?)", (im2, db.now()))
+
+        qr._busy.add(a1)  # Project 1's only account is busy
+        claimed = qr._claim(idx=1)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], j2)
+        self.assertEqual(claimed["project_id"], p2["id"])
+
+        # Chrome badge detection (explicit source='chrome' AND email fallback matching Chrome profiles)
+        db.ex("INSERT INTO accounts(kind,name,email,enabled,status,logged_in,source) VALUES('web','Legacy','chrome.user@gmail.com',1,'ok',1,'')")
+        fake_chrome = [{"dir": "Profile 1", "name": "Chrome User", "email": "chrome.user@gmail.com"}]
+        with patch("backend.providers.web_provider.list_chrome_profiles", return_value=fake_chrome):
+            accts_resp = client.get("/api/accounts").json()["accounts"]
+        by_name = {a["name"]: a for a in accts_resp}
+        self.assertTrue(by_name["Web1"]["from_chrome"])
+        self.assertTrue(by_name["Legacy"]["from_chrome"])
+        self.assertFalse(by_name["Unlogged1"]["from_chrome"])
+
+        # Cross-provider test_all tests enabled accounts across ALL kinds when kind is omitted
+        db.ex("INSERT INTO accounts(kind,name,api_key,enabled,status) VALUES('gemini','GemTest','AIzaFake123',1,'ok')")
+        tested_kinds: set[str] = set()
+
+        async def _fake_test(a, s):
+            tested_kinds.add(a["kind"])
+            return {"id": a["id"], "name": a["name"], "ok": True, "message": "ok"}
+
+        with patch("backend.app._test_one_account", side_effect=_fake_test):
+            r_all = client.post("/api/accounts/test_all")
+            self.assertEqual(r_all.status_code, 200, r_all.text)
+            self.assertEqual(tested_kinds, {"web", "api", "gemini"})
+
+    def test_dedicated_video_accounts_isolated_from_image_pool(self):
+        client = TestClient(app_mod.app)
+        db.set_settings({"provider": "web", "parallel_workers": 0})
+        before_pool = pool.list_accounts()
+
+        r_create = client.post("/api/video_accounts", json={"name": "Flow Pro", "email": "flow@gmail.com", "site_id": "flow"})
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+        va = r_create.json()
+        self.assertEqual(va["name"], "Flow Pro")
+        self.assertTrue(Path(va["profile_dir"]).is_dir())
+
+        # Completely isolated from ChatGPT image worker pool
+        self.assertEqual(len(pool.list_accounts()), len(before_pool))
+
+        # Activate & manual login launches Chrome on dedicated port >= 9750
+        r_act = client.post(f"/api/video_accounts/{va['id']}/activate")
+        self.assertEqual(r_act.status_code, 200)
+        self.assertEqual(r_act.json()["active_id"], va["id"])
+
+        with patch("backend.providers.web_provider._cdp_alive", new=AsyncMock(return_value=False)), \
+             patch("backend.providers.web_provider.ensure_browser_running", new=AsyncMock(return_value=9751)) as mock_ensure:
+            r_login = client.post(f"/api/video_accounts/{va['id']}/login", json={"site_id": "seedance"})
+            self.assertEqual(r_login.status_code, 200, r_login.text)
+            body = r_login.json()
+            self.assertEqual(body["profile_name"], "Flow Pro")
+            self.assertEqual(body["url"], "https://dreamina.capcut.com/")
+            called_acct = mock_ensure.call_args.args[0]
+            self.assertGreaterEqual(called_acct["cdp_port"], 9750)
+
+        # Delete clears active_id cleanly
+        r_del = client.delete(f"/api/video_accounts/{va['id']}")
+        self.assertEqual(r_del.status_code, 200)
+        self.assertIsNone(client.get("/api/video_accounts").json()["active_id"])
+
+    def test_chatgpt_project_ref_naming_hash_reuse_and_fallback(self):
+        client = TestClient(app_mod.app)
+        p = client.post("/api/projects", json={"name": "تاریخ مستطاب"}).json()
+        pid = p["id"]
+        self.assertTrue(p["english_slug"].isascii())
+        self.assertTrue(len(p["english_slug"]) > 0)
+
+        # Edit English slug explicitly
+        p2 = client.put(f"/api/projects/{pid}", json={"english_slug": "History Show"}).json()
+        self.assertEqual(p2["english_slug"], "history_show")
+
+        # Upload 1 ref -> single file named `history_show.png`
+        r1 = client.post(f"/api/assets/ref/1?project_id={pid}", files={"file": ("char1.png", _png_bytes(64, 64, (10, 20, 30)), "image/png")})
+        self.assertEqual(r1.status_code, 200)
+        staged1, names1, hash1 = skill_loader.prepare_named_refs(pid)
+        self.assertEqual(names1, ["history_show.png"])
+        self.assertTrue(staged1[0].is_file())
+
+        # Upload 2nd ref -> numbered `history_show_1.png`, `history_show_2.png` and hash changes
+        r2 = client.post(f"/api/assets/ref/2?project_id={pid}", files={"file": ("char2.jpg", _png_bytes(64, 64, (90, 80, 70)), "image/jpeg")})
+        self.assertEqual(r2.status_code, 200)
+        staged2, names2, hash2 = skill_loader.prepare_named_refs(pid)
+        self.assertEqual(names2, ["history_show_1.png", "history_show_2.jpg"])
+        self.assertNotEqual(hash1, hash2)
+        # Re-running without changes yields identical hash
+        _, _, hash2_again = skill_loader.prepare_named_refs(pid)
+        self.assertEqual(hash2, hash2_again)
+
+        # Test WebProvider reuse & fallback logic
+        aid = db.ex("INSERT INTO accounts(kind,name,enabled,status,logged_in) VALUES('web','ProjAcct',1,'ok',1)")
+        acct = db.one("SELECT * FROM accounts WHERE id=?", (aid,))
+        logs: list[str] = []
+        prov = WebProvider(acct, {
+            "web_use_chatgpt_projects": True,
+            "project_id": pid,
+            "project_name": "تاریخ مستطاب",
+            "english_slug": "history_show",
+            "crop_16_9": True,
+            "_log_fn": logs.append,
+        })
+
+        fake_page = MagicMock()
+        fake_page.locator.return_value.count = AsyncMock(return_value=0)
+        fake_page.wait_for_timeout = AsyncMock()
+        out1 = self._root / "out1.png"
+        out2 = self._root / "out2.png"
+        out3 = self._root / "out3.png"
+        valid_png = _png_bytes(160, 90)
+
+        import itertools
+        fake_clock = itertools.count(100, 5)
+        out4 = self._root / "out4.png"
+
+        with patch.object(prov, "_new_chat", new=AsyncMock(return_value=fake_page)), \
+             patch.object(prov, "_safe_close_page", new=AsyncMock()), \
+             patch.object(prov, "_check_blockers", new=AsyncMock()), \
+             patch.object(prov, "_open_or_create_chatgpt_project", new=AsyncMock(return_value="https://chatgpt.com/g/g-p-123/project")) as mock_open_proj, \
+             patch.object(prov, "_upload_project_files", new=AsyncMock()) as mock_up_files, \
+             patch.object(prov, "_send_with_mentions", new=AsyncMock()) as mock_mentions, \
+             patch.object(prov, "_send", new=AsyncMock()) as mock_direct_send, \
+             patch.object(prov, "_find_generated_image", new=AsyncMock(return_value={"src": "blob:img1", "width": 160, "height": 90})), \
+             patch.object(prov, "_fetch", new=AsyncMock(return_value=valid_png)), \
+             patch("backend.providers.web_provider.time.time", side_effect=lambda: next(fake_clock)):
+            # Call 1: uploads refs once into ChatGPT Project and mentions via @
+            asyncio.run(prov.generate_image("draw hero", skill_loader.get_refs(pid), out1))
+            self.assertEqual(mock_up_files.await_count, 1)
+            self.assertEqual(mock_mentions.await_count, 1)
+            self.assertEqual(mock_direct_send.await_count, 0)
+
+            # Call 2: refs unchanged -> skips _upload_project_files, reuses existing project URL + @ mentions!
+            asyncio.run(prov.generate_image("draw hero 2", skill_loader.get_refs(pid), out2))
+            self.assertEqual(mock_up_files.await_count, 1)  # still 1! no re-upload!
+            self.assertEqual(mock_mentions.await_count, 2)
+            self.assertEqual(mock_open_proj.call_args.kwargs["existing_url"], "https://chatgpt.com/g/g-p-123/project")
+
+            # Call 3: modify ref 1 -> hash changes -> re-uploads updated refs once!
+            client.post(f"/api/assets/ref/1?project_id={pid}", files={"file": ("char1_new.png", _png_bytes(64, 64, (200, 10, 10)), "image/png")})
+            asyncio.run(prov.generate_image("draw hero 3", skill_loader.get_refs(pid), out3))
+            self.assertEqual(mock_up_files.await_count, 2)
+            self.assertEqual(mock_mentions.await_count, 3)
+
+            # Call 4: fallback when @ mentions unavailable -> falls back seamlessly to direct _send with logging
+            mock_mentions.side_effect = _ProjectMentionFallback("mentions unavailable")
+            asyncio.run(prov.generate_image("draw hero 4", skill_loader.get_refs(pid), out4))
+            self.assertEqual(mock_direct_send.await_count, 1)
+            self.assertTrue(any("بازگشت خودکار به آپلود مستقیم" in m for m in logs))
+
+    def test_project_dimensions_mid_project_change_and_premiere_resolution(self):
+        client = TestClient(app_mod.app)
+        p = client.post("/api/projects", json={"name": "Reels Project", "aspect_ratio": "9:16"}).json()
+        self.assertEqual(p["aspect_ratio"], "9:16")
+        self.assertEqual(p["width"], 1080)
+        self.assertEqual(p["height"], 1920)
+
+        # Custom dimensions
+        p_cust = client.put(f"/api/projects/{p['id']}", json={"aspect_ratio": "custom", "width": 1200, "height": 900}).json()
+        self.assertEqual(p_cust["aspect_ratio"], "custom")
+        self.assertEqual(p_cust["width"], 1200)
+        self.assertEqual(p_cust["height"], 900)
+
+        # finalize_image crops to target portrait ratio 9:16
+        out_portrait = self._root / "portrait.png"
+        imaging.finalize_image(_png_bytes(1000, 1000), out_portrait, crop_16_9=True, target_width=1080, target_height=1920)
+        with Image.open(out_portrait) as im:
+            self.assertAlmostEqual(im.width / im.height, 9 / 16, delta=0.02)
+
+        # Provider size/ratio mapping
+        self.assertEqual(imaging.openai_image_size_for(1080, 1920), "1024x1536")
+        self.assertEqual(imaging.openai_image_size_for(1080, 1080), "1024x1024")
+        self.assertEqual(imaging.gemini_aspect_ratio_for("9:16", 1080, 1920), "9:16")
+
+        # Existing image NOT re-cropped when project switches mid-project, while Premiere XML uses new sequence resolution
+        client.put(f"/api/projects/{p['id']}", json={"aspect_ratio": "16:9"})
+        ep_dir = self._root / "output" / "dim_ep"
+        old_img = ep_dir / "Plan_01" / "1.png"
+        old_img.parent.mkdir(parents=True, exist_ok=True)
+        old_img.write_bytes(_png_bytes(320, 180))
+        eid = db.ex("INSERT INTO episodes(project_id,name,created_at,folder,mode,status) VALUES(?,'DimEp',?,?,'direct','done')", (p["id"], db.now(), str(ep_dir)))
+        pl = db.ex("INSERT INTO plans(episode_id,number,frame_text,status) VALUES(?,1,'scene','done')", (eid,))
+        db.ex("INSERT INTO images(plan_id,idx,path,status,review,version) VALUES(?,1,?,'done','approved',1)", (pl, str(old_img)))
+
+        # Switch project mid-project to 9:16
+        client.put(f"/api/projects/{p['id']}", json={"aspect_ratio": "9:16"})
+        with Image.open(old_img) as im:
+            self.assertEqual((im.width, im.height), (320, 180))  # untouched!
+
+        xml_resp = client.get(f"/api/episodes/{eid}/premiere/xml")
+        self.assertEqual(xml_resp.status_code, 200, xml_resp.text)
+        root = ET.fromstring(xml_resp.text)
+        sc = root.find(".//sequence/media/video/format/samplecharacteristics")
+        self.assertEqual(sc.findtext("width"), "1080")
+        self.assertEqual(sc.findtext("height"), "1920")
+
+    def test_decoupage_audio_upload_auto_duration_retime_stream_and_premiere(self):
+        client = TestClient(app_mod.app)
+        ep = client.post("/api/episodes", json={
+            "name": "AudioEp",
+            "mode": "direct",
+            "text": "پلان ۱: سلام دنیا این جمله اول است.\nپلان ۲: این هم جمله دوم برای تست زمان‌بندی است.",
+            "project_id": 1,
+        }).json()
+        eid = ep["id"]
+
+        # Upload a 12-second WAV file
+        wav_data = _wav_bytes(duration_sec=12.0)
+        r_up = client.post(
+            f"/api/episodes/{eid}/audio",
+            files={"file": ("voice.wav", wav_data, "audio/wav")},
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        updated = r_up.json()
+        self.assertAlmostEqual(updated["audio_sec"], 12.0, delta=0.1)
+        self.assertTrue(updated["audio_url"].startswith(f"/api/episodes/{eid}/audio"))
+        self.assertEqual(updated["plans"][0]["start_sec"], 0.0)
+        self.assertAlmostEqual(updated["plans"][-1]["end_sec"], 12.0, delta=0.1)
+
+        # Stream audio file back
+        r_stream = client.get(f"/api/episodes/{eid}/audio")
+        self.assertEqual(r_stream.status_code, 200)
+        self.assertEqual(r_stream.headers["content-type"], "audio/wav")
+
+        # Put a still image so Premiere XML can be generated and confirm Track A1 carries audio automatically
+        p1_id = updated["plans"][0]["id"]
+        img_p = Path(updated["folder"]) / "Plan_01" / "1.png"
+        img_p.parent.mkdir(parents=True, exist_ok=True)
+        img_p.write_bytes(_png_bytes(160, 90))
+        db.ex("INSERT INTO images(plan_id,idx,path,status,review,version) VALUES(?,1,?,'done','approved',1)", (p1_id, str(img_p)))
+        r_xml = client.get(f"/api/episodes/{eid}/premiere/xml")
+        self.assertEqual(r_xml.status_code, 200, r_xml.text)
+        self.assertIn("narration.wav", r_xml.text)
+
+    def test_smart_directing_history_analysis_and_auto_grow_toggle(self):
+        client = TestClient(app_mod.app)
+        db.set_settings({"provider": "mock"})
+
+        # Create previous episode + image review feedback in project 1
+        prev_ep = client.post("/api/episodes", json={
+            "name": "PrevEp",
+            "mode": "direct",
+            "text": "پلان ۱: صحنه قبلی با شوخی چای داغ",
+            "project_id": 1,
+        }).json()
+        prev_plan_id = prev_ep["plans"][0]["id"]
+        prev_img = db.ex("INSERT INTO images(plan_id,idx,status,review,comment) VALUES(?,1,'done','rejected','کاراکتر خیلی کوچک بود')", (prev_plan_id,))
+        self.assertGreater(prev_img, 0)
+
+        # Verify smart prompt injects past episode decoupage & review feedback
+        sys_p, _ = decoupage.build_auto_prompt("متن جدید برای تست", 10, project_id=1, directing_style="smart")
+        self.assertIn("PrevEp", sys_p)
+        self.assertIn("کاراکتر خیلی کوچک بود", sys_p)
+
+        # Smart auto-decoupage with style_auto_grow=True updates style_playbook and stores smart_analysis
+        client.put("/api/projects/1/style", json={"style_playbook": "", "style_auto_grow": True})
+        ep_smart = client.post("/api/episodes", json={
+            "name": "SmartEp1",
+            "mode": "narration",
+            "text": "این یک متن جذاب است. مخاطب باید غافلگیر شود.",
+            "project_id": 1,
+            "directing_style": "smart",
+        }).json()
+        self.assertEqual(ep_smart["directing_style"], "smart")
+        an = json.loads(ep_smart["smart_analysis"])
+        self.assertIn("author_goal", an)
+        self.assertIn("audience_impact", an)
+        pb_after = client.get("/api/projects/1/style").json()["style_playbook"]
+        self.assertTrue(len(pb_after) > 20)
+
+        # Turn OFF style_auto_grow -> playbook must NOT be overwritten on next smart decoupage
+        client.put("/api/projects/1/style", json={"style_playbook": "FIXED_PLAYBOOK", "style_auto_grow": False})
+        client.post("/api/episodes", json={
+            "name": "SmartEp2",
+            "mode": "narration",
+            "text": "جمله اول تست. جمله دوم تست.",
+            "project_id": 1,
+            "directing_style": "smart",
+        })
+        self.assertEqual(client.get("/api/projects/1/style").json()["style_playbook"], "FIXED_PLAYBOOK")
+
+    def test_free_stage_testing_mode_off_by_default_and_end_to_end_when_enabled(self):
+        client = TestClient(app_mod.app)
+        # OFF by default
+        s0 = client.get("/api/settings").json()
+        self.assertFalse(s0["free_stage_testing"])
+        r_blocked = client.post("/api/episodes/quick_test", json={"project_id": 1, "target_stage": 3})
+        self.assertEqual(r_blocked.status_code, 400)
+
+        # Enable free_stage_testing
+        client.put("/api/settings", json={"free_stage_testing": True, "provider": "mock", "video_api_provider": "mock"})
+
+        # Quick-test episode creation without narration text
+        r_qt = client.post("/api/episodes/quick_test", json={"project_id": 1, "target_stage": 3})
+        self.assertEqual(r_qt.status_code, 200, r_qt.text)
+        ep = r_qt.json()
+        eid = ep["id"]
+        pid = ep["plans"][0]["id"]
+
+        # Remove fixed prompt for project 1 -> Stage 3 start still succeeds in free_stage_testing mode!
+        db.ex("UPDATE assets SET active=0 WHERE kind='prompt' AND project_id=1")
+        r_start = client.post(f"/api/episodes/{eid}/start", json={"images_per_plan": 1})
+        self.assertEqual(r_start.status_code, 200, r_start.text)
+
+        # Stage 5 prompt-only video test (no ref image) works cleanly
+        db.ex("DELETE FROM images WHERE plan_id=?", (pid,))
+        r_vid = client.post(f"/api/plans/{pid}/videos/generate", json={"prompt": "Prompt only test video"})
+        self.assertEqual(r_vid.status_code, 200, r_vid.text)
+        self.assertEqual(r_vid.json()["video"]["status"], "done")
+
+        # Direct test image upload for Stage 4/5 testing
+        r_img = client.post(f"/api/plans/{pid}/images/upload", files={"file": ("direct.png", _png_bytes(160, 90), "image/png")})
+        self.assertEqual(r_img.status_code, 200, r_img.text)
+        self.assertEqual(len(r_img.json()["episode"]["plans"][0]["images"]), 1)
+
+        # Stage 4 Premiere XML succeeds immediately using the directly uploaded test image
+        r_xml = client.get(f"/api/episodes/{eid}/premiere/xml")
+        self.assertEqual(r_xml.status_code, 200, r_xml.text)
+
+        # Free-stage testing allows Stage 1/2 actions on a 'done' episode WITHOUT resetting status
+        db.ex("UPDATE episodes SET status='done' WHERE id=?", (eid,))
+        r_st = client.post(f"/api/episodes/{eid}/stage", json={"stage": "decoupage"})
+        self.assertEqual(r_st.status_code, 200, r_st.text)
+        self.assertEqual(r_st.json()["status"], "done")
+
+        r_gp = client.post(f"/api/episodes/{eid}/generate_prompts", json={"directing_style": "smart"})
+        self.assertEqual(r_gp.status_code, 200, r_gp.text)
+        self.assertEqual(r_gp.json()["status"], "done")
+
+        r_rd = client.post(f"/api/episodes/{eid}/redecoupage", json={"directing_style": "balanced"})
+        self.assertEqual(r_rd.status_code, 200, r_rd.text)
+        self.assertEqual(r_rd.json()["status"], "done")
+
+        # Turn free_stage_testing back OFF -> Stage 1/2 mutations on 'done' episode are blocked again
+        client.put("/api/settings", json={"free_stage_testing": False})
+        self.assertEqual(client.post(f"/api/episodes/{eid}/stage", json={"stage": "decoupage"}).status_code, 400)
+        self.assertEqual(client.post(f"/api/episodes/{eid}/generate_prompts", json={}).status_code, 400)
+        self.assertEqual(client.post(f"/api/episodes/{eid}/redecoupage", json={}).status_code, 400)
+
+    def test_dimension_consistency_chatgpt_recreate_audio_parsers_and_chrome_matching(self):
+        client = TestClient(app_mod.app)
+
+        # 1. Dimension resolution & partial update consistency
+        self.assertEqual(imaging.resolve_dimensions("9:16", 1920, 1080), ("9:16", 1080, 1920))
+        self.assertEqual(imaging.resolve_dimensions("16:9", 1280, 720), ("16:9", 1280, 720))
+        p = client.post("/api/projects", json={"name": "DimCheck", "aspect_ratio": "16:9"}).json()
+        p_upd = client.put(f"/api/projects/{p['id']}", json={"width": 1200, "height": 900}).json()
+        self.assertEqual(p_upd["aspect_ratio"], "custom")
+        self.assertEqual((p_upd["width"], p_upd["height"]), (1200, 900))
+
+        # Portrait project auto-selects 9:16 aspect ratio in Stage 5 video generation
+        client.put(f"/api/projects/{p['id']}", json={"aspect_ratio": "9:16"})
+        client.put("/api/settings", json={"video_api_provider": "gemini", "video_aspect_ratio": "16:9"})
+        ep_dir = self._root / "output" / "portrait_vid_ep"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        eid = db.ex("INSERT INTO episodes(project_id,name,created_at,folder,mode,status) VALUES(?,'PortVid',?,?,'direct','done')", (p["id"], db.now(), str(ep_dir)))
+        pl_id = db.ex("INSERT INTO plans(episode_id,number,frame_text,prompt_en,status) VALUES(?,1,'صحنه','Vertical hero shot','done')", (eid,))
+        with patch("backend.pipeline.video_gen._resolve_gemini_video_key", return_value="AIzaTestKey1234567890123456"), \
+             patch("backend.pipeline.video_gen._generate_via_gemini", new=AsyncMock(return_value=video_gen.MOCK_MP4_BYTES)) as mock_gem_vid:
+            rv = client.post(f"/api/plans/{pl_id}/videos/generate", json={})
+            self.assertEqual(rv.status_code, 200, rv.text)
+            self.assertEqual(mock_gem_vid.call_args.kwargs["aspect_ratio"], "9:16")
+
+        # 2. ChatGPT Project sync: if saved project URL was deleted and recreated, refs ARE re-uploaded & DB URL updated
+        client.post(f"/api/assets/ref/1?project_id={p['id']}", files={"file": ("r1.png", _png_bytes(64, 64, (5, 5, 5)), "image/png")})
+        aid = db.ex("INSERT INTO accounts(kind,name,enabled,status,logged_in) VALUES('web','RecreateAcct',1,'ok',1)")
+        acct = db.one("SELECT * FROM accounts WHERE id=?", (aid,))
+        staged, names, rhash = skill_loader.prepare_named_refs(p["id"])
+        db.ex(
+            "INSERT INTO chatgpt_project_sync(account_id,project_id,chatgpt_project_url,chatgpt_project_name,refs_hash,ref_filenames,supported,last_synced_at) "
+            "VALUES(?,?,?,?,?,?,1,?)",
+            (aid, p["id"], "https://chatgpt.com/g/g-p-deleted/project", "DimCheck", rhash, json.dumps(names), db.now()),
+        )
+        prov = WebProvider(acct, {
+            "web_use_chatgpt_projects": True,
+            "project_id": p["id"],
+            "project_name": "DimCheck",
+            "english_slug": p["english_slug"],
+            "aspect_ratio": "custom",
+            "target_width": 1200,
+            "target_height": 900,
+        })
+        fake_page = MagicMock()
+        fake_page.locator.return_value.count = AsyncMock(return_value=0)
+        fake_page.wait_for_timeout = AsyncMock()
+        import itertools
+        fake_clock = itertools.count(500, 5)
+        with patch.object(prov, "_new_chat", new=AsyncMock(return_value=fake_page)), \
+             patch.object(prov, "_safe_close_page", new=AsyncMock()), \
+             patch.object(prov, "_check_blockers", new=AsyncMock()), \
+             patch.object(prov, "_open_or_create_chatgpt_project", new=AsyncMock(return_value="https://chatgpt.com/g/g-p-fresh/project")), \
+             patch.object(prov, "_upload_project_files", new=AsyncMock()) as mock_reup, \
+             patch.object(prov, "_send_with_mentions", new=AsyncMock()) as mock_ment, \
+             patch.object(prov, "_find_generated_image", new=AsyncMock(return_value={"src": "blob:x", "width": 160, "height": 120})), \
+             patch.object(prov, "_fetch", new=AsyncMock(return_value=_png_bytes(160, 120))), \
+             patch("backend.providers.web_provider.time.time", side_effect=lambda: next(fake_clock)):
+            asyncio.run(prov.generate_image("hero", skill_loader.get_refs(p["id"]), self._root / "recreated.png"))
+            self.assertEqual(mock_reup.await_count, 1)
+            sent_prompt = mock_ment.call_args.args[1]
+            self.assertIn("[Image Aspect Ratio: 1200x900]", sent_prompt)
+            self.assertNotIn("custom", sent_prompt)
+        sync_row = db.one("SELECT chatgpt_project_url FROM chatgpt_project_sync WHERE account_id=? AND project_id=?", (aid, p["id"]))
+        self.assertEqual(sync_row["chatgpt_project_url"], "https://chatgpt.com/g/g-p-fresh/project")
+
+        # 3. Pure-Python audio duration parsers: MP3 (Xing + CBR/ID3v1), FLAC, M4A, OGG (with trailing -1 granule)
+        # MP3 Xing VBR: MPEG1 Layer3 44100Hz stereo (side_info=32), 100 frames => 100*1152/44100 = 2.61s
+        mp3_hdr = bytes([0xFF, 0xFB, 0x90, 0x00])  # MPEG1, Layer3, 128kbps, 44100Hz, stereo
+        xing_frame = mp3_hdr + (b"\x00" * 32) + b"Xing" + struct.pack(">II", 0x01, 100) + (b"\x00" * 64)
+        self.assertAlmostEqual(storage._mp3_duration_sec(xing_frame), 2.61, delta=0.05)
+
+        # MP3 CBR 128kbps = 16000 bytes/sec => 80000 bytes = 5.0s (+ 128-byte ID3v1 tag stripped)
+        cbr_bytes = mp3_hdr + (b"\x00" * (80000 - 4)) + b"TAG" + (b"\x00" * 125)
+        self.assertAlmostEqual(storage._mp3_duration_sec(cbr_bytes), 5.0, delta=0.05)
+
+        # FLAC: 44100Hz, 441000 samples => 10.0s
+        packed_flac = (44100 << 44) | 441000
+        flac_bytes = b"fLaC" + bytes([0x80, 0x00, 0x00, 0x22]) + (b"\x00" * 10) + struct.pack(">Q", packed_flac) + (b"\x00" * 16)
+        self.assertAlmostEqual(storage._flac_duration_sec(flac_bytes), 10.0, delta=0.01)
+
+        # M4A (MP4 mvhd v0): timescale=1000, duration=15500 => 15.5s
+        mvhd_v0 = b"\x00\x00\x00\x20mvhd" + bytes([0, 0, 0, 0]) + struct.pack(">IIII", 0, 0, 1000, 15500) + (b"\x00" * 8)
+        self.assertAlmostEqual(storage._mp4_duration_sec(mvhd_v0), 15.5, delta=0.01)
+
+        # OGG Opus (48000Hz) with valid page at 240000 granule (5.0s) followed by a -1 granule page
+        ogg_p1 = b"OggS" + bytes([0, 2]) + struct.pack("<q", 0) + (b"\x00" * 14) + b"OpusHead" + (b"\x00" * 20)
+        ogg_p2 = b"OggS" + bytes([0, 0]) + struct.pack("<q", 240000) + (b"\x00" * 20)
+        ogg_p3 = b"OggS" + bytes([0, 4]) + struct.pack("<q", -1) + (b"\x00" * 20)
+        self.assertAlmostEqual(storage._ogg_duration_sec(ogg_p1 + ogg_p2 + ogg_p3), 5.0, delta=0.01)
+
+        # 4. Chrome badge does NOT falsely tag unrelated manual account sharing a generic profile display name
+        db.ex("INSERT INTO accounts(kind,name,email,enabled,status,logged_in,source) VALUES('web','Work','manual@other.com',1,'ok',1,'')")
+        fake_chrome = [{"dir": "Profile 2", "name": "Work", "email": "chrome.work@gmail.com"}]
+        with patch("backend.providers.web_provider.list_chrome_profiles", return_value=fake_chrome):
+            accts = {a["email"]: a for a in client.get("/api/accounts").json()["accounts"] if a.get("email")}
+        self.assertFalse(accts["manual@other.com"]["from_chrome"])
+
+    def test_frontend_rtl_dimension_isolation_and_select_sizing(self):
+        frontend_src = Path(__file__).resolve().parent.parent / "frontend" / "src"
+        # Every TSX file rendering W×H dimensions must isolate them LTR (dir="ltr" + unicodeBidi or \u2066...\u2069)
+        for tsx_path in sorted(frontend_src.rglob("*.tsx")):
+            text = tsx_path.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for idx, line in enumerate(lines):
+                if "×" not in line:
+                    continue
+                # Skip standalone multiplication separator between width/height numeric inputs
+                if ">×<" in line:
+                    continue
+                if "title=" in line:
+                    self.assertIn("\\u2066", line, f"Unisolated dimension tooltip in {tsx_path.name}:{idx+1}")
+                    self.assertIn("\\u2069", line, f"Unclosed LRI isolate in {tsx_path.name}:{idx+1}")
+                else:
+                    ctx = "\n".join(lines[max(0, idx - 4) : idx + 2])
+                    self.assertIn('dir=', ctx, f"Missing dir='ltr' near {tsx_path.name}:{idx+1}")
+                    self.assertIn('"ltr"', ctx, f"Missing LTR direction near {tsx_path.name}:{idx+1}")
+                    self.assertIn("unicodeBidi", ctx, f"Missing unicodeBidi isolate near {tsx_path.name}:{idx+1}")
+
+        # Accounts concurrency dropdown must auto-size and use concise unlimited label
+        settings_tsx = (frontend_src / "components" / "SettingsModal.tsx").read_text(encoding="utf-8")
+        self.assertIn("هم‌زمانی: خودکار (نامحدود)", settings_tsx)
+        self.assertNotIn("width: 255", settings_tsx)
+
+        # Premiere controls bar inline selects must override global select { width: 100% }
+        gallery_tsx = (frontend_src / "components" / "Gallery.tsx").read_text(encoding="utf-8")
+        self.assertIn('value={resolvedPremSelectValue}', gallery_tsx)
+        self.assertIn('value={premTimingMode}', gallery_tsx)
+        prem_block = gallery_tsx.split("premiere-controls-bar", 1)[1].split("premFps", 1)[0]
+        self.assertGreaterEqual(prem_block.count('width: "auto"'), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+{
+  "new_chat_url": "https://chatgpt.com/",
+  "temporary_chat_url": "https://chatgpt.com/?temporary-chat=true",
+  "prompt_box": "#prompt-textarea, div.ProseMirror[contenteditable='true'], textarea[name='prompt-textarea']",
+  "file_input": "input[type=file]",
+  "file_input_image": "input[type=file][accept*='image']",
+  "attach_button": "[data-testid=composer-plus-btn], button[aria-label='Add files and more'], button[aria-label*='Attach'], button[aria-label*='Add photos'], button[aria-label*='Upload']",
+  "send_button": "[data-testid=send-button], #composer-submit-button, button[aria-label='Send'], button[aria-label*='Send'], button[aria-label*='ارسال']",
+  "stop_button": "[data-testid=stop-button], button[aria-label*='Stop'], button[aria-label*='توقف']",
+  "login_button": "[data-testid=login-button], button:has-text('Log in'), a[href*='/auth/login']",
+  "user_message": "[data-user-message-bubble='true'], [data-content-search-unit-key$=':user'], [data-message-author-role=user]",
+  "assistant_message": "[data-markdown-text-style='assistant-message'], [data-dil-response], [data-content-search-unit-key$=':assistant'], [data-message-author-role=assistant]",
+  "generated_image": "[data-content-search-unit-key$=':assistant'] img, [data-dil-response] img, [data-message-author-role=assistant] img, img[alt*='Generated image'], img[alt*='تصویر تولید']",
+  "alert_containers": "[role='alert'], [data-testid*='toast'], [class*='toast'], [role='status']",
+  "bot_check_markers": ["Just a moment", "Verify you are human", "unusual activity"],
+  "bot_check_frames": ["iframe[src*='challenges.cloudflare.com']", "iframe[src*='arkoselabs']"],
+  "rate_limit_markers": [
+    "You've hit the", "you've reached", "hit the plus plan limit", "hit the free plan limit",
+    "image generation limit", "limit for creating images", "too many requests",
+    "try again later", "try again in", "try again after", "reached our limit",
+    "rate limit", "wait until", "محدودیت", "سقف تولید", "به حد مجاز", "بعداً دوباره"
+  ],
+  "projects_new_button": "button:has-text('New project'), [data-testid*='new-project'], a:has-text('New project'), button[aria-label*='New project']",
+  "projects_modal_input": "[role='dialog'] input[type='text'], [role='dialog'] input:not([type='hidden']):not([type='file'])",
+  "projects_modal_submit": "[role='dialog'] button:has-text('Create project'), [role='dialog'] button:has-text('Create'), [role='dialog'] button[type='submit']",
+  "project_files_button": "button:has-text('Project files'), button:has-text('Add files'), button:has-text('Files'), [data-testid*='project-files']",
+  "project_files_input": "[role='dialog'] input[type='file'], input[type='file']",
+  "mention_popover_items": "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], [data-testid*='mention'] button, [data-testid*='typeahead'] [role='option']"
+}

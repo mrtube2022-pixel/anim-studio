@@ -1,0 +1,1494 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Clapperboard,
+  Clock,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Music,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Settings as SettingsIcon,
+  Sparkles,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  Upload,
+  Video,
+  X,
+  ZoomIn,
+} from "lucide-react";
+import {
+  Account,
+  api,
+  Episode,
+  Plan,
+  PlanImage,
+  PlanVideo,
+  PremiereBridgeStatus,
+  PremiereInstall,
+  Project,
+  QueueStatus,
+  Settings,
+  VideoAccount,
+} from "../api";
+import { readAudioFileDuration } from "../audioMeta";
+import { textRange } from "../textRange";
+import { VideoProviderLogo, VideoSiteLogo } from "./ProviderIcons";
+import type { SettingsTab } from "./SettingsModal";
+
+interface Props {
+  episode: Episode;
+  project?: Project | null;
+  queue: QueueStatus | null;
+  countdown: string | null;
+  imagesPerPlan?: number;
+  settings?: Settings | null;
+  accounts?: Account[];
+  freeStageTesting?: boolean;
+  focusStage?: 3 | 4 | 5 | null;
+  onSettingsChange?: (s: Settings) => void;
+  onOpenSettings?: (tab: SettingsTab) => void;
+  onEpisodeChange: (ep: Episode) => void;
+  onRefresh: () => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+async function convertBlobToPng(blob: Blob): Promise<Blob> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("img_load_failed"));
+      el.src = url;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("canvas_ctx_failed");
+    ctx.drawImage(img, 0, 0);
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((out) => (out ? resolve(out) : reject(new Error("to_blob_failed"))), "image/png");
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function ImageCard({
+  img,
+  planNum,
+  aspectStyle,
+  onZoom,
+  onRefresh,
+  onNotify,
+}: {
+  img: PlanImage;
+  planNum: number;
+  aspectStyle?: string;
+  onZoom: (url: string, caption: string) => void;
+  onRefresh: () => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}) {
+  const [comment, setComment] = useState(img.comment || "");
+  const [busy, setBusy] = useState(false);
+
+  async function submitReview(review: "approved" | "rejected") {
+    setBusy(true);
+    try {
+      const next = img.review === review && comment === (img.comment || "") ? "pending" : review;
+      await api.reviewImage(img.id, next, comment);
+      onRefresh();
+      if (comment.trim() && next !== "pending") {
+        onNotify(next === "approved" ? "تایید شد و به فهرست بایدها اضافه گردید." : "رد شد و به فهرست نبایدها اضافه گردید.");
+      }
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function regen() {
+    setBusy(true);
+    try {
+      await api.regenerateImage(img.id);
+      onRefresh();
+      onNotify(`تصویر ${img.idx} پلان ${planNum} در صف تولید مجدد قرار گرفت.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className={`img-card ${img.review}`}>
+      <div
+        className="img-frame"
+        style={aspectStyle ? { aspectRatio: aspectStyle } : undefined}
+        onClick={() => img.url && onZoom(img.url, `پلان ${planNum} — تصویر ${img.idx}`)}
+        title={img.url ? "بزرگ‌نمایی" : undefined}
+      >
+        {img.status === "done" && img.url ? (
+          <>
+            <img src={img.url} alt={`پلان ${planNum} تصویر ${img.idx}`} loading="lazy" />
+            <span className="img-badge">
+              <ZoomIn size={13} /> تصویر {img.idx}
+            </span>
+          </>
+        ) : img.status === "running" ? (
+          <div className="img-placeholder">
+            <Loader2 size={22} className="spin" />
+            <span>در حال ساخت تصویر {img.idx}...</span>
+          </div>
+        ) : img.status === "failed" ? (
+          <div className="img-placeholder" style={{ color: "var(--bad)" }}>
+            <AlertCircle size={22} />
+            <span>ساخت تصویر {img.idx} ناموفق بود</span>
+            {img.error && <span className="muted" style={{ fontSize: 12 }}>{img.error.slice(0, 110)}</span>}
+          </div>
+        ) : (
+          <div className="img-placeholder">
+            <Clock size={20} />
+            <span>در صف انتظار (تصویر {img.idx})</span>
+          </div>
+        )}
+      </div>
+
+      <div className="img-controls">
+        <div className="spread">
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              className={`sm ok-btn ${img.review === "approved" ? "active" : ""}`}
+              disabled={busy || img.status !== "done"}
+              onClick={() => submitReview("approved")}
+              title="تایید تصویر"
+            >
+              <ThumbsUp size={14} /> تایید
+            </button>
+            <button
+              className={`sm bad-btn ${img.review === "rejected" ? "active" : ""}`}
+              disabled={busy || img.status !== "done"}
+              onClick={() => submitReview("rejected")}
+              title="رد تصویر"
+            >
+              <ThumbsDown size={14} /> رد
+            </button>
+          </div>
+          <button
+            className="sm"
+            disabled={busy || img.status === "running"}
+            onClick={regen}
+            title="تولید مجدد این تصویر"
+          >
+            <RefreshCw size={13} /> تولید مجدد
+          </button>
+        </div>
+
+        <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+          <input
+            type="text"
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            placeholder="دلیل رد یا نکته برای یادگیری (اختیاری)..."
+            style={{ padding: "6px 10px", fontSize: 13 }}
+          />
+          {comment !== (img.comment || "") && img.review !== "pending" && (
+            <button
+              className="sm primary"
+              disabled={busy}
+              onClick={() => submitReview(img.review as "approved" | "rejected")}
+              title="ذخیره نظر"
+            >
+              <Check size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function Gallery({
+  episode,
+  project,
+  queue,
+  countdown,
+  imagesPerPlan,
+  settings,
+  freeStageTesting,
+  focusStage,
+  onSettingsChange,
+  onOpenSettings,
+  onEpisodeChange,
+  onRefresh,
+  onNotify,
+}: Props) {
+  const [zoom, setZoom] = useState<{ url: string; caption: string } | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  const projWidth = project?.width || 1920;
+  const projHeight = project?.height || 1080;
+  const aspectStyle = `${projWidth} / ${projHeight}`;
+
+  // Stage 4: Adobe Premiere Pro state
+  const [premiereInstalls, setPremiereInstalls] = useState<PremiereInstall[]>([]);
+  const [bridge, setBridge] = useState<PremiereBridgeStatus | null>(null);
+  const [premVersion, setPremVersion] = useState<string>(settings?.premiere_version || "auto");
+  const [premFps, setPremFps] = useState<number>(settings?.premiere_fps || 25);
+  const [premDefaultSec, setPremDefaultSec] = useState<number>(settings?.premiere_default_sec || 4);
+  const [premTimingMode, setPremTimingMode] = useState<"fixed" | "decoupage">(
+    settings?.premiere_timing_mode === "decoupage" ? "decoupage" : "fixed"
+  );
+  const [installingPlugin, setInstallingPlugin] = useState(false);
+  const [openingPremiere, setOpeningPremiere] = useState(false);
+  const [downloadingXml, setDownloadingXml] = useState(false);
+  const [revealingXml, setRevealingXml] = useState(false);
+  const [uploadingAudio, setUploadingAudio] = useState(false);
+
+  // Stage 5: Optional AI Video Generation state
+  const [stage5Open, setStage5Open] = useState(true);
+  const [videoWorkflowMode, setVideoWorkflowMode] = useState<"api" | "manual">("api");
+  const [selectedSiteId, setSelectedSiteId] = useState<string>(settings?.video_active_site_id || "flow");
+  const [videoAccounts, setVideoAccounts] = useState<VideoAccount[]>([]);
+  const [selectedVideoAcctId, setSelectedVideoAcctId] = useState<number | null>(settings?.video_active_account_id ?? null);
+  const [openingVideoSite, setOpeningVideoSite] = useState(false);
+  const [updatingPremiereVideos, setUpdatingPremiereVideos] = useState(false);
+  const [videoPrompts, setVideoPrompts] = useState<Record<number, string>>({});
+  const [generatingPlanId, setGeneratingPlanId] = useState<number | null>(null);
+  const [uploadingVideoPlanId, setUploadingVideoPlanId] = useState<number | null>(null);
+  const [uploadingTestImgPlanId, setUploadingTestImgPlanId] = useState<number | null>(null);
+  const [busyVideoId, setBusyVideoId] = useState<number | null>(null);
+
+  useEffect(() => {
+    api
+      .getVideoAccounts()
+      .then((r) => {
+        setVideoAccounts(r.accounts || []);
+        setSelectedVideoAcctId(r.active_id ?? null);
+      })
+      .catch(() => {});
+  }, [settings?.video_active_account_id]);
+
+  const stage4Ref = useRef<HTMLDivElement | null>(null);
+  const stage5Ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (focusStage === 4) {
+      stage4Ref.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else if (focusStage === 5) {
+      setStage5Open(true);
+      setTimeout(() => stage5Ref.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+    }
+  }, [focusStage]);
+
+  useEffect(() => {
+    let active = true;
+    const fetchInfo = () => {
+      api
+        .getPremiereInfo()
+        .then((info) => {
+          if (!active) return;
+          setPremiereInstalls(info.installations || []);
+          setBridge(info.bridge || null);
+          if (info.preferred) setPremVersion(info.preferred);
+        })
+        .catch(() => {});
+    };
+    fetchInfo();
+    const timer = setInterval(fetchInfo, 4000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (settings?.premiere_version) setPremVersion(settings.premiere_version);
+    if (settings?.premiere_fps) setPremFps(settings.premiere_fps);
+    if (settings?.premiere_default_sec) setPremDefaultSec(settings.premiere_default_sec);
+    if (settings?.premiere_timing_mode === "fixed" || settings?.premiere_timing_mode === "decoupage") {
+      setPremTimingMode(settings.premiere_timing_mode);
+    }
+    if (settings?.video_active_site_id) {
+      setSelectedSiteId(settings.video_active_site_id);
+    }
+  }, [
+    settings?.premiere_version,
+    settings?.premiere_fps,
+    settings?.premiere_default_sec,
+    settings?.premiere_timing_mode,
+    settings?.video_active_site_id,
+  ]);
+
+  const allImages = episode.plans.flatMap((p) => p.images || []);
+  const doneCount = allImages.filter((i) => i.status === "done").length;
+  const failedCount = allImages.filter((i) => i.status === "failed").length;
+  const approvedCount = allImages.filter((i) => i.review === "approved").length;
+  const totalCount = allImages.length || 1;
+  const pct = Math.round((doneCount / totalCount) * 100);
+
+  const allVideos = episode.plans.flatMap((p) => p.videos || []);
+  const doneVideosCount = allVideos.filter((v) => v.status === "done").length;
+  const plansWithVideoCount = episode.plans.filter((p) => (p.videos || []).some((v) => v.status === "done")).length;
+  const videoSites =
+    settings?.video_web_sites && settings.video_web_sites.length > 0
+      ? settings.video_web_sites
+      : [
+          { id: "flow", name: "Google Flow", url: "https://labs.google/fx/tools/flow", builtin: true },
+          { id: "seedance", name: "Seedance (Dreamina)", url: "https://dreamina.capcut.com/", builtin: true },
+        ];
+  const activeVideoSite = videoSites.find((s) => s.id === selectedSiteId) || videoSites[0];
+  const resolvedPremSelectValue =
+    premVersion === "auto"
+      ? "auto"
+      : premiereInstalls.find((i) => i.exe === premVersion)?.exe ||
+        premiereInstalls.find((i) => i.version === premVersion)?.exe ||
+        "auto";
+
+  async function togglePause() {
+    try {
+      if (queue?.state === "paused") await api.resumeQueue();
+      else await api.pauseQueue();
+      onRefresh();
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    }
+  }
+
+  async function handleEditDecoupage() {
+    setActionBusy(true);
+    try {
+      const ep = await api.editEpisode(episode.id);
+      onEpisodeChange(ep);
+      onRefresh();
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleStopEpisode() {
+    setActionBusy(true);
+    try {
+      const ep = await api.stopEpisode(episode.id);
+      onEpisodeChange(ep);
+      onRefresh();
+      onNotify("صف تولید این قسمت متوقف شد.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleResumeEpisode() {
+    setActionBusy(true);
+    try {
+      const ep = await api.startEpisode(episode.id, imagesPerPlan);
+      onEpisodeChange(ep);
+      onRefresh();
+      onNotify("تولید تصاویر این قسمت ادامه یافت.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleRetryFailed() {
+    try {
+      await api.retryFailed(episode.id);
+      onRefresh();
+      onNotify("تصاویر ناموفق دوباره در صف قرار گرفتند.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    }
+  }
+
+  async function handleOpenFolder() {
+    try {
+      const r = await api.openFolder(episode.id);
+      if (!r.ok) onNotify(`مسیر پوشه: ${r.folder}`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    }
+  }
+
+  async function savePremierePref(patch: Partial<Settings>) {
+    try {
+      const updated = await api.putSettings(patch);
+      onSettingsChange?.(updated);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    }
+  }
+
+  async function handleUploadAudio(file?: File | null) {
+    if (!file) return;
+    setUploadingAudio(true);
+    try {
+      const browserSec = await readAudioFileDuration(file);
+      const ep = await api.uploadEpisodeAudio(episode.id, file, {
+        duration_sec: browserSec,
+        auto_retime: true,
+      });
+      onEpisodeChange(ep);
+      onNotify(
+        ep.audio_sec
+          ? `فایل صوتی «${file.name}» (${ep.audio_sec} ثانیه) برای ترک A1 پیوست شد و زمان‌بندی تنظیم گردید.`
+          : `فایل صوتی «${file.name}» برای ترک A1 پیوست شد.`
+      );
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setUploadingAudio(false);
+    }
+  }
+
+  async function handleDeleteAudio() {
+    setUploadingAudio(true);
+    try {
+      const ep = await api.deleteEpisodeAudio(episode.id);
+      onEpisodeChange(ep);
+      onNotify("فایل صوتی نریشن حذف شد.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setUploadingAudio(false);
+    }
+  }
+
+  async function handleDownloadPremiereXml() {
+    setDownloadingXml(true);
+    try {
+      const res = await fetch(api.premiereXmlUrl(episode.id, premFps, premDefaultSec, premTimingMode), { cache: "no-store" });
+      if (!res.ok) {
+        let msg = "خطا در ساخت فایل تایم‌لاین پریمیر";
+        try {
+          const j = await res.json();
+          if (j?.detail) msg = j.detail;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${episode.name}_premiere.xml`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onNotify("فایل تایم‌لاین XML پریمیر دانلود شد.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setDownloadingXml(false);
+    }
+  }
+
+  async function handleInstallPremierePlugin() {
+    setInstallingPlugin(true);
+    try {
+      const res = await api.installPremierePlugin();
+      setBridge(res.bridge);
+      onNotify("پلاگین ARA AGENT نصب شد؛ در پریمیر از منوی Window → Extensions → ARA AGENT را باز کنید.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setInstallingPlugin(false);
+    }
+  }
+
+  async function handleRevealPremiereXml() {
+    setRevealingXml(true);
+    try {
+      const res = await api.revealPremiereXml(episode.id, {
+        fps: premFps,
+        default_sec: premDefaultSec,
+        timing_mode: premTimingMode,
+      });
+      onNotify(`فایل XML در پوشه «${res.folder}» نمایش داده شد؛ آن را داخل پنل Project پریمیر بکشید.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setRevealingXml(false);
+    }
+  }
+
+  async function handleOpenPremiere() {
+    setOpeningPremiere(true);
+    try {
+      const res = await api.openInPremiere(episode.id, {
+        version: premVersion,
+        fps: premFps,
+        default_sec: premDefaultSec,
+        timing_mode: premTimingMode,
+      });
+      if (res.bridge) setBridge(res.bridge);
+      onRefresh();
+      const st = res.summary;
+      onNotify(
+        res.message
+          ? `${res.message} (${st.plans_included} پلان · ${st.duration_sec} ثانیه · ${st.fps}fps)`
+          : `${res.name} با ${st.plans_included} پلان (${st.duration_sec} ثانیه، ${st.fps}fps${st.has_audio ? " + صدا" : ""}) در تایم‌لاین آماده شد.`
+      );
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setOpeningPremiere(false);
+    }
+  }
+
+  function getPlanPromptText(p: Plan): string {
+    if (p.id && videoPrompts[p.id] !== undefined) return videoPrompts[p.id];
+    return p.prompt_en || p.frame_text || "";
+  }
+
+  function getBestRefImage(p: Plan): PlanImage | undefined {
+    const imgs = (p.images || []).filter((i) => i.status === "done" && i.url);
+    return imgs.find((i) => i.review === "approved") || imgs[0];
+  }
+
+  async function handleOpenVideoSite() {
+    setOpeningVideoSite(true);
+    try {
+      const res = await api.openVideoSite({
+        site_id: activeVideoSite?.id,
+        video_account_id: selectedVideoAcctId,
+        account_id: settings?.video_web_account_id ?? null,
+      });
+      onNotify(`سایت «${activeVideoSite?.name || res.url}» در پروفایل کروم «${res.profile_name}» باز شد.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setOpeningVideoSite(false);
+    }
+  }
+
+  async function handleUploadTestImage(p: Plan, file?: File | null) {
+    if (!p.id || !file) return;
+    setUploadingTestImgPlanId(p.id);
+    try {
+      const res = await api.uploadPlanTestImage(p.id, file);
+      onEpisodeChange(res.episode);
+      onNotify(`تصویر تست برای پلان ${String(p.number).padStart(2, "0")} آپلود شد.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setUploadingTestImgPlanId(null);
+    }
+  }
+
+  async function handleUpdatePremiereWithVideos() {
+    setUpdatingPremiereVideos(true);
+    try {
+      const res = await api.openInPremiere(episode.id, {
+        version: premVersion,
+        fps: premFps,
+        default_sec: premDefaultSec,
+        timing_mode: premTimingMode,
+        video_mode: "replace_with_videos",
+      });
+      if (res.bridge) setBridge(res.bridge);
+      onRefresh();
+      const st = res.summary;
+      onNotify(
+        res.message
+          ? `${res.message} (${st.videos_included ?? doneVideosCount} ویدیو در ریل)`
+          : `ریل پریمیر با ${st.videos_included ?? doneVideosCount} کلیپ ویدیو و ${st.plans_included} پلان بروزرسانی شد.`
+      );
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setUpdatingPremiereVideos(false);
+    }
+  }
+
+  async function handleGeneratePlanVideo(p: Plan) {
+    if (!p.id) return;
+    const refImg = getBestRefImage(p);
+    const promptVal = getPlanPromptText(p).trim();
+    setGeneratingPlanId(p.id);
+    try {
+      const res = await api.generatePlanVideo(p.id, {
+        prompt: promptVal || undefined,
+        source_image_id: refImg?.id ?? null,
+      });
+      onEpisodeChange(res.episode);
+      onNotify(`ویدیوی پلان ${String(p.number).padStart(2, "0")} با موفقیت ساخته و ذخیره شد.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setGeneratingPlanId(null);
+    }
+  }
+
+  async function handleUploadPlanVideo(p: Plan, file?: File | null) {
+    if (!p.id || !file) return;
+    const refImg = getBestRefImage(p);
+    setUploadingVideoPlanId(p.id);
+    try {
+      const res = await api.uploadPlanVideo(p.id, file, {
+        source_image_id: refImg?.id ?? null,
+        provider_name: videoWorkflowMode === "manual" ? activeVideoSite?.name || "manual" : "manual",
+        prompt: getPlanPromptText(p).trim(),
+      });
+      onEpisodeChange(res.episode);
+      onNotify(`فایل ویدیوی «${file.name}» برای پلان ${String(p.number).padStart(2, "0")} ذخیره شد.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setUploadingVideoPlanId(null);
+    }
+  }
+
+  async function handleCopyPrompt(p: Plan) {
+    const txt = getPlanPromptText(p).trim();
+    if (!txt) {
+      onNotify("پرامپتی برای کپی کردن وجود ندارد.", true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(txt);
+      onNotify(`پرامپت پلان ${String(p.number).padStart(2, "0")} کپی شد.`);
+    } catch {
+      onNotify("امکان کپی خودکار در کلیپ‌بورد نبود؛ متن را از کادر انتخاب و کپی کنید.", true);
+    }
+  }
+
+  async function handleCopyRefImage(p: Plan, img?: PlanImage) {
+    if (!img || !img.url) {
+      onNotify("تصویر مرجع آماده‌ای برای این پلان وجود ندارد.", true);
+      return;
+    }
+    try {
+      if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+        throw new Error("clipboard_image_unsupported");
+      }
+      const res = await fetch(img.url);
+      if (!res.ok) throw new Error("fetch_failed");
+      const rawBlob = await res.blob();
+      const pngBlob = rawBlob.type === "image/png" ? rawBlob : await convertBlobToPng(rawBlob);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      onNotify(`تصویر مرجع پلان ${String(p.number).padStart(2, "0")} در کلیپ‌بورد کپی شد.`);
+    } catch {
+      try {
+        await api.revealImage(img.id);
+        onNotify("کپی مستقیم تصویر در کلیپ‌بورد پشتیبانی نشد؛ تصویر در پوشه نمایش داده شد.");
+      } catch (revealErr: unknown) {
+        onNotify((revealErr as Error).message || "دسترسی به تصویر مرجع ناموفق بود.", true);
+      }
+    }
+  }
+
+  async function handleRevealRefImage(img?: PlanImage) {
+    if (!img) return;
+    try {
+      await api.revealImage(img.id);
+      onNotify("فایل تصویر مرجع در پوشه نمایش داده شد؛ می‌توانید آن را داخل سایت بکشید.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    }
+  }
+
+  async function handleSelectVideo(vid: PlanVideo) {
+    setBusyVideoId(vid.id);
+    try {
+      const ep = await api.selectPlanVideo(vid.id);
+      onEpisodeChange(ep);
+      onNotify(`ویدیو ${vid.idx} برای استفاده در ریل انتخاب شد.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusyVideoId(null);
+    }
+  }
+
+  async function handleDeleteVideo(vid: PlanVideo) {
+    setBusyVideoId(vid.id);
+    try {
+      const ep = await api.deletePlanVideo(vid.id);
+      onEpisodeChange(ep);
+      onNotify("کلیپ ویدیو حذف شد (فایل به پوشه old منتقل گردید).");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusyVideoId(null);
+    }
+  }
+
+  async function handleSendVideoToPremiere(vid: PlanVideo, action: "replace" | "add") {
+    setBusyVideoId(vid.id);
+    try {
+      const res = await api.sendVideoToPremiere(vid.id, {
+        action,
+        version: premVersion,
+        fps: premFps,
+        default_sec: premDefaultSec,
+        timing_mode: premTimingMode,
+      });
+      if (res.bridge) setBridge(res.bridge);
+      onEpisodeChange(res.episode);
+      onNotify(
+        res.message ||
+          (action === "replace"
+            ? "کلیپ ویدیو جایگزین تصویر این پلان در تایم‌لاین پریمیر شد."
+            : "کلیپ ویدیو روی ترک جداگانه به ریل پریمیر اضافه شد.")
+      );
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusyVideoId(null);
+    }
+  }
+
+  return (
+    <>
+      <div className="card">
+        <div className="spread" style={{ marginBottom: 12 }}>
+          <div>
+            <div className="row" style={{ gap: 8 }}>
+              <span style={{ fontWeight: 700, fontSize: 16 }}>{episode.name}</span>
+              {episode.status === "stopped" && <span className="pill stopped">متوقف شده</span>}
+            </div>
+            <div className="muted">
+              {episode.date_label} · {episode.plans.length} پلان · {doneCount} از {allImages.length} تصویر ساخته شد
+              {approvedCount > 0 ? ` · ${approvedCount} تایید شده` : ""}
+            </div>
+          </div>
+
+          <div className="row">
+            <button className="sm" disabled={actionBusy} onClick={handleEditDecoupage}>
+              <Edit3 size={14} /> ویرایش دکوپاژ
+            </button>
+
+            {episode.status === "running" && (
+              <>
+                <button className="sm" onClick={togglePause}>
+                  {queue?.state === "paused" ? (
+                    <>
+                      <Play size={14} /> ادامه صف
+                    </>
+                  ) : (
+                    <>
+                      <Pause size={14} /> توقف موقت
+                    </>
+                  )}
+                </button>
+                <button className="sm" disabled={actionBusy} onClick={handleStopEpisode}>
+                  <Square size={13} /> توقف تولید
+                </button>
+              </>
+            )}
+
+            {(episode.status === "stopped" || (freeStageTesting && episode.status === "draft")) && (
+              <button className="sm primary" disabled={actionBusy} onClick={handleResumeEpisode}>
+                <Play size={14} /> {episode.status === "draft" ? "شروع ساخت تصاویر" : "ادامه تولید"}
+              </button>
+            )}
+
+            {failedCount > 0 && (
+              <button className="sm" onClick={handleRetryFailed}>
+                <RotateCcw size={14} /> تلاش مجدد ناموفق‌ها ({failedCount})
+              </button>
+            )}
+
+            <a className="btn-link sm" href={api.decoupageTxtUrl(episode.id)} download>
+              <Download size={14} /> دانلود دکوپاژ (.txt)
+            </a>
+
+            <button className="sm" onClick={handleOpenFolder}>
+              <FolderOpen size={14} /> پوشه خروجی
+            </button>
+          </div>
+        </div>
+
+        <div className="progress-track">
+          <div className="progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+
+        {queue?.state === "waiting" && (
+          <div className="banner warn" style={{ marginTop: 12 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <Clock size={16} />
+              <span>
+                {queue.message}
+                {countdown ? ` — زمان باقی‌مانده: ${countdown}` : ""}
+              </span>
+            </div>
+            <button className="sm" onClick={() => api.resumeQueue().then(onRefresh)}>
+              بررسی مجدد
+            </button>
+          </div>
+        )}
+
+        {queue?.state === "paused" && queue.message && (
+          <div className="banner error" style={{ marginTop: 12 }}>
+            <span>{queue.message}</span>
+            <button className="sm primary" onClick={() => api.resumeQueue().then(onRefresh)}>
+              ادامه صف
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Stage 4: Adobe Premiere Pro Auto-Timeline Card */}
+      <div ref={stage4Ref} className="premiere-stage-card">
+        <div className="spread" style={{ gap: 10 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <span className="pill premiere-pill" style={{ fontWeight: 700 }}>
+              <Film size={13} /> مرحله ۴ — چیدمان در Adobe Premiere Pro
+            </span>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              ترک V1: تصویر تاییدشده (یا اول) هر پلان به ترتیب · ترک V2+: گزینه‌های جایگزین · ابعاد{" "}
+              <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
+                {projWidth}×{projHeight}
+              </span>
+            </span>
+          </div>
+
+          <label className="row" style={{ gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={Boolean(settings?.premiere_auto_open)}
+              onChange={(e) => savePremierePref({ premiere_auto_open: e.target.checked })}
+            />
+            <span>بعد از اتمام تصاویر خودکار پریمیر باز شود</span>
+          </label>
+        </div>
+
+        <div className="spread" style={{ gap: 8, marginTop: 8 }}>
+          <div className="row" style={{ gap: 8 }}>
+            {bridge?.connected ? (
+              <span className="pill ok" style={{ fontSize: 12, fontWeight: 600 }}>
+                پلاگین پریمیر متصل ✓{bridge.project_name ? ` (${bridge.project_name})` : ""}
+              </span>
+            ) : bridge?.installed ? (
+              <>
+                <span className="pill" style={{ fontSize: 12 }}>
+                  پلاگین نصب است — در پریمیر از منوی Window → Extensions → ARA AGENT را باز کنید
+                </span>
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={installingPlugin}
+                  onClick={handleInstallPremierePlugin}
+                  title="نصب مجدد پلاگین داخل پوشه Adobe CEP"
+                >
+                  {installingPlugin ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                  نصب مجدد
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="sm primary"
+                disabled={installingPlugin}
+                onClick={handleInstallPremierePlugin}
+              >
+                {installingPlugin ? <Loader2 size={13} className="spin" /> : <Film size={13} />}
+                نصب پلاگین پریمیر (۱ کلیک)
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="premiere-controls-bar">
+          <div className="row" style={{ gap: 8 }}>
+            <select
+              style={{ width: "auto", maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
+              value={resolvedPremSelectValue}
+              onChange={(e) => {
+                setPremVersion(e.target.value);
+                savePremierePref({ premiere_version: e.target.value });
+              }}
+              title="نسخه Adobe Premiere Pro"
+            >
+              <option value="auto">خودکار ({premiereInstalls[0]?.name || "جدیدترین نسخه"})</option>
+              {premiereInstalls.map((inst) => (
+                <option key={inst.exe} value={inst.exe}>
+                  {inst.name}
+                  {inst.file_version ? ` (${inst.file_version})` : ""}
+                </option>
+              ))}
+            </select>
+
+            <select
+              style={{ width: "auto", maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
+              value={premTimingMode}
+              onChange={(e) => {
+                const v = e.target.value === "decoupage" ? "decoupage" : "fixed";
+                setPremTimingMode(v);
+                savePremierePref({ premiere_timing_mode: v });
+              }}
+              title="روش محاسبه مدت هر پلان روی تایم‌لاین"
+            >
+              <option value="fixed">مدت ثابت (پیش‌فرض)</option>
+              <option value="decoupage">زمان‌بندی دکوپاژ (حداقل ۱.۵ث)</option>
+            </select>
+
+            <select
+              style={{ width: 96, minHeight: 34, padding: "4px 8px", fontSize: 12.5 }}
+              value={premFps}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setPremFps(v);
+                savePremierePref({ premiere_fps: v });
+              }}
+              title="نرخ فریم تایم‌لاین"
+            >
+              <option value={25}>25 fps</option>
+              <option value={30}>30 fps</option>
+              <option value={24}>24 fps</option>
+            </select>
+
+            <div className="row" style={{ gap: 4, flexWrap: "nowrap" }} title="مدت ثابت هر پلان (یا پیش‌فرض وقتی زمان دکوپاژ ثبت نشده)">
+              <span className="muted" style={{ fontSize: 12 }}>
+                {premTimingMode === "fixed" ? "مدت هر پلان:" : "مدت پیش‌فرض:"}
+              </span>
+              <input
+                type="number"
+                min={0.5}
+                max={30}
+                step={0.5}
+                style={{ width: 64, minHeight: 34, padding: "4px 8px", fontSize: 12.5, textAlign: "center" }}
+                value={premDefaultSec}
+                onChange={(e) => setPremDefaultSec(Number(e.target.value) || 4)}
+                onBlur={() => savePremierePref({ premiere_default_sec: Math.max(0.5, premDefaultSec) })}
+              />
+              <span className="muted" style={{ fontSize: 12 }}>ثانیه</span>
+            </div>
+
+            {episode.audio_name ? (
+              <span className="pill ok" style={{ gap: 5 }}>
+                <Music size={12} /> {episode.audio_name}
+                <button
+                  type="button"
+                  className="sm ghost"
+                  style={{ minHeight: 18, padding: 0, color: "inherit" }}
+                  disabled={uploadingAudio}
+                  onClick={handleDeleteAudio}
+                  title="حذف فایل صوتی"
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ) : (
+              <label className="btn-link sm" style={{ cursor: uploadingAudio ? "wait" : "pointer" }} title="افزودن فایل صدای نریشن به ترک A1 تایم‌لاین">
+                {uploadingAudio ? <Loader2 size={13} className="spin" /> : <Music size={13} />}
+                افزودن صدای نریشن (A1)
+                <input
+                  type="file"
+                  accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+                  hidden
+                  disabled={uploadingAudio}
+                  onChange={(e) => {
+                    handleUploadAudio(e.target.files?.[0]);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+            )}
+          </div>
+
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              className="sm"
+              disabled={doneCount === 0 || revealingXml || openingPremiere}
+              onClick={handleRevealPremiereXml}
+              title="ساخت XML و نمایش آن در ویندوز اکسپلورر برای کشیدن به داخل پریمیر"
+            >
+              {revealingXml ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
+              نمایش XML در پوشه
+            </button>
+
+            <button
+              className="sm"
+              disabled={doneCount === 0 || downloadingXml || openingPremiere}
+              onClick={handleDownloadPremiereXml}
+            >
+              {downloadingXml ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+              دانلود تایم‌لاین (.xml)
+            </button>
+
+            <button
+              className="primary"
+              disabled={doneCount === 0 || openingPremiere}
+              onClick={handleOpenPremiere}
+              title={doneCount === 0 ? "ابتدا باید حداقل یک تصویر ساخته شود" : "ساخت تایم‌لاین و ارسال به Adobe Premiere Pro"}
+            >
+              {openingPremiere ? <Loader2 size={15} className="spin" /> : <Film size={15} />}
+              {bridge?.connected ? "ارسال خودکار به تایم‌لاین پریمیر" : "باز کردن در پریمیر و چیدمان ریل"} ({doneCount > 0 ? `${episode.plans.filter((p) => (p.images || []).some((i) => i.status === "done")).length} پلان` : "۰"}) ←
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Stage 5 (Optional): AI Video Generation & Reel Integration */}
+      <div ref={stage5Ref} className="video-stage-card">
+        <div className="spread" style={{ gap: 10 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <VideoSiteLogo
+              siteId={videoWorkflowMode === "manual" ? activeVideoSite?.id : settings?.video_api_provider || "gemini"}
+              url={videoWorkflowMode === "manual" ? activeVideoSite?.url : undefined}
+              size={22}
+            />
+            <span className="pill video-pill" style={{ fontWeight: 700 }}>
+              <Clapperboard size={13} /> مرحله ۵ (اختیاری) — تولید ویدیو و افزودن به ریل
+            </span>
+            {doneVideosCount > 0 ? (
+              <span className="pill ok" style={{ fontSize: 12 }}>
+                {doneVideosCount} ویدیو در {plansWithVideoCount} پلان ذخیره شد
+              </span>
+            ) : (
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                ساخت کلیپ از روی تصاویر با Video API یا سایت‌های مرورگر (Flow / Seedance / سایت دلخواه)
+              </span>
+            )}
+          </div>
+
+          <div className="row" style={{ gap: 6 }}>
+            {onOpenSettings && (
+              <button type="button" className="sm ghost" onClick={() => onOpenSettings("video")}>
+                <SettingsIcon size={13} /> تنظیمات ویدیو
+              </button>
+            )}
+            <button
+              type="button"
+              className="sm ghost"
+              onClick={() => setStage5Open((v) => !v)}
+              aria-expanded={stage5Open}
+            >
+              {stage5Open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              {stage5Open ? "بستن" : "باز کردن"}
+            </button>
+          </div>
+        </div>
+
+        {stage5Open && (
+          <div className="video-stage-controls">
+            <div className="row" style={{ gap: 10 }}>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={videoWorkflowMode === "api" ? "active" : ""}
+                  onClick={() => setVideoWorkflowMode("api")}
+                >
+                  <Sparkles size={13} /> حالت API
+                </button>
+                <button
+                  type="button"
+                  className={videoWorkflowMode === "manual" ? "active" : ""}
+                  onClick={() => setVideoWorkflowMode("manual")}
+                >
+                  <ExternalLink size={13} /> حالت دستی مرورگر (Flow / Seedance / سایت دلخواه)
+                </button>
+              </div>
+
+              {videoWorkflowMode === "api" ? (
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="pill" style={{ gap: 6 }}>
+                    <VideoProviderLogo provider={settings?.video_api_provider || "gemini"} size={14} />
+                    {settings?.video_api_provider === "custom_http"
+                      ? "HTTP API سفارشی"
+                      : settings?.video_api_provider === "mock"
+                      ? "آزمایشی (Mock)"
+                      : "Gemini Omni"}
+                    {" · "}
+                    {settings?.video_duration_sec ?? 5}ث
+                    {" · "}
+                    {settings?.video_resolution || "720p"}
+                    {" · "}
+                    <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
+                      {projHeight > projWidth ? "9:16" : settings?.video_aspect_ratio || "16:9"}
+                    </span>
+                  </span>
+                </div>
+              ) : (
+                <div className="row" style={{ gap: 8 }}>
+                  <div className="topbar-select-pill" style={{ minHeight: 34 }}>
+                    <VideoSiteLogo siteId={activeVideoSite?.id} url={activeVideoSite?.url} size={17} />
+                    <select
+                      style={{ minWidth: 140 }}
+                      value={activeVideoSite?.id || "flow"}
+                      onChange={(e) => {
+                        setSelectedSiteId(e.target.value);
+                        savePremierePref({ video_active_site_id: e.target.value });
+                      }}
+                      title="سایت تولید ویدیو"
+                    >
+                      {videoSites.map((site) => (
+                        <option key={site.id} value={site.id}>
+                          {site.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <select
+                    style={{ width: "auto", minWidth: 175, maxWidth: 280, minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
+                    value={selectedVideoAcctId ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value ? Number(e.target.value) : null;
+                      setSelectedVideoAcctId(val);
+                      api.activateVideoAccount(val ?? 0).catch(() => {});
+                    }}
+                    title="انتخاب اکانت دستی ویدیو (مجزا از ChatGPT)"
+                  >
+                    <option value="">پروفایل عمومی ویدیو</option>
+                    {videoAccounts.map((va) => (
+                      <option key={va.id} value={va.id}>
+                        {va.name}{va.email ? ` (${va.email})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="sm primary"
+                    disabled={openingVideoSite}
+                    onClick={handleOpenVideoSite}
+                  >
+                    {openingVideoSite ? <Loader2 size={13} className="spin" /> : <ExternalLink size={13} />}
+                    ورود دستی / باز کردن سایت
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {doneVideosCount >= 1 && (
+              <button
+                type="button"
+                className="sm primary"
+                disabled={updatingPremiereVideos}
+                onClick={handleUpdatePremiereWithVideos}
+                title="ساخت مجدد تایم‌لاین پریمیر با جایگزینی ویدیوها در پلان‌های دارای ویدیو"
+              >
+                {updatingPremiereVideos ? <Loader2 size={13} className="spin" /> : <Video size={13} />}
+                بروزرسانی ریل پریمیر با ویدیوها ({plansWithVideoCount} پلان)
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {episode.plans.map((p) => {
+        const range = textRange(p.narration);
+        const bestRefImg = getBestRefImage(p);
+        const planVideos = p.videos || [];
+        const planPromptVal = getPlanPromptText(p);
+        const isGeneratingVideo = Boolean(p.id && generatingPlanId === p.id);
+        const isUploadingVideo = Boolean(p.id && uploadingVideoPlanId === p.id);
+
+        return (
+          <div key={p.id || p.number} className="plan-section">
+            <div className="plan-header">
+              <div className="row" style={{ gap: 8 }}>
+                <strong>پلان {String(p.number).padStart(2, "0")}</strong>
+                {p.start_sec != null && p.end_sec != null && (
+                  <span className="pill">
+                    از ثانیه {p.start_sec} تا ثانیه {p.end_sec}
+                  </span>
+                )}
+                {p.mood && <span className="pill">{p.mood}</span>}
+                {planVideos.some((v) => v.status === "done") && (
+                  <span className="pill ok">
+                    <Video size={11} /> {planVideos.filter((v) => v.status === "done").length} ویدیو
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {p.narration && (
+              <div className="narration-box">
+                {range && (
+                  <div className="range-chip" style={{ marginBottom: 4 }}>
+                    بازه متن: از «{range[0]} …» تا «… {range[1]}»
+                  </div>
+                )}
+                <div style={{ fontSize: 13.5, color: "var(--text)" }}>{p.narration}</div>
+              </div>
+            )}
+
+            <div style={{ fontSize: 14, color: "var(--text)", marginTop: 6 }}>
+              <span className="muted" style={{ fontWeight: 600 }}>توصیف تصویر (موضوع): </span>
+              {p.frame_text}
+            </div>
+
+            <div className="image-grid">
+              {(p.images || []).map((img) => (
+                <ImageCard
+                  key={img.id}
+                  img={img}
+                  planNum={p.number}
+                  aspectStyle={aspectStyle}
+                  onZoom={(url, caption) => setZoom({ url, caption })}
+                  onRefresh={onRefresh}
+                  onNotify={onNotify}
+                />
+              ))}
+            </div>
+
+            {freeStageTesting && p.id && (
+              <div className="row" style={{ marginTop: 10 }}>
+                <label
+                  className="btn-link sm"
+                  style={{ cursor: uploadingTestImgPlanId === p.id ? "wait" : "pointer" }}
+                  title="آپلود مستقیم تصویر تست برای این پلان (جهت تست مرحله ۴ پریمیر یا مرحله ۵ ویدیو)"
+                >
+                  {uploadingTestImgPlanId === p.id ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+                  آپلود تصویر مستقیم برای این پلان
+                  <input
+                    type="file"
+                    accept="image/*,.png,.jpg,.jpeg,.webp"
+                    hidden
+                    disabled={uploadingTestImgPlanId === p.id}
+                    onChange={(e) => {
+                      handleUploadTestImage(p, e.target.files?.[0]);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+
+            {/* Stage 5: Saved Plan Videos */}
+            {planVideos.length > 0 && (
+              <div className="video-grid">
+                {planVideos.map((vid) => {
+                  const isBusy = busyVideoId === vid.id;
+                  const isSelected = Boolean(vid.selected);
+                  return (
+                    <div key={vid.id} className={`video-card ${isSelected ? "selected" : ""}`}>
+                      <div className="video-frame" style={{ aspectRatio: aspectStyle }}>
+                        {vid.status === "done" && vid.url ? (
+                          <video controls preload="metadata" src={vid.url} />
+                        ) : vid.status === "running" ? (
+                          <div className="img-placeholder">
+                            <Loader2 size={22} className="spin" />
+                            <span>در حال تولید ویدیو...</span>
+                          </div>
+                        ) : vid.status === "failed" ? (
+                          <div className="img-placeholder" style={{ color: "var(--bad)" }}>
+                            <AlertCircle size={22} />
+                            <span>تولید ویدیو ناموفق بود</span>
+                            {vid.error && (
+                              <span className="muted" style={{ fontSize: 11.5 }}>{vid.error.slice(0, 120)}</span>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="img-placeholder">
+                            <Clock size={20} />
+                            <span>در انتظار...</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="video-controls">
+                        <div className="spread">
+                          <div className="row" style={{ gap: 6 }}>
+                            <span className="pill" style={{ fontSize: 11, padding: "2px 8px" }}>
+                              {vid.source_type === "api" ? "API" : "دستی"}
+                              {vid.provider_name ? ` · ${vid.provider_name}` : ""}
+                            </span>
+                            {isSelected && (
+                              <span className="pill ok" style={{ fontSize: 11, padding: "2px 8px" }}>
+                                <Check size={11} /> فعال در ریل
+                              </span>
+                            )}
+                            {vid.duration_sec ? (
+                              <span className="muted" style={{ fontSize: 11.5 }}>{vid.duration_sec}ث</span>
+                            ) : null}
+                          </div>
+                          <div className="row" style={{ gap: 4 }}>
+                            {vid.status === "done" && (
+                              <button
+                                type="button"
+                                className="sm ghost"
+                                disabled={isBusy}
+                                onClick={() => api.revealPlanVideo(vid.id).catch((e) => onNotify(e.message, true))}
+                                title="نمایش فایل ویدیو در پوشه"
+                              >
+                                <FolderOpen size={13} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="sm ghost"
+                              style={{ color: "var(--bad)" }}
+                              disabled={isBusy}
+                              onClick={() => handleDeleteVideo(vid)}
+                              title="حذف ویدیو"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {vid.status === "done" && (
+                          <div className="row" style={{ gap: 6 }}>
+                            {!isSelected && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={isBusy}
+                                onClick={() => handleSelectVideo(vid)}
+                              >
+                                <Check size={13} /> انتخاب برای ریل
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="sm primary"
+                              disabled={isBusy}
+                              onClick={() => handleSendVideoToPremiere(vid, "replace")}
+                              title="جایگزینی این ویدیو به جای تصویر پلان در تایم‌لاین پریمیر"
+                            >
+                              {isBusy ? <Loader2 size={12} className="spin" /> : <Film size={12} />}
+                              جایگزینی در ریل
+                            </button>
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={isBusy}
+                              onClick={() => handleSendVideoToPremiere(vid, "add")}
+                              title="افزودن این ویدیو روی ترک جداگانه در تایم‌لاین پریمیر"
+                            >
+                              <Layers size={12} /> افزودن به ریل
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Stage 5: Compact Per-Plan Video Prep Toolbar */}
+            {stage5Open && (
+              <div className="plan-video-prep">
+                <div className="spread" style={{ gap: 8, marginBottom: 6 }}>
+                  <span className="muted" style={{ fontSize: 12, fontWeight: 600 }}>
+                    آماده‌سازی پلان برای ویدیو
+                  </span>
+                  {bestRefImg && (
+                    <span className="muted" style={{ fontSize: 11.5 }}>
+                      تصویر مرجع: تصویر {bestRefImg.idx}
+                      {bestRefImg.review === "approved" ? " (تاییدشده)" : ""}
+                    </span>
+                  )}
+                </div>
+
+                <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
+                  <input
+                    type="text"
+                    className={p.prompt_en ? "mono" : undefined}
+                    style={{ flex: 1, minWidth: 220, fontSize: 12.5, padding: "6px 10px" }}
+                    value={planPromptVal}
+                    onChange={(e) => {
+                      if (!p.id) return;
+                      const val = e.target.value;
+                      setVideoPrompts((prev) => ({ ...prev, [p.id!]: val }));
+                    }}
+                    placeholder="پرامپت حرکت و ویدیو برای این پلان..."
+                  />
+
+                  <button
+                    type="button"
+                    className="sm primary"
+                    disabled={!p.id || isGeneratingVideo || isUploadingVideo}
+                    onClick={() => handleGeneratePlanVideo(p)}
+                    title="تولید مستقیم ویدیو با Video API تنظیم‌شده"
+                  >
+                    {isGeneratingVideo ? <Loader2 size={13} className="spin" /> : <Clapperboard size={13} />}
+                    تولید با API
+                  </button>
+
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() => handleCopyPrompt(p)}
+                    title="کپی پرامپت ویدیو برای چسباندن در Flow یا Seedance"
+                  >
+                    <Copy size={13} /> کپی پرامپت
+                  </button>
+
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={!bestRefImg}
+                    onClick={() => handleCopyRefImage(p, bestRefImg)}
+                    title="کپی تصویر مرجع در کلیپ‌بورد (یا نمایش در پوشه)"
+                  >
+                    <ImageIcon size={13} /> کپی تصویر مرجع
+                  </button>
+
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={!bestRefImg}
+                    onClick={() => handleRevealRefImage(bestRefImg)}
+                    title="نمایش تصویر مرجع در پوشه ویندوز برای کشیدن به مرورگر"
+                  >
+                    <FolderOpen size={13} /> نمایش تصویر مرجع
+                  </button>
+
+                  <label
+                    className="btn-link sm"
+                    style={{ cursor: isUploadingVideo ? "wait" : "pointer", whiteSpace: "nowrap" }}
+                    title="آپلود و ذخیره فایل ویدیوی تولیدشده در سایت‌های دستی"
+                  >
+                    {isUploadingVideo ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+                    آپلود / ذخیره ویدیو
+                    <input
+                      type="file"
+                      accept="video/*,.mp4,.mov,.webm,.mkv"
+                      hidden
+                      disabled={!p.id || isUploadingVideo || isGeneratingVideo}
+                      onChange={(e) => {
+                        handleUploadPlanVideo(p, e.target.files?.[0]);
+                        e.currentTarget.value = "";
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {zoom && (
+        <div className="lightbox" onClick={() => setZoom(null)}>
+          <img src={zoom.url} alt={zoom.caption} onClick={(e) => e.stopPropagation()} />
+          <div className="row" style={{ color: "#fff" }}>
+            <span>{zoom.caption}</span>
+            <button className="sm" onClick={() => setZoom(null)}>
+              <X size={14} /> بستن
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,88 @@
+"""Paths and default settings."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSETS = ROOT / "assets"
+REFS_DIR = ASSETS / "refs"
+COVERS_DIR = ASSETS / "covers"
+FONTS_DIR = ASSETS / "fonts"
+SAMPLES_DIR = ASSETS / "samples"
+SAMPLE_IMAGES_DIR = SAMPLES_DIR / "images"
+DATA_DIR = ROOT / "data"
+PROFILES_DIR = ROOT / "profiles"
+DB_PATH = DATA_DIR / "app.db"
+FRONTEND_DIST = ROOT / "frontend" / "dist"
+PROMPT_FILE = ASSETS / "prompt.txt"
+PLACEHOLDER = "(موضوع)"
+
+# Where the original Antigravity skill may live (source of truth on first run).
+SKILL_CANDIDATES = [
+    Path(os.environ["DECOUPAGE_SKILL_DIR"]) if os.environ.get("DECOUPAGE_SKILL_DIR") else None,
+    ROOT / ".agents" / "skills" / "decoupage",
+    ROOT.parent / ".agents" / "skills" / "decoupage",
+    Path.home() / ".agents" / "skills" / "decoupage",
+]
+
+DEFAULT_SETTINGS: dict[str, object] = {
+    "provider": "web",            # web | api | mock
+    "images_per_plan": 2,         # 1..4
+    "output_dir": str(ROOT / "output"),
+    "date_calendar": "jalali",    # jalali | gregorian
+    "retry_count": 2,
+    "cooldown_minutes": 30,       # fallback cooldown if provider doesn't give exact reset time
+    "auto_switch_account": True,
+    "auto_resume_after_limit": True,
+    "api_text_model": "gpt-4.1",
+    "api_image_model": "gpt-image-1",
+    "api_image_quality": "medium",
+    "api_image_size": "1536x1024",
+    "crop_16_9": True,
+    "active_account_api": None,
+    "active_account_web": None,
+    "active_account_gemini": None,
+    "gemini_text_model": "gemini-4-hydrogen",
+    "gemini_image_model": "gemini-nano-banana-2.1",
+    "gemini_image_size": "1K",
+    "web_browser_channel": "chrome",  # installed Chrome; falls back to bundled Chromium
+    "web_temporary_chat": False,      # fresh regular new chats keep image generation enabled
+    "web_headless": False,
+    "web_image_timeout_sec": 300,
+    "max_rules_injected": 15,
+    "words_per_sec": 2.5,         # narration reading speed for timing estimates
+    "parallel_workers": 0,        # 0 = auto (unlimited, one per enabled active account)
+    "web_use_chatgpt_projects": True,  # upload project refs once per account into a ChatGPT Project & reuse via @
+    "free_stage_testing": False,  # OFF by default: silent prerequisite-free stage testing mode
+    "font": "Yekan Bakh",         # Yekan Bakh | Vazirmatn
+    "premiere_version": "auto",   # auto | 2026 | 2025 | custom path
+    "premiere_fps": 25,           # 24 | 25 | 30
+    "premiere_default_sec": 4.0,  # fallback duration per plan when timing is missing
+    "premiere_timing_mode": "fixed",  # fixed | decoupage
+    "premiere_auto_open": False,  # auto-launch Premiere when episode finishes generating
+    # Stage 5: Optional AI Video Generation & Guided Manual Web Workflow
+    "video_api_provider": "gemini",            # gemini | custom_http | mock
+    "video_api_key": "",                     # optional dedicated key; falls back to active gemini account if empty
+    "video_api_model": "gemini-omni-1.2-flash",
+    "video_api_base_url": "",                # used when video_api_provider == "custom_http"
+    "video_duration_sec": 5,                 # 3..15
+    "video_resolution": "720p",              # 360p | 720p | 1080p
+    "video_aspect_ratio": "16:9",            # 16:9 | 9:16
+    "video_web_sites": [
+        {"id": "flow", "name": "Google Flow", "url": "https://labs.google/fx/tools/flow", "builtin": True},
+        {"id": "seedance", "name": "Seedance (Dreamina)", "url": "https://dreamina.capcut.com/", "builtin": True},
+    ],
+    "video_active_site_id": "flow",
+    "video_web_account_id": None,            # legacy fallback
+    "video_active_account_id": None,         # None = dedicated persistent video Chrome profile (profiles/video_web)
+    # Main-page optional controls (toggle in Settings)
+    "ui_show_account_switcher": False,
+    "ui_show_decoupage_editor": True,
+    "ui_show_images_per_plan": False,
+    "ui_show_output_path": False,
+    "ui_show_history": True,
+}
+
+for d in (ASSETS, REFS_DIR, COVERS_DIR, FONTS_DIR, SAMPLES_DIR, SAMPLE_IMAGES_DIR, DATA_DIR, PROFILES_DIR):
+    d.mkdir(parents=True, exist_ok=True)
