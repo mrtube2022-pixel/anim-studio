@@ -52,3 +52,9 @@ trigger: always_on
 ## 5. Hygiene & Safety
 - Never commit `data/`, `profiles/`, `output/`, `.venv/`, `frontend/node_modules/`, or API keys (`.gitignore` protects these).
 - Never implement CAPTCHA bypassing or Gmail dot-trick account generators.
+
+## 6. Auto-Sync to GitHub & Chat Progress Continuity
+- **Start of every new chat:** Read `SESSION_LOG.md` first to know the exact latest state and recent chat history across machines.
+- **After every completed & verified change:**
+  1. Update `SESSION_LOG.md` with a concise Persian summary of the user's request, what changed, and the current status/next step (never log secrets, tokens, or private credentials).
+  2. Run `git add -A` (ensuring `.gitignore` excludes `data/`, `profiles/`, `output/`, `.venv/`, `frontend/node_modules/`), `git commit -m "<concise summary>"`, and `git push origin main` automatically so the GitHub repo (`https://github.com/mrtube2022-pixel/anim-studio`) is always up to date for any other machine.
