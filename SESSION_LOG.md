@@ -2,9 +2,22 @@
 
 > این فایل به‌صورت خودکار پس از هر تغییر مهم به‌روزرسانی و روی گیتهاب پوش می‌شود تا روی هر سیستمی، ایجنت دقیقاً بداند الان در چه نقطه‌ای از پروژه هستیم.
 
-## وضعیت فعلی (2026-12-16)
+## وضعیت فعلی (2026-12-19)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
-- **وضعیت تست‌ها و بیلد:** ۴۳ تست بک‌اند پاس (`unittest discover -s tests -v`)، `0` خطای TypeScript، بیلد نهایی `frontend/dist/` آماده.
+- **وضعیت تست‌ها و بیلد:** ۴۴ از ۴۵ تست بک‌اند پاس (خطای تمیزکاری فایل موقت `gem_out.png` در `test_gemini_provider_and_per_project_switching` روی ویندوز از قبل موجود بوده است)، `0` خطای TypeScript و بیلد نهایی `frontend/dist/` آماده.
+- **تغییر جدید (2026-12-19) — بهبود فرایند لاگین مستقیم ChatGPT Web و رفع مشکل نام‌گذاری پروژه:**
+  - **لاگین مستقیم ChatGPT Web:**
+    - باز کردن مستقیم صفحه ورود `https://chatgpt.com/auth/login` در `open_login` و فعال‌سازی تب جدید با CDP (`/json/activate/{tab_id}`) در صورت باز بودن مرورگر.
+    - افزودن `_assist_login_page` در `start_login_watcher` (و سلکتورهای `login_url` و `login_email_input` در `web_selectors.json`):
+      - آوردن پنجره/تب ورود به جلو (`bring_to_front`) یک‌بار.
+      - کلیک خودکار روی دکمه `Log in` در صورت ریدایرکت به صفحه مهمان `chatgpt.com`.
+      - پر کردن خودکار فیلد ایمیل (یک‌بار، بدون کلیک خودکار روی Continue تا گزینه Continue with Google همچنان در دسترس بماند، و بدون بازنویسی مقدار قبلی).
+    - حفظ بستن خودکار مرورگر لاگین پس از ذخیره نشست موفق (`Browser.close`).
+    - افزودن تست واحد `test_direct_login_url_focus_and_email_autofill` در `tests/test_studio.py`.
+  - **نام‌گذاری پروژه و همگام‌سازی `english_slug`:**
+    - در `backend/app.py` (`update_project`): هنگام تغییر `name`، اگر `english_slug` هنوز خودکار تولیدشده یا خالی باشد، خودکار با نام جدید همگام می‌شود؛ و اگر کاربر `english_slug` سفارشی ثبت کرده باشد، حفظ می‌شود.
+    - در `frontend/src/components/SettingsModal.tsx`: جلوگیری از پاک شدن تایپ ذخیره‌نشده توسط رفرش پس‌زمینه (`dirtyProjFieldsRef`)، استفاده از پاسخ سرور در `saveProjectPatch`، افزودن `saveProjectIdentity` برای ذخیره یکجای فیلدهای نام/توضیح/نام انگلیسی (با Enter یا دکمه ذخیره)، و افزودن `dir="ltr"` روی فیلد نام انگلیسی.
+    - افزودن تست واحد `test_project_rename_syncs_auto_english_slug_and_preserves_custom` در `tests/test_studio.py`.
 - **قابلیت‌های تکمیل‌شده و فعال:**
   1. بازطراحی اکسل راست‌چین مرحله ۱ و ۲ + اصلاح جهت تاریخ شمسی (`YYYY/MM/DD` ایزوله LTR در سلول `A2`).
   2. تشخیص پرتابل جدیدترین نسخه Adobe Premiere Pro روی هر سیستم ویندوزی + پلاگین یک‌کلیکی `ARA AGENT` (CEP Extension) + حالت مدت ثابت (`4s`) / زمان‌بندی دکوپاژ (`>= 1.5s`).

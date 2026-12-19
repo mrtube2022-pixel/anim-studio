@@ -264,12 +264,18 @@ def create_project(body: ProjectIn):
 
 @app.put("/api/projects/{pid}")
 def update_project(pid: int, body: ProjectUpdateIn):
-    _require_project(pid)
+    old_p = _require_project(pid)
+    old_name = (old_p.get("name") or "").strip()
+    old_slug = (old_p.get("english_slug") or "").strip()
+    old_auto_slug = storage.slugify_english(old_name, fallback=f"project_{pid}")
     if body.name is not None:
         nm = body.name.strip()
         if not nm:
             err("نام پروژه نمی‌تواند خالی باشد")
         db.ex("UPDATE projects SET name=? WHERE id=?", (nm, pid))
+        if body.english_slug is None and (not old_slug or old_slug == old_auto_slug):
+            auto_slug = storage.slugify_english(nm, fallback=f"project_{pid}")
+            db.ex("UPDATE projects SET english_slug=? WHERE id=?", (auto_slug, pid))
     if body.description is not None:
         db.ex("UPDATE projects SET description=? WHERE id=?", (body.description.strip(), pid))
     if body.english_slug is not None:

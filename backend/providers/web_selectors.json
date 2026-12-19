@@ -1,5 +1,6 @@
 {
   "new_chat_url": "https://chatgpt.com/",
+  "login_url": "https://chatgpt.com/auth/login",
   "temporary_chat_url": "https://chatgpt.com/?temporary-chat=true",
   "prompt_box": "#prompt-textarea, div.ProseMirror[contenteditable='true'], textarea[name='prompt-textarea']",
   "file_input": "input[type=file]",
@@ -8,6 +9,7 @@
   "send_button": "[data-testid=send-button], #composer-submit-button, button[aria-label='Send'], button[aria-label*='Send'], button[aria-label*='ارسال']",
   "stop_button": "[data-testid=stop-button], button[aria-label*='Stop'], button[aria-label*='توقف']",
   "login_button": "[data-testid=login-button], button:has-text('Log in'), a[href*='/auth/login']",
+  "login_email_input": "input[type='email'], input[name='email'], input[name='username'], input[id='email-input']",
   "user_message": "[data-user-message-bubble='true'], [data-content-search-unit-key$=':user'], [data-message-author-role=user]",
   "assistant_message": "[data-markdown-text-style='assistant-message'], [data-dil-response], [data-content-search-unit-key$=':assistant'], [data-message-author-role=assistant]",
   "generated_image": "[data-content-search-unit-key$=':assistant'] img, [data-dil-response] img, [data-message-author-role=assistant] img, img[alt*='Generated image'], img[alt*='تصویر تولید']",

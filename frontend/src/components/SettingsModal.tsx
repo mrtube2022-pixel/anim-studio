@@ -94,8 +94,26 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
     setVideoDurDraft(String(settings.video_duration_sec ?? 5));
   }, [settings]);
 
+  const dirtyProjFieldsRef = useRef<Set<string>>(new Set());
+  const prevProjectIdRef = useRef<number | null>(project?.id ?? null);
+
   useEffect(() => {
-    setProjDraft(project);
+    if (!project || prevProjectIdRef.current !== project.id) {
+      dirtyProjFieldsRef.current.clear();
+      prevProjectIdRef.current = project?.id ?? null;
+      setProjDraft(project);
+      return;
+    }
+    setProjDraft((prev) => {
+      if (!prev || prev.id !== project.id) return project;
+      const dirty = dirtyProjFieldsRef.current;
+      if (dirty.size === 0) return project;
+      const next: Project = { ...project };
+      if (dirty.has("name")) next.name = prev.name;
+      if (dirty.has("description")) next.description = prev.description;
+      if (dirty.has("english_slug")) next.english_slug = prev.english_slug;
+      return next;
+    });
   }, [project]);
 
   useEffect(() => {
@@ -258,12 +276,40 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
     const next = { ...projDraft, ...patch };
     setProjDraft(next);
     try {
-      await api.updateProject(projDraft.id, patch);
+      const updated = await api.updateProject(projDraft.id, patch);
+      const dirty = dirtyProjFieldsRef.current;
+      for (const key of Object.keys(patch)) {
+        dirty.delete(key);
+      }
+      if ("name" in patch && !("english_slug" in patch) && !dirty.has("english_slug")) {
+        dirty.delete("english_slug");
+      }
+      setProjDraft((prev) => {
+        if (!prev || prev.id !== updated.id) return updated;
+        if (dirty.size === 0) return updated;
+        const merged: Project = { ...updated };
+        if (dirty.has("name")) merged.name = prev.name;
+        if (dirty.has("description")) merged.description = prev.description;
+        if (dirty.has("english_slug")) merged.english_slug = prev.english_slug;
+        return merged;
+      });
       onChanged();
       if (notifySaved) onNotify("تنظیمات پروژه ذخیره شد.");
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     }
+  }
+
+  async function saveProjectIdentity() {
+    if (!projDraft) return;
+    const patch: Partial<Project> = {
+      name: projDraft.name,
+      description: projDraft.description,
+    };
+    if (dirtyProjFieldsRef.current.has("english_slug")) {
+      patch.english_slug = projDraft.english_slug;
+    }
+    await saveProjectPatch(patch, true);
   }
 
   function toggleAllowedAccount(aid: number) {
@@ -589,9 +635,18 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     <input
                       type="text"
                       value={projDraft.name}
-                      onChange={(e) => setProjDraft({ ...projDraft, name: e.target.value })}
+                      onChange={(e) => {
+                        dirtyProjFieldsRef.current.add("name");
+                        setProjDraft({ ...projDraft, name: e.target.value });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          saveProjectIdentity();
+                        }
+                      }}
                     />
-                    <button className="sm" onClick={() => saveProjectPatch({ name: projDraft.name }, true)}>
+                    <button className="sm" onClick={saveProjectIdentity}>
                       <Check size={14} /> ذخیره
                     </button>
                   </div>
@@ -602,9 +657,18 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     <input
                       type="text"
                       value={projDraft.description}
-                      onChange={(e) => setProjDraft({ ...projDraft, description: e.target.value })}
+                      onChange={(e) => {
+                        dirtyProjFieldsRef.current.add("description");
+                        setProjDraft({ ...projDraft, description: e.target.value });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          saveProjectIdentity();
+                        }
+                      }}
                     />
-                    <button className="sm" onClick={() => saveProjectPatch({ description: projDraft.description }, true)}>
+                    <button className="sm" onClick={saveProjectIdentity}>
                       <Check size={14} /> ذخیره
                     </button>
                   </div>
@@ -617,11 +681,21 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                   <input
                     className="mono"
                     type="text"
+                    dir="ltr"
                     value={projDraft.english_slug || ""}
                     placeholder="مثلاً: history_channel"
-                    onChange={(e) => setProjDraft({ ...projDraft, english_slug: e.target.value })}
+                    onChange={(e) => {
+                      dirtyProjFieldsRef.current.add("english_slug");
+                      setProjDraft({ ...projDraft, english_slug: e.target.value });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        saveProjectIdentity();
+                      }
+                    }}
                   />
-                  <button className="sm" onClick={() => saveProjectPatch({ english_slug: projDraft.english_slug }, true)}>
+                  <button className="sm" onClick={saveProjectIdentity}>
                     <Check size={14} /> ذخیره
                   </button>
                 </div>

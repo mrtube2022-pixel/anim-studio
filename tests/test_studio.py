@@ -865,6 +865,149 @@ class AnimStudioHardeningTests(unittest.TestCase):
         matched = next(a for a in accts if a["id"] == aid)
         self.assertTrue(matched["has_session_backup"])
 
+    def test_direct_login_url_focus_and_email_autofill(self):
+        from unittest.mock import AsyncMock, patch
+        from backend.providers import web_provider
+
+        sel = web_provider.load_selectors()
+        self.assertEqual(sel.get("login_url"), "https://chatgpt.com/auth/login")
+        self.assertIn("input[type='email']", sel.get("login_email_input", ""))
+
+        prof = Path(self._tmp.name) / "acct_login_test"
+        prof.mkdir(parents=True, exist_ok=True)
+        account = {"id": 99, "name": "demo@gmail.com", "email": "demo@gmail.com", "profile_dir": str(prof)}
+
+        # 1) open_login must launch directly on https://chatgpt.com/auth/login and return login_url
+        with patch("backend.providers.web_provider._cdp_alive", new=AsyncMock(return_value=False)), \
+             patch("backend.providers.web_provider.ensure_browser_running", new=AsyncMock(return_value=9229)) as mock_launch:
+            res = asyncio.run(web_provider.open_login(account, {}))
+            self.assertEqual(res["port"], 9229)
+            self.assertEqual(res["login_url"], "https://chatgpt.com/auth/login")
+            self.assertEqual(mock_launch.call_args.kwargs["open_url"], "https://chatgpt.com/auth/login")
+            self.assertFalse(mock_launch.call_args.kwargs["headless"])
+
+        # Helpers for mocking Playwright locator/page/browser
+        class FakeLocator:
+            def __init__(self, visible=False, value=""):
+                self.visible = visible
+                self.value = value
+                self.clicked = 0
+                self.filled = []
+                self.first = self
+
+            async def is_visible(self, timeout=500):
+                return self.visible
+
+            async def click(self, timeout=3000):
+                self.clicked += 1
+
+            async def input_value(self, timeout=500):
+                return self.value
+
+            async def fill(self, val, timeout=2000):
+                self.filled.append(val)
+                self.value = val
+
+        class FakePage:
+            def __init__(self, url, locators):
+                self.url = url
+                self._locators = locators
+                self.brought_to_front = 0
+
+            def is_closed(self):
+                return False
+
+            async def bring_to_front(self):
+                self.brought_to_front += 1
+
+            def locator(self, selector):
+                return self._locators.get(selector, FakeLocator(visible=False))
+
+        class FakeCtx:
+            def __init__(self, pages):
+                self.pages = pages
+
+        class FakeBrowser:
+            def __init__(self, pages):
+                self.contexts = [FakeCtx(pages)]
+
+        email_sel = sel["login_email_input"]
+        login_btn_sel = sel["login_button"]
+
+        # 2) Logged-out landing page: brings tab to front once and clicks 'Log in' once
+        login_btn = FakeLocator(visible=True)
+        landing_page = FakePage("https://chatgpt.com/", {login_btn_sel: login_btn})
+        state = {"focused": False, "clicked_login": False, "filled_email": False}
+        asyncio.run(web_provider._assist_login_page(FakeBrowser([landing_page]), account, sel, state=state))
+        self.assertEqual(landing_page.brought_to_front, 1)
+        self.assertEqual(login_btn.clicked, 1)
+        self.assertTrue(state["focused"])
+        self.assertTrue(state["clicked_login"])
+
+        # Re-running does not focus or click again
+        asyncio.run(web_provider._assist_login_page(FakeBrowser([landing_page]), account, sel, state=state))
+        self.assertEqual(landing_page.brought_to_front, 1)
+        self.assertEqual(login_btn.clicked, 1)
+
+        # 3) Auth login page with empty email input: pre-fills email once without clicking Continue
+        email_inp = FakeLocator(visible=True, value="")
+        auth_page = FakePage("https://auth.openai.com/log-in", {email_sel: email_inp})
+        state2 = {"focused": False, "clicked_login": False, "filled_email": False}
+        asyncio.run(web_provider._assist_login_page(FakeBrowser([auth_page]), account, sel, state=state2))
+        self.assertEqual(auth_page.brought_to_front, 1)
+        self.assertEqual(email_inp.filled, ["demo@gmail.com"])
+        self.assertTrue(state2["filled_email"])
+        self.assertFalse(state2["clicked_login"])
+
+        # 4) Auth login page with already-filled email input: does NOT overwrite
+        existing_inp = FakeLocator(visible=True, value="other@gmail.com")
+        auth_page2 = FakePage("https://auth.openai.com/log-in", {email_sel: existing_inp})
+        state3 = {"focused": False, "clicked_login": False, "filled_email": False}
+        asyncio.run(web_provider._assist_login_page(FakeBrowser([auth_page2]), account, sel, state=state3))
+        self.assertEqual(existing_inp.filled, [])
+        self.assertEqual(existing_inp.value, "other@gmail.com")
+        self.assertTrue(state3["filled_email"])
+
+    def test_project_rename_syncs_auto_english_slug_and_preserves_custom(self):
+        from backend.pipeline import storage
+
+        client = TestClient(app_mod.app)
+        # 1) Create project with Persian name -> auto-generated english_slug
+        r_create = client.post("/api/projects", json={"name": "پروژه اصلی", "description": "توضیح اولیه"})
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+        p = r_create.json()
+        pid = p["id"]
+        expected_initial = storage.slugify_english("پروژه اصلی", fallback=f"project_{pid}")
+        self.assertEqual(p["english_slug"], expected_initial)
+
+        # 2) Update only name -> auto-syncs english_slug since previous slug was auto-generated
+        r_ren = client.put(f"/api/projects/{pid}", json={"name": "تاریخ معاصر"})
+        self.assertEqual(r_ren.status_code, 200, r_ren.text)
+        p2 = r_ren.json()
+        expected_ren = storage.slugify_english("تاریخ معاصر", fallback=f"project_{pid}")
+        self.assertEqual(p2["name"], "تاریخ معاصر")
+        self.assertEqual(p2["english_slug"], expected_ren)
+        self.assertNotEqual(p2["english_slug"], expected_initial)
+
+        # 3) Explicitly set a custom english_slug -> slugified custom value saved and returned
+        r_custom = client.put(f"/api/projects/{pid}", json={"english_slug": "History Channel!"})
+        self.assertEqual(r_custom.status_code, 200, r_custom.text)
+        p3 = r_custom.json()
+        self.assertEqual(p3["english_slug"], "history_channel")
+
+        # 4) Update only name again -> preserves custom english_slug
+        r_ren2 = client.put(f"/api/projects/{pid}", json={"name": "کانال تاریخ"})
+        self.assertEqual(r_ren2.status_code, 200, r_ren2.text)
+        p4 = r_ren2.json()
+        self.assertEqual(p4["name"], "کانال تاریخ")
+        self.assertEqual(p4["english_slug"], "history_channel")
+
+        # 5) Empty english_slug resets to slug of current name
+        r_reset = client.put(f"/api/projects/{pid}", json={"english_slug": ""})
+        self.assertEqual(r_reset.status_code, 200, r_reset.text)
+        p5 = r_reset.json()
+        self.assertEqual(p5["english_slug"], storage.slugify_english("کانال تاریخ", fallback=f"project_{pid}"))
+
 
 if __name__ == "__main__":
     unittest.main()

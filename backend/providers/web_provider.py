@@ -1326,6 +1326,81 @@ async def probe_running_profile(account: dict) -> dict | None:
                 pass
 
 
+def _resolve_login_url(sel: dict | None = None) -> str:
+    s = sel if sel is not None else load_selectors()
+    return str(s.get("login_url") or "https://chatgpt.com/auth/login")
+
+
+async def _assist_login_page(browser, account: dict, sel: dict, *, state: dict) -> None:
+    """Bring the login tab to front, click 'Log in' once if redirected to logged-out
+    chatgpt.com, and pre-fill the account email once (without auto-clicking Continue)."""
+    target_page = None
+    for ctx in browser.contexts:
+        for page in ctx.pages:
+            if page.is_closed():
+                continue
+            u = (page.url or "").lower()
+            if "auth.openai.com" in u or "/auth/login" in u:
+                target_page = page
+                break
+            if "chatgpt.com" in u and target_page is None:
+                target_page = page
+        if target_page is not None and (
+            "auth.openai.com" in (target_page.url or "").lower()
+            or "/auth/login" in (target_page.url or "").lower()
+        ):
+            break
+    if target_page is None:
+        return
+
+    if not state.get("focused"):
+        try:
+            await target_page.bring_to_front()
+            state["focused"] = True
+        except Exception:
+            pass
+
+    cur_url = (target_page.url or "").lower()
+    email_sel = str(
+        sel.get("login_email_input")
+        or "input[type='email'], input[name='email'], input[name='username'], input[id='email-input']"
+    )
+
+    # 1) If ChatGPT redirected to logged-out landing page, click 'Log in' once
+    if "auth.openai.com" not in cur_url and "/auth/login" not in cur_url and not state.get("clicked_login"):
+        try:
+            has_email_input = await target_page.locator(email_sel).first.is_visible(timeout=400)
+        except Exception:
+            has_email_input = False
+        if not has_email_input:
+            try:
+                btn = target_page.locator(
+                    sel.get(
+                        "login_button",
+                        "[data-testid=login-button], button:has-text('Log in'), a[href*='/auth/login']",
+                    )
+                ).first
+                if await btn.is_visible(timeout=500):
+                    await btn.click(timeout=3000)
+                    state["clicked_login"] = True
+                    return
+            except Exception:
+                pass
+
+    # 2) Pre-fill account email once (never click Continue automatically so Google login stays available)
+    clean_email = (account.get("email") or "").strip()
+    if clean_email and "@" in clean_email and not state.get("filled_email"):
+        try:
+            inp = target_page.locator(email_sel).first
+            if await inp.is_visible(timeout=500):
+                cur_val = (await inp.input_value(timeout=500) or "").strip()
+                if not cur_val:
+                    await inp.fill(clean_email, timeout=2000)
+                state["filled_email"] = True
+        except Exception:
+            pass
+
+
 def start_login_watcher(account: dict, on_signed_in, timeout_sec: int = 600, port: int | None = None) -> None:
     aid = int(account["id"])
     old = _login_watchers.pop(aid, None)
@@ -1339,6 +1414,9 @@ def start_login_watcher(account: dict, on_signed_in, timeout_sec: int = 600, por
         deadline = time.time() + timeout_sec
         pw = None
         browser = None
+        sel = load_selectors()
+        assist_state = {"focused": False, "clicked_login": False, "filled_email": False}
+        ticks = 0
         try:
             while time.time() < deadline:
                 if not await _cdp_alive(target_port):
@@ -1361,9 +1439,14 @@ def start_login_watcher(account: dict, on_signed_in, timeout_sec: int = 600, por
                         except Exception:
                             pass
                         return
+                    try:
+                        await _assist_login_page(browser, account, sel, state=assist_state)
+                    except Exception:
+                        pass
                 except Exception:
                     browser = None
-                await asyncio.sleep(3)
+                ticks += 1
+                await asyncio.sleep(1.5 if ticks <= 10 else 2.5)
         except asyncio.CancelledError:
             return
         except Exception:
@@ -1379,27 +1462,35 @@ def start_login_watcher(account: dict, on_signed_in, timeout_sec: int = 600, por
 
 
 async def open_login(account: dict, settings: dict) -> dict:
-    """Launch a normal Chrome/Edge window on this account's dedicated profile
-    (with remote debugging enabled so WebProvider can attach directly even if
-    the user keeps the window open)."""
+    """Launch a normal Chrome/Edge window directly on ChatGPT's login page for this
+    account's dedicated profile (with remote debugging enabled so WebProvider can
+    attach directly even if the user keeps the window open)."""
     sel = load_selectors()
+    login_url = _resolve_login_url(sel)
     profile = _resolve_profile_dir(account)
     existing_port = _read_devtools_port(profile) or cdp_port_for(account)
     already = await _cdp_alive(existing_port)
-    port = await ensure_browser_running(account, settings, open_url=sel["new_chat_url"], headless=False)
+    port = await ensure_browser_running(account, settings, open_url=login_url, headless=False)
     if already:
-        # Bring up a ChatGPT tab in the already-running browser window
+        # Open the direct login page and bring the tab to front in the already-running browser
         try:
             async with httpx.AsyncClient(timeout=3) as h:
-                r = await h.put(f"http://127.0.0.1:{port}/json/new?{sel['new_chat_url']}")
+                r = await h.put(f"http://127.0.0.1:{port}/json/new?{login_url}")
                 if r.status_code >= 400:
-                    await h.get(f"http://127.0.0.1:{port}/json/new?{sel['new_chat_url']}")
+                    r = await h.get(f"http://127.0.0.1:{port}/json/new?{login_url}")
+                try:
+                    tab_id = (r.json() or {}).get("id")
+                    if tab_id:
+                        await h.get(f"http://127.0.0.1:{port}/json/activate/{tab_id}")
+                except Exception:
+                    pass
         except Exception:
             pass
     return {
         "port": port,
+        "login_url": login_url,
         "message": (
-            f"مرورگر با پروفایل «{account['name']}» باز شد (پورت {port}). "
+            f"مرورگر با پروفایل «{account['name']}» مستقیم روی صفحه ورود ChatGPT باز شد (پورت {port}). "
             "وارد ChatGPT شوید؛ به محض تکمیل ورود، وضعیت اکانت خودکار «متصل و آماده» می‌شود و نشست برای همیشه ذخیره می‌ماند."
         ),
     }
