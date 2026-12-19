@@ -1066,6 +1066,60 @@ def is_premiere_running() -> bool:
         return False
 
 
+def _premiere_pids() -> set[int]:
+    if os.name != "nt":
+        return set()
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            text=True,
+            errors="ignore",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        pids: set[int] = set()
+        for row in csv.reader(out.splitlines()):
+            if len(row) >= 2 and "adobe premiere pro" in row[0].lower():
+                try:
+                    pids.add(int(row[1].strip()))
+                except ValueError:
+                    pass
+        return pids
+    except Exception:
+        return set()
+
+
+def focus_premiere_window() -> bool:
+    """Bring the visible Adobe Premiere Pro main window to the foreground on Windows."""
+    if os.name != "nt":
+        return False
+    pids = _premiere_pids()
+    if not pids:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        focused = False
+
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            nonlocal focused
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid_val = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            if pid_val.value in pids:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                focused = True
+                return False
+            return True
+
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+        return focused
+    except Exception:
+        return False
+
+
 def reveal_xml_in_explorer(xml_path: Path) -> dict:
     resolved = Path(xml_path).resolve()
     if os.name == "nt":
@@ -1080,7 +1134,7 @@ def launch_premiere(
     reveal_fallback: bool = True,
     project_name: str = "",
 ) -> dict:
-    """Queue the timeline for the CEP panel/service and open Premiere Pro or Explorer fallback."""
+    """Queue the timeline for the CEP panel/service and open/focus Premiere Pro (or Explorer fallback if CEP is missing)."""
     try:
         ensure_cep_up_to_date()
     except Exception:
@@ -1088,6 +1142,7 @@ def launch_premiere(
     job = enqueue_premiere_job(xml_path, episode_name=episode_name, project_name=project_name)
     info = resolve_premiere_exe(preferred_version)
     connected = is_bridge_connected()
+    cep_ready = is_cep_installed()
 
     if not info and not connected:
         raise FileNotFoundError(
@@ -1095,6 +1150,10 @@ def launch_premiere(
         )
 
     if connected:
+        try:
+            focus_premiere_window()
+        except Exception:
+            pass
         return {
             "ok": True,
             "launched": False,
@@ -1108,7 +1167,8 @@ def launch_premiere(
         }
 
     started_exe = False
-    if info and not is_premiere_running():
+    running = is_premiere_running()
+    if info and not running:
         popen_kwargs: dict = {
             "cwd": str(Path(info["exe"]).parent),
             "close_fds": True,
@@ -1120,16 +1180,20 @@ def launch_premiere(
             )
         subprocess.Popen([info["exe"]], **popen_kwargs)
         started_exe = True
+    elif running:
+        try:
+            focus_premiere_window()
+        except Exception:
+            pass
 
-    if reveal_fallback:
+    if reveal_fallback and not cep_ready:
         try:
             reveal_xml_in_explorer(xml_path)
         except Exception:
             pass
 
-    cep_ready = is_cep_installed()
     msg = (
-        "فایل XML ساخته شد و پریمیر آماده است؛ در پریمیر از منوی Window → Extensions → ARA AGENT را یک‌بار باز کنید (یا فایل XML را از پوشه بازشده داخل پنل Project بکشید)."
+        "تایم‌لاین در صف ارسال به پریمیر قرار گرفت؛ پریمیر باز/فعال شد و به‌محض اتصال سرویس ARA AGENT پروژه ساخته و چیدمان انجام می‌شود."
         if cep_ready
         else "فایل XML در پوشه بازشده انتخاب شد؛ آن را داخل پنل Project پریمیر بکشید یا پلاگین ۱-کلیکی ARA AGENT را نصب کنید."
     )

@@ -791,6 +791,7 @@ class AnimStudioHardeningTests(unittest.TestCase):
         fake_exe.write_bytes(b"MZ")
         with patch("backend.pipeline.premiere.resolve_premiere_exe", return_value={"version": "2026", "name": "Adobe Premiere Pro 2026", "exe": str(fake_exe)}), \
              patch("backend.pipeline.premiere.is_premiere_running", return_value=False), \
+             patch("backend.pipeline.premiere.is_cep_installed", return_value=False), \
              patch("subprocess.Popen") as mock_popen:
             r_open = client.post(f"/api/episodes/{eid}/premiere/open", json={"version": "2026", "fps": 25, "timing_mode": "fixed"})
             self.assertEqual(r_open.status_code, 200, r_open.text)

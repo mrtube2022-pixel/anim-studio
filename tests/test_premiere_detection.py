@@ -426,6 +426,65 @@ class PremiereDetectionAndVideoTests(unittest.TestCase):
             self.assertTrue((target / "service.html").is_file())
             self.assertIn('ExtensionBundleVersion="1.1.0"', (target / "CSXS" / "manifest.xml").read_text(encoding="utf-8"))
 
+    def test_launch_premiere_focuses_running_and_skips_explorer_when_cep_installed(self):
+        fake_exe = self._make_dummy_exe("Adobe/Adobe Premiere Pro 2026")
+        fake_info = {
+            "version": "2026",
+            "file_version": "26.0.1.3",
+            "name": "Adobe Premiere Pro 2026",
+            "exe": str(fake_exe),
+            "source": "registry",
+        }
+        xml_path = self.root / "ep_focus.xml"
+        xml_path.write_text("<xmeml/>", encoding="utf-8")
+
+        # 1) CEP installed + Premiere already running (not connected yet): focus window, no Popen, no Explorer
+        with patch.object(premiere, "resolve_premiere_exe", return_value=fake_info), \
+             patch.object(premiere, "is_bridge_connected", return_value=False), \
+             patch.object(premiere, "is_cep_installed", return_value=True), \
+             patch.object(premiere, "is_premiere_running", return_value=True), \
+             patch.object(premiere, "ensure_cep_up_to_date", return_value=False), \
+             patch.object(premiere, "focus_premiere_window", return_value=True) as mock_focus, \
+             patch.object(premiere, "reveal_xml_in_explorer") as mock_reveal, \
+             patch("subprocess.Popen") as mock_popen:
+            res1 = premiere.launch_premiere(xml_path, episode_name="Ep1", project_name="Proj1")
+            self.assertTrue(res1["ok"])
+            self.assertFalse(res1["launched"])
+            self.assertEqual(res1["mode"], "cep_queued")
+            mock_focus.assert_called_once()
+            mock_popen.assert_not_called()
+            mock_reveal.assert_not_called()
+
+        # 2) CEP installed + Premiere NOT running: launch Premiere exe, NO Explorer
+        with patch.object(premiere, "resolve_premiere_exe", return_value=fake_info), \
+             patch.object(premiere, "is_bridge_connected", return_value=False), \
+             patch.object(premiere, "is_cep_installed", return_value=True), \
+             patch.object(premiere, "is_premiere_running", return_value=False), \
+             patch.object(premiere, "ensure_cep_up_to_date", return_value=False), \
+             patch.object(premiere, "reveal_xml_in_explorer") as mock_reveal, \
+             patch("subprocess.Popen") as mock_popen:
+            res2 = premiere.launch_premiere(xml_path, episode_name="Ep1", project_name="Proj1")
+            self.assertTrue(res2["ok"])
+            self.assertTrue(res2["launched"])
+            self.assertEqual(res2["mode"], "cep_queued")
+            mock_popen.assert_called_once()
+            mock_reveal.assert_not_called()
+
+        # 3) CEP NOT installed + Premiere NOT running: launch Premiere exe AND open Explorer fallback
+        with patch.object(premiere, "resolve_premiere_exe", return_value=fake_info), \
+             patch.object(premiere, "is_bridge_connected", return_value=False), \
+             patch.object(premiere, "is_cep_installed", return_value=False), \
+             patch.object(premiere, "is_premiere_running", return_value=False), \
+             patch.object(premiere, "ensure_cep_up_to_date", return_value=False), \
+             patch.object(premiere, "reveal_xml_in_explorer") as mock_reveal, \
+             patch("subprocess.Popen") as mock_popen:
+            res3 = premiere.launch_premiere(xml_path, episode_name="Ep1", project_name="Proj1")
+            self.assertTrue(res3["ok"])
+            self.assertTrue(res3["launched"])
+            self.assertEqual(res3["mode"], "explorer_fallback")
+            mock_popen.assert_called_once()
+            mock_reveal.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

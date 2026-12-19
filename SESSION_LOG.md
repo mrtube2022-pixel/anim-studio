@@ -5,7 +5,11 @@
 ## وضعیت فعلی (2026-12-19)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
 - **وضعیت تست‌ها و بیلد:** ۴۶ از ۴۷ تست بک‌اند پاس (خطای تمیزکاری فایل موقت `gem_out.png` در `test_gemini_provider_and_per_project_switching` روی ویندوز از قبل موجود بوده است)، `0` خطای TypeScript و بیلد نهایی `frontend/dist/` آماده.
-- **تغییر جدید (2026-12-19) — سرویس پس‌زمینه خودکار CEP پریمیر (v1.1.0) و ساخت پروژه بر اساس نام پروژه/قسمت:**
+- **تغییر جدید (2026-12-19) — فوکوس روی پنجره پریمیر و حذف باز شدن ناخواسته پوشه (Explorer) هنگام نصب بودن CEP:**
+  - افزودن `focus_premiere_window()` (و `_premiere_pids()`) در `backend/pipeline/premiere.py` برای آوردن پنجره اصلی پریمیر به جلو وقتی از قبل باز است.
+  - اصلاح `launch_premiere()`: در صورت نصب بودن پلاگین CEP، هنگام کلیک روی «باز کردن در پریمیر و چیدمان ریل»، فقط پریمیر باز یا فوکوس می‌شود و دیگر پنجره File Explorer روی آن باز نمی‌شود (پوشه فقط در حالت نبود پلاگین CEP یا با دکمه اختصاصی نمایش پوشه باز می‌شود).
+  - افزودن تست `test_launch_premiere_focuses_running_and_skips_explorer_when_cep_installed` در `tests/test_premiere_detection.py` و پچ `is_cep_installed=False` در `test_studio.py`.
+- **تغییر قبلی (2026-12-19) — سرویس پس‌زمینه خودکار CEP پریمیر (v1.1.0) و ساخت پروژه بر اساس نام پروژه/قسمت:**
   - ارتقای `backend/premiere_cep/CSXS/manifest.xml` به نسخه `1.1.0` و افزودن اکستنشن نامرئی `com.araagent.premiere.service` (`<Type>Custom</Type>`, `<AutoVisible>false</AutoVisible>`, `<StartOn><Event>applicationActivate</Event></StartOn>`) همراه با `backend/premiere_cep/service.html` تا به محض باز شدن پریمیر، حتی بدون باز کردن دستی پنل، خودکار متصل شود و تایم‌لاین را روی ریل بچیند.
   - ایمن‌سازی `araImportXml` در `backend/premiere_cep/jsx/host.jsx`: بررسی وجود XML، باز کردن `.prproj` موجود با `app.openDocument` یا ساخت `.prproj` جدید با `app.newProject`، بررسی آماده بودن `app.project.rootItem` و ذخیره خودکار (`app.project.save()`).
   - در `backend/pipeline/premiere.py`: افزودن `ensure_cep_up_to_date()` (اجرای خودکار در `launch_premiere`)، یکتاسازی کارهای تکراری `import_xml` در `enqueue_premiere_job` و نام‌گذاری `.prproj` به صورت `<project_name>_<episode_name>.prproj`.
