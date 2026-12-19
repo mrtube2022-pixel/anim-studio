@@ -377,6 +377,55 @@ class PremiereDetectionAndVideoTests(unittest.TestCase):
         self.assertIsNone(premiere.pop_pending_job(""))
         self.assertEqual(premiere.bridge_status()["project_name"], "Demo.prproj")
 
+    def test_enqueue_premiere_job_dedup_and_project_episode_naming(self):
+        xml_path = self.root / "ep1" / "timeline.xml"
+        xml_path.parent.mkdir(parents=True, exist_ok=True)
+        xml_path.write_text("<xmeml/>", encoding="utf-8")
+
+        j1 = premiere.enqueue_premiere_job(xml_path, episode_name="قسمت ۱۱", project_name="تاریخ معاصر")
+        j2 = premiere.enqueue_premiere_job(xml_path, episode_name="قسمت ۱۱", project_name="تاریخ معاصر")
+        self.assertNotEqual(j1["id"], j2["id"])
+        self.assertEqual(j2["prproj_path"], str(xml_path.resolve().parent / "تاریخ معاصر_قسمت ۱۱.prproj"))
+        self.assertEqual(j2["project_name"], "تاریخ معاصر")
+        self.assertEqual(j2["episode_name"], "قسمت ۱۱")
+
+        with premiere._BRIDGE_LOCK:
+            matching = [j for j in premiere._PENDING_JOBS if j.get("xml_path") == str(xml_path.resolve())]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["id"], j2["id"])
+
+        # Fallback without project_name keeps xml stem .prproj
+        j3 = premiere.enqueue_premiere_job(xml_path, episode_name="EpOnly")
+        self.assertEqual(j3["prproj_path"], str(xml_path.resolve().with_suffix(".prproj")))
+
+    def test_cep_background_service_and_auto_update(self):
+        target = self.root / "cep_ext"
+        with patch.object(premiere, "ensure_csxs_debug_mode", return_value=True):
+            res = premiere.install_cep_extension(target_dir=target)
+            self.assertTrue(res["ok"])
+            self.assertTrue((target / "service.html").is_file())
+            manifest = (target / "CSXS" / "manifest.xml").read_text(encoding="utf-8")
+            self.assertIn("com.araagent.premiere.service", manifest)
+            self.assertIn("applicationActivate", manifest)
+            self.assertIn('ExtensionBundleVersion="1.1.0"', manifest)
+            host_jsx = (target / "jsx" / "host.jsx").read_text(encoding="utf-8")
+            self.assertIn("app.openDocument(prprojPath)", host_jsx)
+            self.assertIn("app.newProject(prprojPath)", host_jsx)
+            self.assertIn("app.project.save()", host_jsx)
+
+            # Up-to-date extension should not reinstall
+            self.assertFalse(premiere.ensure_cep_up_to_date(target_dir=target))
+
+            # Simulate outdated 1.0.0 extension missing service.html
+            (target / "service.html").unlink()
+            (target / "CSXS" / "manifest.xml").write_text(
+                manifest.replace('ExtensionBundleVersion="1.1.0"', 'ExtensionBundleVersion="1.0.0"'),
+                encoding="utf-8",
+            )
+            self.assertTrue(premiere.ensure_cep_up_to_date(target_dir=target))
+            self.assertTrue((target / "service.html").is_file())
+            self.assertIn('ExtensionBundleVersion="1.1.0"', (target / "CSXS" / "manifest.xml").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

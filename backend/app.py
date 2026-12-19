@@ -2539,6 +2539,7 @@ def open_episode_in_premiere(eid: int, body: Optional[PremiereOpenIn] = None):
             xml_path,
             preferred_version=pref_ver,
             episode_name=ep["name"],
+            project_name=str((proj or {}).get("name") or ""),
         )
     except (ValueError, FileNotFoundError) as e:
         err(str(e))
@@ -3017,6 +3018,7 @@ def send_video_to_premiere(vid: int, body: Optional[VideoPremiereIn] = None):
             xml_path,
             preferred_version=pref_ver,
             episode_name=ep["name"],
+            project_name=str((proj or {}).get("name") or ""),
         )
     except (ValueError, FileNotFoundError) as e:
         err(str(e))

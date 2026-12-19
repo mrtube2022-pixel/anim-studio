@@ -910,6 +910,32 @@ def install_cep_extension(target_dir: Path | None = None) -> dict:
     }
 
 
+def ensure_cep_up_to_date(target_dir: Path | None = None) -> bool:
+    """Refresh the installed CEP extension automatically when the bundled version differs."""
+    if not is_cep_installed(target_dir):
+        return False
+    dst = target_dir or cep_install_dir()
+    checks = (
+        ("CSXS/manifest.xml", CEP_SRC_DIR / "CSXS" / "manifest.xml"),
+        ("jsx/host.jsx", CEP_SRC_DIR / "jsx" / "host.jsx"),
+    )
+    outdated = not (dst / "service.html").is_file()
+    if not outdated:
+        for rel, src in checks:
+            dst_file = dst / rel
+            try:
+                if not dst_file.is_file() or dst_file.read_bytes() != src.read_bytes():
+                    outdated = True
+                    break
+            except OSError:
+                outdated = True
+                break
+    if not outdated:
+        return False
+    install_cep_extension(target_dir)
+    return True
+
+
 def record_bridge_heartbeat(project_name: str = "") -> None:
     global _LAST_HEARTBEAT, _LAST_PROJECT
     with _BRIDGE_LOCK:
@@ -924,18 +950,31 @@ def is_bridge_connected() -> bool:
         return (time.time() - _LAST_HEARTBEAT) <= 8.0
 
 
-def enqueue_premiere_job(xml_path: Path, episode_name: str = "") -> dict:
+def enqueue_premiere_job(xml_path: Path, episode_name: str = "", project_name: str = "") -> dict:
     global _LAST_JOB
     resolved = Path(xml_path).resolve()
+    ep_label = (episode_name or resolved.stem).strip()
+    proj_clean = (project_name or "").strip()
+    if proj_clean:
+        prproj_name = f"{storage.safe_name(proj_clean)}_{storage.safe_name(ep_label)}.prproj"
+        prproj_path = resolved.parent / prproj_name
+    else:
+        prproj_path = resolved.with_suffix(".prproj")
     job = {
         "id": uuid.uuid4().hex[:12],
         "type": "import_xml",
         "xml_path": str(resolved),
-        "prproj_path": str(resolved.with_suffix(".prproj")),
-        "episode_name": (episode_name or resolved.stem).strip(),
+        "prproj_path": str(prproj_path),
+        "episode_name": ep_label,
+        "project_name": proj_clean,
         "created_at": time.time(),
     }
+    norm_xml = str(resolved).lower()
     with _BRIDGE_LOCK:
+        _PENDING_JOBS[:] = [
+            j for j in _PENDING_JOBS
+            if not (j.get("type") == "import_xml" and str(j.get("xml_path") or "").lower() == norm_xml)
+        ]
         _PENDING_JOBS.append(job)
         _LAST_JOB = dict(job)
     return dict(job)
@@ -1039,9 +1078,14 @@ def launch_premiere(
     preferred_version: str = "auto",
     episode_name: str = "",
     reveal_fallback: bool = True,
+    project_name: str = "",
 ) -> dict:
-    """Queue the timeline for the CEP panel and open Premiere Pro or Explorer fallback."""
-    job = enqueue_premiere_job(xml_path, episode_name=episode_name)
+    """Queue the timeline for the CEP panel/service and open Premiere Pro or Explorer fallback."""
+    try:
+        ensure_cep_up_to_date()
+    except Exception:
+        pass
+    job = enqueue_premiere_job(xml_path, episode_name=episode_name, project_name=project_name)
     info = resolve_premiere_exe(preferred_version)
     connected = is_bridge_connected()
 

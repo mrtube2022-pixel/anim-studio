@@ -475,6 +475,7 @@ def refresh_status(plan_id: int, episode_id: int):
                         xml_path,
                         preferred_version=str(s.get("premiere_version") or "auto"),
                         episode_name=ep["name"],
+                        project_name=str((proj or {}).get("name") or ""),
                     )
                     runner._log(f"پریمیر ({res['name']}) به‌صورت خودکار با {summary['plans_included']} پلان ارسال شد.")
         except Exception as e:

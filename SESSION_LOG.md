@@ -4,8 +4,14 @@
 
 ## وضعیت فعلی (2026-12-19)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
-- **وضعیت تست‌ها و بیلد:** ۴۴ از ۴۵ تست بک‌اند پاس (خطای تمیزکاری فایل موقت `gem_out.png` در `test_gemini_provider_and_per_project_switching` روی ویندوز از قبل موجود بوده است)، `0` خطای TypeScript و بیلد نهایی `frontend/dist/` آماده.
-- **تغییر جدید (2026-12-19) — بهبود فرایند لاگین مستقیم ChatGPT Web و رفع مشکل نام‌گذاری پروژه:**
+- **وضعیت تست‌ها و بیلد:** ۴۶ از ۴۷ تست بک‌اند پاس (خطای تمیزکاری فایل موقت `gem_out.png` در `test_gemini_provider_and_per_project_switching` روی ویندوز از قبل موجود بوده است)، `0` خطای TypeScript و بیلد نهایی `frontend/dist/` آماده.
+- **تغییر جدید (2026-12-19) — سرویس پس‌زمینه خودکار CEP پریمیر (v1.1.0) و ساخت پروژه بر اساس نام پروژه/قسمت:**
+  - ارتقای `backend/premiere_cep/CSXS/manifest.xml` به نسخه `1.1.0` و افزودن اکستنشن نامرئی `com.araagent.premiere.service` (`<Type>Custom</Type>`, `<AutoVisible>false</AutoVisible>`, `<StartOn><Event>applicationActivate</Event></StartOn>`) همراه با `backend/premiere_cep/service.html` تا به محض باز شدن پریمیر، حتی بدون باز کردن دستی پنل، خودکار متصل شود و تایم‌لاین را روی ریل بچیند.
+  - ایمن‌سازی `araImportXml` در `backend/premiere_cep/jsx/host.jsx`: بررسی وجود XML، باز کردن `.prproj` موجود با `app.openDocument` یا ساخت `.prproj` جدید با `app.newProject`، بررسی آماده بودن `app.project.rootItem` و ذخیره خودکار (`app.project.save()`).
+  - در `backend/pipeline/premiere.py`: افزودن `ensure_cep_up_to_date()` (اجرای خودکار در `launch_premiere`)، یکتاسازی کارهای تکراری `import_xml` در `enqueue_premiere_job` و نام‌گذاری `.prproj` به صورت `<project_name>_<episode_name>.prproj`.
+  - پاس دادن `project_name` از `backend/pipeline/queue.py` و `backend/app.py` به `launch_premiere`.
+  - افزودن تست‌های واحد `test_enqueue_premiere_job_dedup_and_project_episode_naming` و `test_cep_background_service_and_auto_update` در `tests/test_premiere_detection.py`.
+- **تغییر قبلی (2026-12-19) — بهبود فرایند لاگین مستقیم ChatGPT Web و رفع مشکل نام‌گذاری پروژه:**
   - **لاگین مستقیم ChatGPT Web:**
     - باز کردن مستقیم صفحه ورود `https://chatgpt.com/auth/login` در `open_login` و فعال‌سازی تب جدید با CDP (`/json/activate/{tab_id}`) در صورت باز بودن مرورگر.
     - افزودن `_assist_login_page` در `start_login_watcher` (و سلکتورهای `login_url` و `login_email_input` در `web_selectors.json`):

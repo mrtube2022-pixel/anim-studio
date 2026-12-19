@@ -12,12 +12,22 @@ function araPing() {
 
 function araImportXml(xmlPath, prprojPath, seqName) {
     try {
+        var xmlFile = new File(xmlPath);
+        if (!xmlFile || !xmlFile.exists) {
+            return "ERR|فایل XML پیدا نشد: " + xmlPath;
+        }
+
         var needProject = false;
         if (!app.project || !app.project.rootItem) {
             needProject = true;
         } else {
             try {
-                if (!app.project.path && app.project.rootItem.children.numItems === 0) {
+                var curPath = _araNormPath(app.project.path || "");
+                var targetPath = _araNormPath(prprojPath || "");
+                var isEmpty = app.project.rootItem.children.numItems === 0;
+                if (!curPath && isEmpty) {
+                    needProject = true;
+                } else if (targetPath && curPath !== targetPath && isEmpty) {
                     needProject = true;
                 }
             } catch (errCheck) {
@@ -26,7 +36,16 @@ function araImportXml(xmlPath, prprojPath, seqName) {
         }
 
         if (needProject && prprojPath) {
-            app.newProject(prprojPath);
+            var pf = new File(prprojPath);
+            if (pf.exists) {
+                app.openDocument(prprojPath);
+            } else {
+                app.newProject(prprojPath);
+            }
+        }
+
+        if (!app.project || !app.project.rootItem) {
+            return "ERR|امکان باز کردن یا ساخت پروژه پریمیر وجود نداشت.";
         }
 
         var beforeIds = {};
@@ -58,12 +77,14 @@ function araImportXml(xmlPath, prprojPath, seqName) {
 
         if (targetSeq && targetSeq.sequenceID) {
             app.project.openSequence(targetSeq.sequenceID);
+            try { app.project.save(); } catch (eSave) {}
             return "OK|" + (targetSeq.name || seqName || "Sequence");
         }
 
         if (!imported) {
             return "ERR|Import returned false for XML";
         }
+        try { app.project.save(); } catch (eSave2) {}
         return "OK|" + (seqName || "imported");
     } catch (e) {
         return "ERR|" + String(e);
