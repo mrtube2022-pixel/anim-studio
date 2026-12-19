@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ExtensionManifest Version="7.0"
                    ExtensionBundleId="com.araagent.premiere"
-                   ExtensionBundleVersion="1.1.0"
+                   ExtensionBundleVersion="1.2.0"
                    ExtensionBundleName="ARA AGENT"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
-    <Extension Id="com.araagent.premiere.panel" Version="1.1.0" />
-    <Extension Id="com.araagent.premiere.service" Version="1.1.0" />
+    <Extension Id="com.araagent.premiere.panel" Version="1.2.0" />
+    <Extension Id="com.araagent.premiere.service" Version="1.2.0" />
   </ExtensionList>
   <ExecutionEnvironment>
     <HostList>
@@ -62,11 +62,20 @@
         <Lifecycle>
           <AutoVisible>false</AutoVisible>
           <StartOn>
+            <Event>com.adobe.csxs.events.ApplicationActivate</Event>
+            <Event>com.adobe.csxs.events.ApplicationInitialized</Event>
+            <Event>com.adobe.csxs.events.AppOnline</Event>
             <Event>applicationActivate</Event>
           </StartOn>
         </Lifecycle>
         <UI>
           <Type>Custom</Type>
+          <Geometry>
+            <Size>
+              <Height>100</Height>
+              <Width>100</Width>
+            </Size>
+          </Geometry>
         </UI>
       </DispatchInfo>
     </Extension>

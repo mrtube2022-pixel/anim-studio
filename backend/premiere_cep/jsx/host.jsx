@@ -37,10 +37,19 @@ function araImportXml(xmlPath, prprojPath, seqName) {
 
         if (needProject && prprojPath) {
             var pf = new File(prprojPath);
+            if (pf.parent && !pf.parent.exists) {
+                try { pf.parent.create(); } catch (eMk) {}
+            }
             if (pf.exists) {
-                app.openDocument(prprojPath);
+                var opened = app.openDocument(prprojPath);
+                if (!opened && (!app.project || !app.project.rootItem)) {
+                    return "ERR|خطا در باز کردن پروژه موجود: " + prprojPath;
+                }
             } else {
-                app.newProject(prprojPath);
+                var created = app.newProject(prprojPath);
+                if (!created && (!app.project || !app.project.rootItem)) {
+                    return "ERR|خطا در ساخت پروژه جدید: " + prprojPath;
+                }
             }
         }
 

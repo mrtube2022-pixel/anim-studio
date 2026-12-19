@@ -5,7 +5,12 @@
 ## وضعیت فعلی (2026-12-19)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
 - **وضعیت تست‌ها و بیلد:** ۴۶ از ۴۷ تست بک‌اند پاس (خطای تمیزکاری فایل موقت `gem_out.png` در `test_gemini_provider_and_per_project_switching` روی ویندوز از قبل موجود بوده است)، `0` خطای TypeScript و بیلد نهایی `frontend/dist/` آماده.
-- **تغییر جدید (2026-12-19) — فوکوس روی پنجره پریمیر و حذف باز شدن ناخواسته پوشه (Explorer) هنگام نصب بودن CEP:**
+- **تغییر جدید (2026-12-19) — اصلاح راه‌اندازی خودکار سرویس پس‌زمینه CEP پریمیر (v1.2.0):**
+  - در `backend/premiere_cep/CSXS/manifest.xml`: ارتقا به `1.2.0`، افزودن `<Geometry>` الزامی به بلوک `<UI><Type>Custom</Type></UI>` اکستنشن پس‌زمینه `com.araagent.premiere.service` و تکمیل رویدادهای `<StartOn>` مخصوص پریمیر (`com.adobe.csxs.events.ApplicationActivate`، `com.adobe.csxs.events.ApplicationInitialized`، `com.adobe.csxs.events.AppOnline` و `applicationActivate`).
+  - در `backend/premiere_cep/js/main.js`: جلوگیری از مصرف صف `/api/premiere/pending` تا زمانی که `window.__adobe_cep__.evalScript` آماده نشده باشد.
+  - در `backend/premiere_cep/jsx/host.jsx`: ایجاد خودکار پوشه والد `.prproj` (`pf.parent.create()`) و بازگرداندن پیام خطای واضح در صورت شکست `app.openDocument` یا `app.newProject`.
+  - به‌روزرسانی تست `test_cep_background_service_and_auto_update` در `tests/test_premiere_detection.py` (۱۲ از ۱۲ تست پریمیر پاس).
+- **تغییر قبلی (2026-12-19) — فوکوس روی پنجره پریمیر و حذف باز شدن ناخواسته پوشه (Explorer) هنگام نصب بودن CEP:**
   - افزودن `focus_premiere_window()` (و `_premiere_pids()`) در `backend/pipeline/premiere.py` برای آوردن پنجره اصلی پریمیر به جلو وقتی از قبل باز است.
   - اصلاح `launch_premiere()`: در صورت نصب بودن پلاگین CEP، هنگام کلیک روی «باز کردن در پریمیر و چیدمان ریل»، فقط پریمیر باز یا فوکوس می‌شود و دیگر پنجره File Explorer روی آن باز نمی‌شود (پوشه فقط در حالت نبود پلاگین CEP یا با دکمه اختصاصی نمایش پوشه باز می‌شود).
   - افزودن تست `test_launch_premiere_focuses_running_and_skips_explorer_when_cep_installed` در `tests/test_premiere_detection.py` و پچ `is_cep_installed=False` در `test_studio.py`.

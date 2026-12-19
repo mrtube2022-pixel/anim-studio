@@ -406,25 +406,30 @@ class PremiereDetectionAndVideoTests(unittest.TestCase):
             self.assertTrue((target / "service.html").is_file())
             manifest = (target / "CSXS" / "manifest.xml").read_text(encoding="utf-8")
             self.assertIn("com.araagent.premiere.service", manifest)
-            self.assertIn("applicationActivate", manifest)
-            self.assertIn('ExtensionBundleVersion="1.1.0"', manifest)
+            self.assertIn("com.adobe.csxs.events.ApplicationActivate", manifest)
+            self.assertIn("com.adobe.csxs.events.ApplicationInitialized", manifest)
+            self.assertIn('ExtensionBundleVersion="1.2.0"', manifest)
+            svc_block = manifest.split('Id="com.araagent.premiere.service"', 1)[1]
+            self.assertIn("<Geometry>", svc_block)
+            self.assertIn("<Type>Custom</Type>", svc_block)
             host_jsx = (target / "jsx" / "host.jsx").read_text(encoding="utf-8")
             self.assertIn("app.openDocument(prprojPath)", host_jsx)
             self.assertIn("app.newProject(prprojPath)", host_jsx)
+            self.assertIn("pf.parent.create()", host_jsx)
             self.assertIn("app.project.save()", host_jsx)
 
             # Up-to-date extension should not reinstall
             self.assertFalse(premiere.ensure_cep_up_to_date(target_dir=target))
 
-            # Simulate outdated 1.0.0 extension missing service.html
+            # Simulate outdated 1.1.0 extension missing service.html
             (target / "service.html").unlink()
             (target / "CSXS" / "manifest.xml").write_text(
-                manifest.replace('ExtensionBundleVersion="1.1.0"', 'ExtensionBundleVersion="1.0.0"'),
+                manifest.replace('ExtensionBundleVersion="1.2.0"', 'ExtensionBundleVersion="1.1.0"'),
                 encoding="utf-8",
             )
             self.assertTrue(premiere.ensure_cep_up_to_date(target_dir=target))
             self.assertTrue((target / "service.html").is_file())
-            self.assertIn('ExtensionBundleVersion="1.1.0"', (target / "CSXS" / "manifest.xml").read_text(encoding="utf-8"))
+            self.assertIn('ExtensionBundleVersion="1.2.0"', (target / "CSXS" / "manifest.xml").read_text(encoding="utf-8"))
 
     def test_launch_premiere_focuses_running_and_skips_explorer_when_cep_installed(self):
         fake_exe = self._make_dummy_exe("Adobe/Adobe Premiere Pro 2026")

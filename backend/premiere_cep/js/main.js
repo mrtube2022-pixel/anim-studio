@@ -36,6 +36,7 @@
 
   function getProjectName(cb) {
     evalJSX("araPing()", function (res) {
+      var bridgeOk = !(typeof res === "string" && res.indexOf("ERR|CEP bridge unavailable") === 0);
       var proj = "";
       if (typeof res === "string" && res.indexOf("OK|") === 0) {
         proj = res.slice(3);
@@ -43,7 +44,7 @@
       if (projectInfo) {
         projectInfo.textContent = "پروژه فعال: " + (proj || "بدون پروژه باز");
       }
-      cb(proj);
+      cb(proj, bridgeOk);
     });
   }
 
@@ -133,7 +134,8 @@
 
   function pollPending() {
     if (inFlight) return;
-    getProjectName(function (projName) {
+    getProjectName(function (projName, bridgeOk) {
+      if (!bridgeOk) return;
       var url = BASE_URL + "/api/premiere/pending?project=" + encodeURIComponent(projName || "");
       fetch(url, { cache: "no-store" })
         .then(function (r) {
