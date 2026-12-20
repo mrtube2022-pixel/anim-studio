@@ -258,7 +258,7 @@ function ImageCard({
             type="text"
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            placeholder="دلیل رد یا نکته برای یادگیری (اختیاری)..."
+            placeholder="یادداشت..."
             style={{ padding: "6px 10px", fontSize: 13 }}
           />
           {comment !== (img.comment || "") && img.review !== "pending" && (
@@ -1007,7 +1007,7 @@ export function Gallery({
             ) : bridge?.installed ? (
               <>
                 <span className="pill" style={{ fontSize: 12 }}>
-                  پلاگین نصب است — در پریمیر از منوی Window → Extensions → ARA AGENT را باز کنید
+                  پلاگین نصب است (Window → Extensions → ARA AGENT)
                 </span>
                 <button
                   type="button"
@@ -1446,7 +1446,7 @@ export function Gallery({
             )}
 
             <div style={{ fontSize: 14, color: "var(--text)", marginTop: 6 }}>
-              <span className="muted" style={{ fontWeight: 600 }}>توصیف تصویر (موضوع): </span>
+              <span className="muted" style={{ fontWeight: 600 }}>پرامپت: </span>
               {p.frame_text}
             </div>
 
@@ -1661,7 +1661,7 @@ export function Gallery({
                       const val = e.target.value;
                       setVideoPrompts((prev) => ({ ...prev, [p.id!]: val }));
                     }}
-                    placeholder="پرامپت حرکت و ویدیو برای این پلان..."
+                    placeholder="پرامپت ویدیو..."
                   />
 
                   <button

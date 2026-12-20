@@ -585,9 +585,7 @@ export function DecoupageEditor({
                 {episode.visual_bible}
               </div>
             ) : (
-              <div className="muted" style={{ fontSize: 12.5 }}>
-                برای حفظ پیوستگی رنگ، نور و لباس کاراکترها در پلان‌های این قسمت، دکمه «ساخت» را بزنید.
-              </div>
+              <div className="muted" style={{ fontSize: 12.5 }}>هنوز ساخته نشده است.</div>
             )}
           </div>
         )}
@@ -666,24 +664,24 @@ export function DecoupageEditor({
       {stage === "prompts" && showRedoBox && (
         <div className="redecoupage-box">
           <div className="spread" style={{ marginBottom: 8 }}>
-            <strong style={{ fontSize: 13.5 }}>ساخت مجدد پرامپت فارسی و انگلیسی با اصلاحیه دلخواه شما:</strong>
+            <strong style={{ fontSize: 13.5 }}>بازنویسی پرامپت‌ها</strong>
             <select
-              style={{ width: "auto", minWidth: 230, maxWidth: "100%", padding: "5px 10px", minHeight: 34 }}
+              style={{ width: "auto", minWidth: 165, maxWidth: "100%", padding: "5px 10px", minHeight: 34 }}
               value={style}
               disabled={anyBusy}
               onChange={(e) => setStyle(e.target.value as DirectingStyle)}
             >
-              <option value="smart">هوشمند و تطبیقی (تحلیل هدف نویسنده)</option>
-              <option value="balanced">متعادل و هوشمند</option>
+              <option value="smart">هوشمند</option>
+              <option value="balanced">متعادل</option>
               <option value="literal">وفادار به متن</option>
-              <option value="ironic">طنز و تضاد تصویری</option>
+              <option value="ironic">طنز و تضاد</option>
             </select>
           </div>
           <div className="row">
             <input
               style={{ flex: 1, minWidth: 240 }}
               type="text"
-              placeholder="چه تغییری در پرامپت‌ها بدهد؟ (اختیاری — مثلاً: زاویه دوربین نزدیک‌تر باشد، رنگ لباس آبی شود...)"
+              placeholder="اصلاحیه دلخواه..."
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}
             />

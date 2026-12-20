@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, Clapperboard, ExternalLink, FolderOpen, Globe, ImagePlus, Key, Loader2, Mail, Plus, RotateCcw, Sparkles, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Clapperboard, ExternalLink, FolderOpen, Globe, ImagePlus, Key, ListFilter, Loader2, Mail, Plus, RotateCcw, SlidersHorizontal, Sparkles, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { Account, api, Assets, ChromeProfile, DirectingStyle, EpisodeSummary, Project, ProjectStyle, Rule, Sample, Settings, VideoAccount, VideoSitePreset } from "../api";
 import { AspectRatioPicker, ChromeIcon, GeminiIcon, OpenAIIcon, VideoProviderLogo, VideoSiteLogo } from "./ProviderIcons";
 
@@ -578,12 +578,9 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
     }
   }
 
-  const Toggle = ({ label, desc, k }: { label: string; desc?: string; k: keyof Settings }) => (
+  const Toggle = ({ label, k }: { label: string; desc?: string; k: keyof Settings }) => (
     <div className="toggle-row">
-      <div>
-        <div style={{ fontWeight: 500 }}>{label}</div>
-        {desc && <div className="muted">{desc}</div>}
-      </div>
+      <div style={{ fontWeight: 500, fontSize: 13 }}>{label}</div>
       <label className="switch">
         <input type="checkbox" checked={Boolean(draft[k])} onChange={(e) => savePatch({ [k]: e.target.checked })} />
         <span className="slider" />
@@ -593,28 +590,56 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
 
   return (
     <div className="backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal settings-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <div className="row" style={{ flexWrap: "wrap" }}>
-            <strong>{project ? `تنظیمات (${project.name})` : "تنظیمات سراسری استودیو"}</strong>
-            <div className="segmented">
-              {project && (
-                <>
-                  <button className={tab === "project" ? "active" : ""} onClick={() => setTab("project")}>این پروژه</button>
-                  <button className={tab === "assets" ? "active" : ""} onClick={() => setTab("assets")}>پرامپت و رفرنس</button>
-                  <button className={tab === "learning" ? "active" : ""} onClick={() => setTab("learning")}>یادگیری و نمونه‌ها ({samples.length})</button>
-                  <button className={tab === "rules" ? "active" : ""} onClick={() => setTab("rules")}>باید/نباید ({rules.length})</button>
-                </>
-              )}
-              <button className={tab === "accounts" ? "active" : ""} onClick={() => setTab("accounts")}>اکانت‌ها ({accounts.length})</button>
-              <button className={tab === "video" ? "active" : ""} onClick={() => setTab("video")}>ویدیو (مرحله ۵)</button>
-              <button className={tab === "general" ? "active" : ""} onClick={() => setTab("general")}>سراسری و مرورگر</button>
-            </div>
+          <div className="row" style={{ gap: 8 }}>
+            <SlidersHorizontal size={16} color="var(--accent)" />
+            <strong>{project ? project.name : "تنظیمات"}</strong>
           </div>
           <button className="sm ghost" onClick={onClose}><X size={16} /></button>
         </div>
 
-        <div className="modal-body">
+        <div className="settings-layout">
+          <nav className="settings-sidebar" aria-label="بخش‌های تنظیمات">
+            {project && (
+              <>
+                <button className={`settings-nav-item ${tab === "project" ? "active" : ""}`} onClick={() => setTab("project")}>
+                  <FolderOpen size={15} />
+                  <span>پروژه</span>
+                </button>
+                <button className={`settings-nav-item ${tab === "assets" ? "active" : ""}`} onClick={() => setTab("assets")}>
+                  <ImagePlus size={15} />
+                  <span>پرامپت و رفرنس</span>
+                </button>
+                <button className={`settings-nav-item ${tab === "learning" ? "active" : ""}`} onClick={() => setTab("learning")}>
+                  <Sparkles size={15} />
+                  <span>یادگیری</span>
+                  {samples.length > 0 && <span className="settings-nav-badge">{samples.length}</span>}
+                </button>
+                <button className={`settings-nav-item ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
+                  <ListFilter size={15} />
+                  <span>باید / نباید</span>
+                  {rules.length > 0 && <span className="settings-nav-badge">{rules.length}</span>}
+                </button>
+                <div className="settings-nav-divider" />
+              </>
+            )}
+            <button className={`settings-nav-item ${tab === "accounts" ? "active" : ""}`} onClick={() => setTab("accounts")}>
+              <Users size={15} />
+              <span>اکانت‌ها</span>
+              <span className="settings-nav-badge">{accounts.length}</span>
+            </button>
+            <button className={`settings-nav-item ${tab === "video" ? "active" : ""}`} onClick={() => setTab("video")}>
+              <Clapperboard size={15} />
+              <span>ویدیو</span>
+            </button>
+            <button className={`settings-nav-item ${tab === "general" ? "active" : ""}`} onClick={() => setTab("general")}>
+              <Globe size={15} />
+              <span>سراسری</span>
+            </button>
+          </nav>
+
+          <div className="settings-content">
           {modalNotice && (
             <div
               className={`banner ${modalNotice.error ? "error" : ""}`}
@@ -635,35 +660,60 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
           )}
           {tab === "project" && projDraft && (
             <>
-              <div className="banner" style={{ marginBottom: 14 }}>
-                <span>این تنظیمات فقط مخصوص پروژه <strong>«{projDraft.name}»</strong> است و با سایر پروژه‌ها تداخل ندارد.</span>
-              </div>
-
-              <div className="grid-2">
-                <div className="field">
-                  <label>نام پروژه</label>
-                  <div className="row" style={{ flexWrap: "nowrap" }}>
-                    <input
-                      type="text"
-                      value={projDraft.name}
-                      onChange={(e) => {
-                        dirtyProjFieldsRef.current.add("name");
-                        setProjDraft({ ...projDraft, name: e.target.value });
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          saveProjectIdentity();
-                        }
-                      }}
-                    />
-                    <button className="sm" onClick={saveProjectIdentity}>
-                      <Check size={14} /> ذخیره
-                    </button>
+              <div className="settings-section-card">
+                <div className="settings-section-title">هویت و کاور</div>
+                <div className="grid-2">
+                  <div className="field">
+                    <label>نام پروژه</label>
+                    <div className="row" style={{ flexWrap: "nowrap" }}>
+                      <input
+                        type="text"
+                        value={projDraft.name}
+                        onChange={(e) => {
+                          dirtyProjFieldsRef.current.add("name");
+                          setProjDraft({ ...projDraft, name: e.target.value });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            saveProjectIdentity();
+                          }
+                        }}
+                      />
+                      <button className="sm" onClick={saveProjectIdentity}>
+                        <Check size={14} /> ذخیره
+                      </button>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>نام انگلیسی</label>
+                    <div className="row" style={{ flexWrap: "nowrap" }}>
+                      <input
+                        className="mono"
+                        type="text"
+                        dir="ltr"
+                        value={projDraft.english_slug || ""}
+                        placeholder=""
+                        onChange={(e) => {
+                          dirtyProjFieldsRef.current.add("english_slug");
+                          setProjDraft({ ...projDraft, english_slug: e.target.value });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            saveProjectIdentity();
+                          }
+                        }}
+                      />
+                      <button className="sm" onClick={saveProjectIdentity}>
+                        <Check size={14} /> ذخیره
+                      </button>
+                    </div>
                   </div>
                 </div>
-                <div className="field">
-                  <label>توضیح پروژه</label>
+
+                <div className="field" style={{ marginTop: 10 }}>
+                  <label>توضیح کوتاه</label>
                   <div className="row" style={{ flexWrap: "nowrap" }}>
                     <input
                       type="text"
@@ -684,67 +734,11 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     </button>
                   </div>
                 </div>
-              </div>
 
-              <div className="field" style={{ marginBottom: 14 }}>
-                <label>نام انگلیسی پروژه (برای نام‌گذاری فایل‌های رفرنس و منشن <code className="mono">@</code> در ChatGPT)</label>
-                <div className="row" style={{ flexWrap: "nowrap" }}>
-                  <input
-                    className="mono"
-                    type="text"
-                    dir="ltr"
-                    value={projDraft.english_slug || ""}
-                    placeholder="مثلاً: history_channel"
-                    onChange={(e) => {
-                      dirtyProjFieldsRef.current.add("english_slug");
-                      setProjDraft({ ...projDraft, english_slug: e.target.value });
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        saveProjectIdentity();
-                      }
-                    }}
-                  />
-                  <button className="sm" onClick={saveProjectIdentity}>
-                    <Check size={14} /> ذخیره
-                  </button>
-                </div>
-              </div>
-
-              <div className="field" style={{ marginBottom: 14 }}>
-                <label>
-                  ابعاد و نسبت تصویر پروژه (
-                  <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
-                    {projDraft.width || 1920}×{projDraft.height || 1080}
-                  </span>
-                  )
-                </label>
-                <AspectRatioPicker
-                  aspectRatio={projDraft.aspect_ratio || "16:9"}
-                  width={projDraft.width || 1920}
-                  height={projDraft.height || 1080}
-                  onChange={(next) => {
-                    setProjDraft({ ...projDraft, aspect_ratio: next.aspect_ratio, width: next.width, height: next.height });
-                  }}
-                  onCommit={(next) => {
-                    saveProjectPatch(
-                      { aspect_ratio: next.aspect_ratio, width: next.width, height: next.height },
-                      true
-                    );
-                  }}
-                />
-                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                  تغییر ابعاد حین پروژه روی تصاویر جدید، پیش‌نمایش گالری و ابعاد سکانس پریمیر اعمال می‌شود و تصاویر قبلی دست‌نخورده می‌مانند.
-                </div>
-              </div>
-
-              <div className="field" style={{ marginBottom: 14 }}>
-                <label>تصویر کاور پروژه (نسبت ۱۶:۹ — نمایش در داشبورد پروژه‌ها)</label>
-                <div className="row" style={{ gap: 12 }}>
+                <div className="row" style={{ gap: 12, marginTop: 12 }}>
                   <div
                     style={{
-                      width: 144,
+                      width: 120,
                       aspectRatio: "16/9",
                       borderRadius: 10,
                       overflow: "hidden",
@@ -758,7 +752,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     {projDraft.cover_url ? (
                       <img src={projDraft.cover_url} alt="کاور پروژه" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
                     ) : (
-                      <span className="muted" style={{ fontSize: 11.5 }}>پیش‌فرض</span>
+                      <span className="muted" style={{ fontSize: 11.5 }}>کاور</span>
                     )}
                   </div>
                   <label className="sm btn-link" style={{ cursor: uploadingCover ? "wait" : "pointer" }}>
@@ -807,112 +801,92 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                         }
                       }}
                     >
-                      <Trash2 size={14} /> حذف کاور
+                      <Trash2 size={14} /> حذف
                     </button>
                   )}
                 </div>
               </div>
 
-              <div className="field">
-                <label>مسیر پوشه خروجی این پروژه</label>
-                <div className="row" style={{ flexWrap: "nowrap" }}>
-                  <input
-                    className="mono"
-                    type="text"
-                    value={projDraft.output_dir}
-                    onChange={(e) => setProjDraft({ ...projDraft, output_dir: e.target.value })}
-                  />
-                  <button type="button" className="sm" disabled={pickingProjectFolder} onClick={browseProjectFolder} style={{ whiteSpace: "nowrap" }}>
-                    {pickingProjectFolder ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
-                    انتخاب پوشه
-                  </button>
-                  <button
-                    type="button"
-                    className="sm"
-                    title="باز کردن پوشه در ویندوز"
-                    onClick={() => api.openPath(projDraft.output_dir).catch((e) => onNotify(e.message, true))}
-                    style={{ whiteSpace: "nowrap" }}
-                  >
-                    <ExternalLink size={14} /> باز کردن
-                  </button>
-                  <button className="sm primary" onClick={() => saveProjectPatch({ output_dir: projDraft.output_dir }, true)}>
-                    <Check size={14} /> ذخیره
-                  </button>
+              <div className="settings-section-card">
+                <div className="settings-section-title">
+                  ابعاد و خروجی (
+                  <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
+                    {projDraft.width || 1920}×{projDraft.height || 1080}
+                  </span>
+                  )
                 </div>
-                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                  تغییر مسیر فقط برای قسمت‌های جدید اعمال می‌شود و فایل‌های قسمت‌های قبلی دست‌نخورده می‌مانند.
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="field">
-                  <label>تعداد تصویر هر پلان در این پروژه (۱ تا ۴)</label>
-                  <select
-                    value={projDraft.images_per_plan}
-                    onChange={(e) => saveProjectPatch({ images_per_plan: Number(e.target.value) })}
-                  >
-                    {[1, 2, 3, 4].map((n) => (
-                      <option key={n} value={n}>{n} تصویر</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label>سرعت تقریبی نریشن (کلمه در ثانیه)</label>
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={10}
-                    step="0.1"
-                    value={projDraft.words_per_sec}
-                    onChange={(e) => saveProjectPatch({ words_per_sec: Number(e.target.value) || 2.5 })}
+                <div className="field" style={{ marginBottom: 12 }}>
+                  <AspectRatioPicker
+                    aspectRatio={projDraft.aspect_ratio || "16:9"}
+                    width={projDraft.width || 1920}
+                    height={projDraft.height || 1080}
+                    onChange={(next) => {
+                      setProjDraft({ ...projDraft, aspect_ratio: next.aspect_ratio, width: next.width, height: next.height });
+                    }}
+                    onCommit={(next) => {
+                      saveProjectPatch(
+                        { aspect_ratio: next.aspect_ratio, width: next.width, height: next.height },
+                        true
+                      );
+                    }}
                   />
                 </div>
-              </div>
 
-              <div className="grid-2" style={{ marginTop: 12 }}>
-                <div className="field">
-                  <label>موتور تصویرسازی این پروژه</label>
-                  <select
-                    value={projDraft.image_provider || ""}
-                    onChange={(e) => saveProjectPatch({ image_provider: e.target.value || null }, true)}
-                  >
-                    <option value="">پیش‌فرض استودیو</option>
-                    <option value="web">وب ChatGPT</option>
-                    <option value="api">OpenAI API</option>
-                    <option value="gemini">Gemini API (Nano Banana)</option>
-                  </select>
+                <div className="field" style={{ marginBottom: 12 }}>
+                  <label>پوشه خروجی</label>
+                  <div className="row" style={{ flexWrap: "nowrap" }}>
+                    <input
+                      className="mono"
+                      type="text"
+                      value={projDraft.output_dir}
+                      onChange={(e) => setProjDraft({ ...projDraft, output_dir: e.target.value })}
+                    />
+                    <button type="button" className="sm" disabled={pickingProjectFolder} onClick={browseProjectFolder} style={{ whiteSpace: "nowrap" }}>
+                      {pickingProjectFolder ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
+                      انتخاب
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      title="باز کردن پوشه"
+                      onClick={() => api.openPath(projDraft.output_dir).catch((e) => onNotify(e.message, true))}
+                    >
+                      <ExternalLink size={14} />
+                    </button>
+                    <button className="sm primary" onClick={() => saveProjectPatch({ output_dir: projDraft.output_dir }, true)}>
+                      <Check size={14} /> ذخیره
+                    </button>
+                  </div>
                 </div>
-                <div className="field">
-                  <label>موتور دکوپاژ و یادگیری</label>
-                  <select
-                    value={projDraft.text_provider || ""}
-                    onChange={(e) => saveProjectPatch({ text_provider: e.target.value || null }, true)}
-                  >
-                    <option value="">پیش‌فرض استودیو</option>
-                    <option value="web">وب ChatGPT</option>
-                    <option value="api">OpenAI API</option>
-                    <option value="gemini">Gemini API (Gemini 4)</option>
-                  </select>
+
+                <div className="grid-2">
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>تصویر در هر پلان</label>
+                    <select
+                      value={projDraft.images_per_plan}
+                      onChange={(e) => saveProjectPatch({ images_per_plan: Number(e.target.value) })}
+                    >
+                      {[1, 2, 3, 4].map((n) => (
+                        <option key={n} value={n}>{n} تصویر</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>سرعت نریشن (کلمه/ثانیه)</label>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={10}
+                      step="0.1"
+                      value={projDraft.words_per_sec}
+                      onChange={(e) => saveProjectPatch({ words_per_sec: Number(e.target.value) || 2.5 })}
+                    />
+                  </div>
                 </div>
-              </div>
 
-              <div className="field" style={{ marginTop: 12 }}>
-                <label>سبک کارگردانی دکوپاژ خودکار</label>
-                <select
-                  value={projDraft.directing_style || "balanced"}
-                  onChange={(e) => saveProjectPatch({ directing_style: e.target.value as DirectingStyle })}
-                >
-                  <option value="smart">هوشمند و تطبیقی (تحلیل هدف نویسنده + رشد از دکوپاژهای قبلی)</option>
-                  <option value="balanced">متعادل و هوشمند (تحلیل زیرمتن + تضاد تصویری در صورت نیاز)</option>
-                  <option value="literal">وفادار به متن (تصویر مطابق ظاهر نریشن)</option>
-                  <option value="ironic">طنز و تضاد تصویری (تأکید بر کنایه و تصویر خلاف نریشن)</option>
-                </select>
-              </div>
-
-              <div className="toggle-row">
-                <div>
-                  <div style={{ fontWeight: 500 }}>
-                    برش دقیق به ابعاد پروژه (
+                <div className="toggle-row" style={{ marginTop: 10, paddingBottom: 0, borderBottom: "none" }}>
+                  <div style={{ fontWeight: 500, fontSize: 13 }}>
+                    برش دقیق به ابعاد (
                     <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
                       {projDraft.aspect_ratio === "custom"
                         ? `${projDraft.width || 1920}×${projDraft.height || 1080}`
@@ -920,252 +894,314 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     </span>
                     )
                   </div>
-                  <div className="muted">خروجی تصاویر جدید این پروژه را به نسبت دقیق انتخاب‌شده استاندارد می‌کند.</div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(projDraft.crop_16_9)}
+                      onChange={(e) => saveProjectPatch({ crop_16_9: e.target.checked })}
+                    />
+                    <span className="slider" />
+                  </label>
                 </div>
-                <label className="switch">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(projDraft.crop_16_9)}
-                    onChange={(e) => saveProjectPatch({ crop_16_9: e.target.checked })}
-                  />
-                  <span className="slider" />
-                </label>
               </div>
 
-              <div className="field" style={{ marginTop: 14 }}>
-                <label>اکانت‌های مجاز برای این پروژه (بدون انتخاب = همه اکانت‌های فعال)</label>
-                {accounts.length === 0 ? (
-                  <div className="muted">هنوز اکانتی ثبت نشده است.</div>
-                ) : (
-                  <div className="account-chips">
-                    {accounts.map((a) => {
-                      const selected = (projDraft.allowed_accounts || []).includes(a.id);
-                      return (
-                        <button
-                          key={a.id}
-                          type="button"
-                          className={`sm ${selected ? "primary" : ""}`}
-                          onClick={() => toggleAllowedAccount(a.id)}
-                        >
-                          {selected && <Check size={13} />}
-                          {a.name} ({a.kind === "web" ? "وب" : a.kind === "gemini" ? "Gemini" : "API"})
-                        </button>
-                      );
-                    })}
+              <div className="settings-section-card">
+                <div className="settings-section-title">موتورها و اکانت‌ها</div>
+                <div className="grid-2">
+                  <div className="field">
+                    <label>موتور تصویرسازی</label>
+                    <select
+                      value={projDraft.image_provider || ""}
+                      onChange={(e) => saveProjectPatch({ image_provider: e.target.value || null }, true)}
+                    >
+                      <option value="">پیش‌فرض استودیو</option>
+                      <option value="web">وب ChatGPT</option>
+                      <option value="api">OpenAI API</option>
+                      <option value="gemini">Gemini API (Nano Banana)</option>
+                    </select>
                   </div>
-                )}
+                  <div className="field">
+                    <label>موتور دکوپاژ</label>
+                    <select
+                      value={projDraft.text_provider || ""}
+                      onChange={(e) => saveProjectPatch({ text_provider: e.target.value || null }, true)}
+                    >
+                      <option value="">پیش‌فرض استودیو</option>
+                      <option value="web">وب ChatGPT</option>
+                      <option value="api">OpenAI API</option>
+                      <option value="gemini">Gemini API (Gemini 4)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="field" style={{ marginTop: 10 }}>
+                  <label>سبک کارگردانی</label>
+                  <select
+                    value={projDraft.directing_style || "balanced"}
+                    onChange={(e) => saveProjectPatch({ directing_style: e.target.value as DirectingStyle })}
+                  >
+                    <option value="smart">هوشمند و تطبیقی</option>
+                    <option value="balanced">متعادل</option>
+                    <option value="literal">وفادار به متن</option>
+                    <option value="ironic">طنز و تضاد</option>
+                  </select>
+                </div>
+
+                <div className="field" style={{ marginTop: 12, marginBottom: 0 }}>
+                  <label>اکانت‌های مجاز</label>
+                  {accounts.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12.5 }}>اکانتی ثبت نشده است.</div>
+                  ) : (
+                    <div className="account-chips">
+                      {accounts.map((a) => {
+                        const selected = (projDraft.allowed_accounts || []).includes(a.id);
+                        return (
+                          <button
+                            key={a.id}
+                            type="button"
+                            className={`sm ${selected ? "primary" : ""}`}
+                            onClick={() => toggleAllowedAccount(a.id)}
+                          >
+                            {selected && <Check size={13} />}
+                            {a.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}
 
           {tab === "general" && (
             <>
-              <div className="grid-2">
-                <div className="field">
-                  <label>موتور پیش‌فرض اتصال</label>
-                  <select
-                    value={draft.provider}
-                    onChange={(e) => savePatch({ provider: e.target.value as Settings["provider"] })}
-                  >
-                    <option value="web">وب ChatGPT (مرورگر)</option>
-                    <option value="gemini">Gemini API (Nano Banana / Gemini 4)</option>
-                    <option value="api">OpenAI API</option>
-                    <option value="mock">حالت آزمایشی آفلاین (Mock)</option>
-                  </select>
-                </div>
-
-                <div className="field">
-                  <label>تعداد تصویر برای هر پلان (۱ تا ۴)</label>
-                  <select
-                    value={draft.images_per_plan}
-                    onChange={(e) => savePatch({ images_per_plan: Number(e.target.value) })}
-                  >
-                    {[1, 2, 3, 4].map((n) => (
-                      <option key={n} value={n}>{n} تصویر</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="field">
-                  <label>تقویم نام‌گذاری پوشه‌ها</label>
-                  <select
-                    value={draft.date_calendar}
-                    onChange={(e) => savePatch({ date_calendar: e.target.value as "jalali" | "gregorian" })}
-                  >
-                    <option value="jalali">شمسی (مثلاً 1405-09-21)</option>
-                    <option value="gregorian">میلادی (مثلاً 2026-12-12)</option>
-                  </select>
-                </div>
-
-                <div className="field">
-                  <label>فونت رابط کاربری</label>
-                  <div className="row" style={{ flexWrap: "nowrap" }}>
-                    <select
-                      value={draft.font}
-                      onChange={(e) => savePatch({ font: e.target.value as Settings["font"] })}
-                    >
-                      <option value="Yekan Bakh">یکان بخ (Yekan Bakh) + Montserrat</option>
-                      <option value="Vazirmatn">وزیرمتن (Vazirmatn) + Montserrat</option>
-                    </select>
-                    <label className="sm" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "7px 10px", cursor: "pointer", whiteSpace: "nowrap", fontSize: 12.5 }}>
-                      <Upload size={13} style={{ verticalAlign: "middle" }} /> فونت
-                      <input type="file" accept=".woff2,.woff,.ttf,.otf" hidden onChange={(e) => handleUploadFont(e.target.files?.[0])} />
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              <div className="field">
-                <label>مسیر پوشه پایه خروجی</label>
-                <div className="row" style={{ flexWrap: "nowrap" }}>
-                  <input
-                    className="mono"
-                    type="text"
-                    value={draft.output_dir}
-                    onChange={(e) => setDraft({ ...draft, output_dir: e.target.value })}
-                  />
-                  <button type="button" className="sm" disabled={pickingDefaultFolder} onClick={browseDefaultFolder} style={{ whiteSpace: "nowrap" }}>
-                    {pickingDefaultFolder ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
-                    انتخاب پوشه
-                  </button>
-                  <button
-                    type="button"
-                    className="sm"
-                    title="باز کردن پوشه در ویندوز"
-                    onClick={() => api.openPath(draft.output_dir).catch((e) => onNotify(e.message, true))}
-                  >
-                    <ExternalLink size={14} />
-                  </button>
-                  <button className="sm" onClick={() => savePatch({ output_dir: draft.output_dir })}>
-                    <Check size={14} /> ذخیره
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="field">
-                  <label>تعداد تلاش مجدد هنگام خطا (Retry)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={6}
-                    value={draft.retry_count}
-                    onChange={(e) => savePatch({ retry_count: Number(e.target.value) })}
-                  />
-                </div>
-                <div className="field">
-                  <label>زمان انتظار پیش‌فرض محدودیت (دقیقه)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={360}
-                    value={draft.cooldown_minutes}
-                    onChange={(e) => savePatch({ cooldown_minutes: Number(e.target.value) })}
-                  />
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="field">
-                  <label>سرعت تقریبی نریشن (کلمه در ثانیه)</label>
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={10}
-                    step="0.1"
-                    value={draft.words_per_sec ?? 2.5}
-                    onChange={(e) => savePatch({ words_per_sec: Number(e.target.value) || 2.5 })}
-                  />
-                </div>
-                <div className="field">
-                  <label>تعداد اکانت‌های هم‌زمان (موازی)</label>
-                  <select
-                    value={draft.parallel_workers ?? 0}
-                    onChange={(e) => savePatch({ parallel_workers: Number(e.target.value) })}
-                  >
-                    <option value={0}>خودکار (همه اکانت‌های فعال — بدون محدودیت)</option>
-                    <option value={1}>۱ اکانت (تک‌صف)</option>
-                    <option value={2}>۲ اکانت هم‌زمان</option>
-                    <option value={3}>۳ اکانت هم‌زمان</option>
-                    <option value={4}>۴ اکانت هم‌زمان</option>
-                    <option value={6}>۶ اکانت هم‌زمان</option>
-                    <option value={8}>۸ اکانت هم‌زمان</option>
-                    <option value={12}>۱۲ اکانت هم‌زمان</option>
-                  </select>
-                </div>
-              </div>
-
-              {draft.provider === "api" && (
+              <div className="settings-section-card">
+                <div className="settings-section-title">تنظیمات پایه</div>
                 <div className="grid-2">
                   <div className="field">
-                    <label>مدل دکوپاژ (متن)</label>
-                    <input
-                      className="mono"
-                      type="text"
-                      value={draft.api_text_model}
-                      onBlur={() => savePatch({ api_text_model: draft.api_text_model })}
-                      onChange={(e) => setDraft({ ...draft, api_text_model: e.target.value })}
-                    />
+                    <label>موتور پیش‌فرض</label>
+                    <select
+                      value={draft.provider}
+                      onChange={(e) => savePatch({ provider: e.target.value as Settings["provider"] })}
+                    >
+                      <option value="web">وب ChatGPT</option>
+                      <option value="gemini">Gemini API</option>
+                      <option value="api">OpenAI API</option>
+                      <option value="mock">آزمایشی (Mock)</option>
+                    </select>
                   </div>
+
                   <div className="field">
-                    <label>مدل تصویرسازی و کیفیت</label>
+                    <label>تصویر در هر پلان</label>
+                    <select
+                      value={draft.images_per_plan}
+                      onChange={(e) => savePatch({ images_per_plan: Number(e.target.value) })}
+                    >
+                      {[1, 2, 3, 4].map((n) => (
+                        <option key={n} value={n}>{n} تصویر</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>تقویم</label>
+                    <select
+                      value={draft.date_calendar}
+                      onChange={(e) => savePatch({ date_calendar: e.target.value as "jalali" | "gregorian" })}
+                    >
+                      <option value="jalali">شمسی</option>
+                      <option value="gregorian">میلادی</option>
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>فونت</label>
                     <div className="row" style={{ flexWrap: "nowrap" }}>
-                      <input
-                        className="mono"
-                        type="text"
-                        value={draft.api_image_model}
-                        onBlur={() => savePatch({ api_image_model: draft.api_image_model })}
-                        onChange={(e) => setDraft({ ...draft, api_image_model: e.target.value })}
-                      />
                       <select
-                        style={{ width: 130 }}
-                        value={draft.api_image_quality}
-                        onChange={(e) => savePatch({ api_image_quality: e.target.value as Settings["api_image_quality"] })}
+                        value={draft.font}
+                        onChange={(e) => savePatch({ font: e.target.value as Settings["font"] })}
                       >
-                        <option value="low">Low</option>
-                        <option value="medium">Medium</option>
-                        <option value="high">High</option>
+                        <option value="Yekan Bakh">Yekan Bakh</option>
+                        <option value="Vazirmatn">Vazirmatn</option>
                       </select>
+                      <label className="sm" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "7px 10px", cursor: "pointer", whiteSpace: "nowrap", fontSize: 12 }}>
+                        <Upload size={13} style={{ verticalAlign: "middle" }} /> آپلود
+                        <input type="file" accept=".woff2,.woff,.ttf,.otf" hidden onChange={(e) => handleUploadFont(e.target.files?.[0])} />
+                      </label>
                     </div>
                   </div>
                 </div>
-              )}
 
-              {(draft.provider === "gemini" ||
-                accounts.some((a) => a.kind === "gemini") ||
-                projDraft?.image_provider === "gemini" ||
-                projDraft?.text_provider === "gemini") && (
-                <div className="card" style={{ padding: 14, marginBottom: 14, background: "var(--surface-subtle)" }}>
-                  <strong style={{ fontSize: 13.5, display: "block", marginBottom: 10 }}>
-                    تنظیمات مدل‌های Gemini API
-                  </strong>
-                  <div className="grid-2">
-                    <div className="field">
-                      <label>مدل دکوپاژ و یادگیری (Gemini)</label>
+                <div className="field" style={{ marginTop: 10 }}>
+                  <label>پوشه پایه خروجی</label>
+                  <div className="row" style={{ flexWrap: "nowrap" }}>
+                    <input
+                      className="mono"
+                      type="text"
+                      value={draft.output_dir}
+                      onChange={(e) => setDraft({ ...draft, output_dir: e.target.value })}
+                    />
+                    <button type="button" className="sm" disabled={pickingDefaultFolder} onClick={browseDefaultFolder} style={{ whiteSpace: "nowrap" }}>
+                      {pickingDefaultFolder ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
+                      انتخاب
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      title="باز کردن پوشه"
+                      onClick={() => api.openPath(draft.output_dir).catch((e) => onNotify(e.message, true))}
+                    >
+                      <ExternalLink size={14} />
+                    </button>
+                    <button className="sm" onClick={() => savePatch({ output_dir: draft.output_dir })}>
+                      <Check size={14} /> ذخیره
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid-2" style={{ marginTop: 10 }}>
+                  <div className="field">
+                    <label>تلاش مجدد خطا</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={6}
+                      value={draft.retry_count}
+                      onChange={(e) => savePatch({ retry_count: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>انتظار محدودیت (دقیقه)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={360}
+                      value={draft.cooldown_minutes}
+                      onChange={(e) => savePatch({ cooldown_minutes: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>سرعت نریشن (کلمه/ثانیه)</label>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={10}
+                      step="0.1"
+                      value={draft.words_per_sec ?? 2.5}
+                      onChange={(e) => savePatch({ words_per_sec: Number(e.target.value) || 2.5 })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>هم‌زمانی اکانت‌ها</label>
+                    <select
+                      value={draft.parallel_workers ?? 0}
+                      onChange={(e) => savePatch({ parallel_workers: Number(e.target.value) })}
+                    >
+                      <option value={0}>خودکار (نامحدود)</option>
+                      <option value={1}>۱ اکانت</option>
+                      <option value={2}>۲ اکانت</option>
+                      <option value={3}>۳ اکانت</option>
+                      <option value={4}>۴ اکانت</option>
+                      <option value={6}>۶ اکانت</option>
+                      <option value={8}>۸ اکانت</option>
+                      <option value={12}>۱۲ اکانت</option>
+                    </select>
+                  </div>
+                </div>
+
+                {draft.provider === "web" && (
+                  <div className="grid-2" style={{ marginTop: 10 }}>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>مرورگر وب</label>
+                      <select
+                        value={draft.web_browser_channel}
+                        onChange={(e) => savePatch({ web_browser_channel: e.target.value })}
+                      >
+                        <option value="chrome">Google Chrome</option>
+                        <option value="msedge">Microsoft Edge</option>
+                      </select>
+                    </div>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>مهلت ساخت تصویر (ثانیه)</label>
+                      <input
+                        type="number"
+                        min={60}
+                        max={900}
+                        value={draft.web_image_timeout_sec}
+                        onChange={(e) => savePatch({ web_image_timeout_sec: Number(e.target.value) })}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {draft.provider === "api" && (
+                  <div className="grid-2" style={{ marginTop: 10 }}>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>مدل متن (OpenAI)</label>
+                      <input
+                        className="mono"
+                        type="text"
+                        value={draft.api_text_model}
+                        onBlur={() => savePatch({ api_text_model: draft.api_text_model })}
+                        onChange={(e) => setDraft({ ...draft, api_text_model: e.target.value })}
+                      />
+                    </div>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>مدل تصویر (OpenAI)</label>
+                      <div className="row" style={{ flexWrap: "nowrap" }}>
+                        <input
+                          className="mono"
+                          type="text"
+                          value={draft.api_image_model}
+                          onBlur={() => savePatch({ api_image_model: draft.api_image_model })}
+                          onChange={(e) => setDraft({ ...draft, api_image_model: e.target.value })}
+                        />
+                        <select
+                          style={{ width: 110 }}
+                          value={draft.api_image_quality}
+                          onChange={(e) => savePatch({ api_image_quality: e.target.value as Settings["api_image_quality"] })}
+                        >
+                          <option value="low">Low</option>
+                          <option value="medium">Medium</option>
+                          <option value="high">High</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {(draft.provider === "gemini" ||
+                  accounts.some((a) => a.kind === "gemini") ||
+                  projDraft?.image_provider === "gemini" ||
+                  projDraft?.text_provider === "gemini") && (
+                  <div className="grid-2" style={{ marginTop: 10 }}>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>مدل متن (Gemini)</label>
                       <select
                         value={draft.gemini_text_model || "gemini-4-hydrogen"}
                         onChange={(e) => savePatch({ gemini_text_model: e.target.value })}
                       >
-                        <option value="gemini-4-hydrogen">gemini-4-hydrogen (سریع و متعادل — پیشنهادی)</option>
-                        <option value="gemini-4-neon">gemini-4-neon (هوش بالا — نسخه پولی)</option>
-                        <option value="gemini-4-carbon">gemini-4-carbon (تحلیل عمیق)</option>
-                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (فوق‌العاده سریع)</option>
+                        <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                        <option value="gemini-4-neon">gemini-4-neon</option>
+                        <option value="gemini-4-carbon">gemini-4-carbon</option>
+                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
                       </select>
                     </div>
-                    <div className="field">
-                      <label>مدل تصویرسازی و کیفیت (Nano Banana)</label>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>مدل تصویر (Nano Banana)</label>
                       <div className="row" style={{ flexWrap: "nowrap" }}>
                         <select
                           value={draft.gemini_image_model || "gemini-nano-banana-2.1"}
                           onChange={(e) => savePatch({ gemini_image_model: e.target.value })}
                         >
-                          <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1 (پیشنهادی)</option>
-                          <option value="gemini-nano-banana-3">gemini-nano-banana-3 (نسخه پولی دقیق)</option>
-                          <option value="gemini-3-pro-image">gemini-3-pro-image (Nano Banana Pro)</option>
-                          <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (فوق‌سریع)</option>
+                          <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1</option>
+                          <option value="gemini-nano-banana-3">gemini-nano-banana-3</option>
+                          <option value="gemini-3-pro-image">gemini-3-pro-image</option>
+                          <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image</option>
                         </select>
                         <select
-                          style={{ width: 96 }}
+                          style={{ width: 80 }}
                           value={draft.gemini_image_size || "1K"}
                           onChange={(e) => savePatch({ gemini_image_size: e.target.value as Settings["gemini_image_size"] })}
                         >
@@ -1177,85 +1213,29 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                       </div>
                     </div>
                   </div>
-                </div>
-              )}
-
-              {draft.provider === "web" && (
-                <div className="grid-2">
-                  <div className="field">
-                    <label>مرورگر حالت وب</label>
-                    <select
-                      value={draft.web_browser_channel}
-                      onChange={(e) => savePatch({ web_browser_channel: e.target.value })}
-                    >
-                      <option value="chrome">Google Chrome (پیشنهادی)</option>
-                      <option value="msedge">Microsoft Edge</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>مهلت ساخت هر تصویر در وب (ثانیه)</label>
-                    <input
-                      type="number"
-                      min={60}
-                      max={900}
-                      value={draft.web_image_timeout_sec}
-                      onChange={(e) => savePatch({ web_image_timeout_sec: Number(e.target.value) })}
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div style={{ marginTop: 8 }}>
-                <Toggle
-                  k="auto_switch_account"
-                  label="سوییچ خودکار به اکانت بعدی هنگام محدودیت"
-                  desc="در صورت رسیدن یک اکانت به سقف ساخت تصویر، بلافاصله سراغ اکانت بعدی می‌رود."
-                />
-                <Toggle
-                  k="auto_resume_after_limit"
-                  label="ادامه خودکار پس از پایان تایم محدودیت"
-                  desc="اگر همه اکانت‌ها محدود شوند، صف منتظر می‌ماند و به محض تمام شدن زمان محدودیت خودکار ادامه می‌دهد."
-                />
-                <Toggle
-                  k="web_use_chatgpt_projects"
-                  label="استفاده از پروژه ChatGPT و منشن @ برای رفرنس‌ها"
-                  desc="رفرنس‌ها با نام انگلیسی پروژه فقط یک‌بار در پروژه هر اکانت آپلود می‌شوند و در ساخت‌های بعدی با @ فراخوانی می‌گردند (در صورت تغییر رفرنس خودکار بروز می‌شود)."
-                />
-                <Toggle
-                  k="crop_16_9"
-                  label="برش دقیق به نسبت ابعاد پروژه"
-                  desc="خروجی تصاویر را به نسبت ابعاد تعریف‌شده برای پروژه استانداردسازی می‌کند."
-                />
-                <Toggle
-                  k="free_stage_testing"
-                  label="حالت تست آزاد مراحل (بدون پیش‌نیاز مراحل قبل)"
-                  desc="با فعال کردن این گزینه می‌توانید مستقیماً روی هر یک از مراحل ۱ تا ۵ کلیک کنید و هر مرحله را مستقل تست نمایید."
-                />
-                <Toggle
-                  k="qa_enabled"
-                  label="ناظر بصری خودکار (Visual QA)"
-                  desc="پس از ساخت هر تصویر، کیفیت فنی و وضوح (و در صورت وجود کلید API، ارزیابی بینایی) در پس‌زمینه بررسی می‌شود و سهمیه وب ChatGPT را مصرف نمی‌کند."
-                />
-                <Toggle
-                  k="qa_auto_regen"
-                  label="بازتولید خودکار تصاویر زیر آستانه کیفیت"
-                  desc="در صورت فعال بودن، تصاویر با نمره QA زیر آستانه حداکثر ۱ بار خودکار دوباره تولید می‌شوند."
-                />
-                <Toggle
-                  k="director_critic_pass"
-                  label="پاس دوم کارگردان منتقد (اختیاری)"
-                  desc="در سبک هوشمند، پس از ساخت پرامپت‌ها یک بازبینی اضافه برای تنوع زاویه دوربین و تطابق با شناسنامه بصری انجام می‌دهد."
-                />
+                )}
               </div>
 
-              <h4 style={{ margin: "18px 0 6px", fontSize: 14, color: "var(--text-muted)" }}>
-                نمایش یا مخفی‌سازی گزینه‌های صفحه اصلی (چیدمان ماژولار)
-              </h4>
-              <Toggle k="ui_show_account_switcher" label="سوییچر سریع اکانت در نوار بالا" />
-              <Toggle k="ui_show_decoupage_editor" label="ویرایشگر دکوپاژ قبل از شروع تولید" />
-              <Toggle k="ui_show_images_per_plan" label="انتخاب تعداد تصویر هر پلان در فرم اصلی" />
-              <Toggle k="ui_show_output_path" label="نمایش مسیر خروجی در فرم اصلی" />
-              <Toggle k="ui_show_history" label="فهرست قسمت‌های قبلی در نوار کناری" />
+              <div className="settings-section-card">
+                <div className="settings-section-title">هوشمندی و صف</div>
+                <Toggle k="auto_switch_account" label="سوییچ خودکار هنگام محدودیت" />
+                <Toggle k="auto_resume_after_limit" label="ادامه خودکار پس از محدودیت" />
+                <Toggle k="web_use_chatgpt_projects" label="پروژه ChatGPT و منشن @" />
+                <Toggle k="crop_16_9" label="برش دقیق به ابعاد پروژه" />
+                <Toggle k="free_stage_testing" label="تست آزاد مراحل" />
+                <Toggle k="qa_enabled" label="ناظر بصری خودکار (Visual QA)" />
+                <Toggle k="qa_auto_regen" label="بازتولید خودکار تصاویر ضعیف (حداکثر ۱ بار)" />
+                <Toggle k="director_critic_pass" label="پاس دوم کارگردان منتقد" />
+              </div>
+
+              <div className="settings-section-card">
+                <div className="settings-section-title">نمایش در صفحه اصلی</div>
+                <Toggle k="ui_show_account_switcher" label="سوییچر اکانت در نوار بالا" />
+                <Toggle k="ui_show_decoupage_editor" label="ویرایشگر دکوپاژ قبل از تولید" />
+                <Toggle k="ui_show_images_per_plan" label="تعداد تصویر در فرم اصلی" />
+                <Toggle k="ui_show_output_path" label="مسیر خروجی در فرم اصلی" />
+                <Toggle k="ui_show_history" label="لیست قسمت‌ها در نوار کناری" />
+              </div>
             </>
           )}
 
@@ -1335,7 +1315,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 )}
               </div>
 
-              {/* Section B: Redesigned Account Image Generation Report + Collapsible Accounts */}
+              {/* Section B: Merged Minimal Accounts + Image Generation Share */}
               {(() => {
                 const sortedAccounts = [...accounts].sort((a, b) => {
                   const score = (x: Account) =>
@@ -1354,153 +1334,113 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 const fmtTime = (iso?: string | null) => (iso ? iso.slice(11, 16) : "");
 
                 return (
-                  <>
-                    {/* Image Generation Report Card */}
-                    {accounts.length > 0 && (
-                      <div className="acct-report-card">
-                        <div className="spread" style={{ gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 13.5 }}>گزارش تولید تصویر اکانت‌ها</strong>
-                          <div className="row" style={{ gap: 6 }}>
-                            <span className="pill ok" style={{ fontSize: 11.5 }}>{connectedCount} متصل</span>
-                            <span className="pill" style={{ fontSize: 11.5 }}>این دوره: {totalSessionAll}</span>
-                            <span className="pill" style={{ fontSize: 11.5, fontWeight: 700 }}>کل: {totalImagesAll}</span>
+                  <div className="collapsible-card" style={{ marginBottom: 14 }}>
+                    <div className="collapsible-head" style={{ cursor: "pointer" }} onClick={() => setAccountsOpen((v) => !v)}>
+                      <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <Users size={15} color="var(--accent)" />
+                        <strong style={{ fontSize: 13.5 }}>اکانت‌ها ({accounts.length})</strong>
+                        {accounts.length > 0 && (
+                          <span className="pill" style={{ fontSize: 11 }}>
+                            {connectedCount} متصل · {totalImagesAll} کل
+                            {totalSessionAll > 0 ? ` · ${totalSessionAll} دوره` : ""}
+                          </span>
+                        )}
+                      </span>
+                      <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                        <select
+                          style={{ width: "auto", minWidth: 165, maxWidth: "100%", minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                          value={draft.parallel_workers ?? 0}
+                          onChange={(e) => savePatch({ parallel_workers: Number(e.target.value) })}
+                          title="هم‌زمانی"
+                        >
+                          <option value={0}>هم‌زمانی: خودکار (نامحدود)</option>
+                          <option value={1}>هم‌زمانی: ۱</option>
+                          <option value={2}>هم‌زمانی: ۲</option>
+                          <option value={3}>هم‌زمانی: ۳</option>
+                          <option value={4}>هم‌زمانی: ۴</option>
+                          <option value={6}>هم‌زمانی: ۶</option>
+                          <option value={8}>هم‌زمانی: ۸</option>
+                          <option value={12}>هم‌زمانی: ۱۲</option>
+                        </select>
+                        <button
+                          className="sm"
+                          style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                          disabled={testingAll || accounts.length === 0}
+                          onClick={() => {
+                            setTestingAll(true);
+                            api
+                              .testAllAccounts()
+                              .then((r) => {
+                                onChanged();
+                                notifyModal(`نتیجه تست: ${r.ok_count} از ${r.total} اکانت متصل است.`, {
+                                  error: r.ok_count === 0 && r.total > 0,
+                                  ok: r.ok_count > 0,
+                                });
+                              })
+                              .catch((e) => notifyModal(e.message, { error: true }))
+                              .finally(() => setTestingAll(false));
+                          }}
+                        >
+                          {testingAll ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
+                          تست همه
+                        </button>
+                        <button
+                          type="button"
+                          className="sm ghost"
+                          style={{ minHeight: 28, padding: "0 4px" }}
+                          onClick={() => setAccountsOpen((v) => !v)}
+                          aria-expanded={accountsOpen}
+                        >
+                          {accountsOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {accountsOpen && (
+                      <div className="collapsible-body">
+                        {sortedAccounts.length === 0 ? (
+                          <div className="muted" style={{ textAlign: "center", padding: 16 }}>
+                            اکانتی ثبت نشده است.
                           </div>
-                        </div>
-                        <div className="acct-report-bars">
-                          {sortedAccounts.map((a) => {
-                            const done = a.images_done ?? 0;
-                            const sess = a.session_images ?? 0;
-                            const pct = totalImagesAll > 0 ? Math.max(done > 0 ? 4 : 0, Math.round((done / maxImages) * 100)) : 0;
-                            const share = totalImagesAll > 0 ? Math.round((done / totalImagesAll) * 100) : 0;
-                            return (
-                              <div key={`rep-${a.id}`} className="acct-report-row">
-                                <div className="acct-report-label" title={a.email || a.name}>
-                                  {a.kind === "gemini" ? <GeminiIcon size={13} /> : <OpenAIIcon size={13} />}
-                                  <span>{a.name}</span>
-                                </div>
-                                <div className="acct-report-track">
-                                  <div className="acct-report-fill" style={{ width: `${pct}%` }} />
-                                </div>
-                                <div className="acct-report-nums">
-                                  <span className="muted" style={{ fontSize: 11.5 }}>{sess} دوره</span>
-                                  <span className="acct-report-total">{done}</span>
-                                  <span className="muted" style={{ fontSize: 11, minWidth: 30, textAlign: "left" }} dir="ltr">{share}%</span>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
+                        ) : (
+                          <div className="accounts-list" style={{ marginBottom: 0 }}>
+                            {sortedAccounts.map((a) => {
+                              const isActive = activeAccounts[a.kind] === a.id;
+                              const showEmailSub = Boolean(a.email && a.email.toLowerCase() !== a.name.toLowerCase());
+                              const isConfirmingDel = confirmDelAcctId === a.id;
+                              const done = a.images_done ?? 0;
+                              const sess = a.session_images ?? 0;
+                              const barPct = totalImagesAll > 0 ? Math.max(done > 0 ? 4 : 0, Math.round((done / maxImages) * 100)) : 0;
+                              const share = totalImagesAll > 0 ? Math.round((done / totalImagesAll) * 100) : 0;
+                              const statusBadge = a.busy ? (
+                                <span className="pill running">در حال تولید</span>
+                              ) : a.kind === "web" && a.watching_login ? (
+                                <span className="pill running">
+                                  <Loader2 size={11} className="spin" /> انتظار ورود...
+                                </span>
+                              ) : a.status === "limited" ? (
+                                <span className="pill waiting">محدود تا {fmtTime(a.cooldown_until)}</span>
+                              ) : a.status === "auth_error" ? (
+                                <span className="pill bad">خطای ورود</span>
+                              ) : a.status === "bot_check" ? (
+                                <span className="pill bad">CAPTCHA</span>
+                              ) : a.kind === "web" && !a.logged_in ? (
+                                <span className="pill warn">نیاز به ورود</span>
+                              ) : (
+                                <span className="pill ok">متصل ✓</span>
+                              );
 
-                    {/* Collapsible Accounts Section */}
-                    <div className="collapsible-card" style={{ marginBottom: 14 }}>
-                      <div className="collapsible-head" style={{ cursor: "pointer" }} onClick={() => setAccountsOpen((v) => !v)}>
-                        <span className="row" style={{ gap: 8 }}>
-                          <Users size={16} color="var(--accent)" />
-                          <strong style={{ fontSize: 13.5 }}>اکانت‌ها ({accounts.length})</strong>
-                        </span>
-                        <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
-                          <select
-                            style={{ width: "auto", minWidth: 165, maxWidth: "100%", minHeight: 30, padding: "2px 8px", fontSize: 12 }}
-                            value={draft.parallel_workers ?? 0}
-                            onChange={(e) => savePatch({ parallel_workers: Number(e.target.value) })}
-                            title="تعداد اکانت‌های هم‌زمان"
-                          >
-                            <option value={0}>هم‌زمانی: خودکار (نامحدود)</option>
-                            <option value={1}>هم‌زمانی: ۱</option>
-                            <option value={2}>هم‌زمانی: ۲</option>
-                            <option value={3}>هم‌زمانی: ۳</option>
-                            <option value={4}>هم‌زمانی: ۴</option>
-                            <option value={6}>هم‌زمانی: ۶</option>
-                            <option value={8}>هم‌زمانی: ۸</option>
-                            <option value={12}>هم‌زمانی: ۱۲</option>
-                          </select>
-                          <button
-                            className="sm"
-                            style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
-                            disabled={testingAll || accounts.length === 0}
-                            onClick={() => {
-                              setTestingAll(true);
-                              api
-                                .testAllAccounts()
-                                .then((r) => {
-                                  onChanged();
-                                  notifyModal(`نتیجه تست: ${r.ok_count} از ${r.total} اکانت متصل است.`, {
-                                    error: r.ok_count === 0 && r.total > 0,
-                                    ok: r.ok_count > 0,
-                                  });
-                                })
-                                .catch((e) => notifyModal(e.message, { error: true }))
-                                .finally(() => setTestingAll(false));
-                            }}
-                          >
-                            {testingAll ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
-                            تست همه
-                          </button>
-                          <button
-                            type="button"
-                            className="sm ghost"
-                            style={{ minHeight: 28, padding: "0 4px" }}
-                            onClick={() => setAccountsOpen((v) => !v)}
-                            aria-expanded={accountsOpen}
-                          >
-                            {accountsOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                          </button>
-                        </div>
-                      </div>
-
-                      {accountsOpen && (
-                        <div className="collapsible-body">
-                          {sortedAccounts.length === 0 ? (
-                            <div className="muted" style={{ textAlign: "center", padding: 20 }}>
-                              هنوز اکانتی ثبت نشده است.
-                            </div>
-                          ) : (
-                            <div className="accounts-list" style={{ marginBottom: 0 }}>
-                              {sortedAccounts.map((a) => {
-                                const isActive = activeAccounts[a.kind] === a.id;
-                                const showEmailSub = Boolean(a.email && a.email.toLowerCase() !== a.name.toLowerCase());
-                                const isConfirmingDel = confirmDelAcctId === a.id;
-                                const statusBadge = a.busy ? (
-                                  <span className="pill running">در حال تولید</span>
-                                ) : a.kind === "web" && a.watching_login ? (
-                                  <span className="pill running">
-                                    <Loader2 size={11} className="spin" /> در انتظار ورود...
-                                  </span>
-                                ) : a.status === "limited" ? (
-                                  <span className="pill waiting">محدود تا {fmtTime(a.cooldown_until)}</span>
-                                ) : a.status === "auth_error" ? (
-                                  <span className="pill bad">خطای ورود</span>
-                                ) : a.status === "bot_check" ? (
-                                  <span className="pill bad">CAPTCHA</span>
-                                ) : a.kind === "web" && !a.logged_in ? (
-                                  <span className="pill warn">نیاز به ورود</span>
-                                ) : (
-                                  <span className="pill ok">متصل ✓</span>
-                                );
-
-                                return (
-                                  <div
-                                    key={a.id}
-                                    className={`account-card ${isActive ? "is-active" : ""} ${!a.enabled ? "is-disabled" : ""}`}
-                                  >
+                              return (
+                                <div
+                                  key={a.id}
+                                  className={`account-card has-bar ${isActive ? "is-active" : ""} ${!a.enabled ? "is-disabled" : ""}`}
+                                >
+                                  <div className="account-card-row">
                                     <div className="account-main">
-                                      <div
-                                        className="account-avatar"
-                                        title={
-                                          a.from_chrome
-                                            ? "اضافه‌شده از کروم"
-                                            : a.kind === "gemini"
-                                            ? "Gemini API"
-                                            : a.kind === "api"
-                                            ? "OpenAI API"
-                                            : "وب ChatGPT"
-                                        }
-                                      >
+                                      <div className="account-avatar">
                                         {a.kind === "gemini" ? <GeminiIcon size={18} /> : <OpenAIIcon size={18} />}
                                         {a.from_chrome && (
-                                          <span className="account-chrome-badge" title="کروم">
+                                          <span className="account-chrome-badge">
                                             <ChromeIcon size={12} />
                                           </span>
                                         )}
@@ -1527,14 +1467,14 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                               ? "وب · کروم"
                                               : "وب ChatGPT"}
                                           </span>
-                                          <span className="acct-metric-pill">دوره: {a.session_images ?? 0}</span>
-                                          <span className="acct-metric-pill is-total">کل: {a.images_done ?? 0}</span>
-                                          {a.health_score !== undefined && (
+                                          <span className="acct-metric-pill is-total">{done} کل</span>
+                                          <span className="acct-metric-pill">{sess} دوره</span>
+                                          <span className="muted" style={{ fontSize: 11 }} dir="ltr">{share}%</span>
+                                          {a.health_score !== undefined && a.health_score < 95 && (
                                             <span
                                               className={`acct-health-pill ${
-                                                a.health_score >= 85 ? "ok" : a.health_score >= 60 ? "warn" : "bad"
+                                                a.health_score >= 80 ? "ok" : a.health_score >= 60 ? "warn" : "bad"
                                               }`}
-                                              title="امتیاز سلامت اکانت بر اساس نرخ موفقیت"
                                             >
                                               سلامت {Math.round(a.health_score)}%
                                             </span>
@@ -1571,7 +1511,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                         </div>
                                       ) : (
                                         <>
-                                          <label className="switch" title={a.enabled ? "غیرفعال کردن اکانت" : "فعال کردن اکانت"}>
+                                          <label className="switch" title={a.enabled ? "غیرفعال کردن" : "فعال کردن"}>
                                             <input
                                               type="checkbox"
                                               checked={Boolean(a.enabled)}
@@ -1599,7 +1539,6 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                                   .catch((e) => notifyModal(e.message, { error: true }))
                                                   .finally(() => setBusyLoginId(null));
                                               }}
-                                              title={a.logged_in ? "باز کردن پنجره مرورگر این اکانت" : "ورود دستی با مرورگر"}
                                             >
                                               {busyLoginId === a.id ? <Loader2 size={13} className="spin" /> : <ExternalLink size={13} />}
                                               {a.logged_in ? "مرورگر" : "ورود"}
@@ -1622,7 +1561,6 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                                 })
                                                 .finally(() => setBusyTestId(null));
                                             }}
-                                            title="تست اتصال این اکانت"
                                           >
                                             {busyTestId === a.id ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
                                             تست
@@ -1631,7 +1569,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                             <button
                                               className="sm ghost"
                                               onClick={() => api.activateAccount(a.id).then(onChanged)}
-                                              title="تنظیم به‌عنوان اکانت اصلی"
+                                              title="اکانت اصلی"
                                             >
                                               <Star size={13} />
                                             </button>
@@ -1640,7 +1578,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                             <button
                                               className="sm ghost"
                                               onClick={() => api.editAccount(a.id, { reset: true }).then(onChanged)}
-                                              title="رفع محدودیت دستی"
+                                              title="رفع محدودیت"
                                             >
                                               <RotateCcw size={13} />
                                             </button>
@@ -1650,7 +1588,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                             style={{ color: "var(--bad)" }}
                                             disabled={Boolean(a.busy)}
                                             onClick={() => setConfirmDelAcctId(a.id)}
-                                            title="حذف اکانت"
+                                            title="حذف"
                                           >
                                             <Trash2 size={14} />
                                           </button>
@@ -1658,14 +1596,18 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                       )}
                                     </div>
                                   </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </>
+
+                                  <div className="account-share-bar">
+                                    <div className="account-share-fill" style={{ width: `${barPct}%` }} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 );
               })()}
 
@@ -1759,15 +1701,15 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
             <>
               <div className="field">
                 <div className="spread">
-                  <label>پرامپت ثابت (جای‌گذار الزامی: <code className="mono">{assets.placeholder}</code>)</label>
-                  <button className="sm primary" onClick={savePrompt}><Check size={14} /> ذخیره پرامپت</button>
+                  <label>پرامپت ثابت (<code className="mono">{assets.placeholder}</code>)</label>
+                  <button className="sm primary" onClick={savePrompt}><Check size={14} /> ذخیره</button>
                 </div>
                 <textarea rows={9} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
               </div>
 
               <div className="field">
                 <div className="spread" style={{ marginBottom: 6 }}>
-                  <label style={{ margin: 0 }}>۳ تصویر رفرنس ثابت (اختیاری — ۰ تا ۳ تصویر برای پروژه «{project?.name}»)</label>
+                  <label style={{ margin: 0 }}>تصاویر رفرنس (۰ تا ۳)</label>
                   {assets.named_ref_files && assets.named_ref_files.length > 0 && (
                     <span className="pill" title="نام فایل‌های انگلیسی رفرنس هنگام همگام‌سازی در پروژه ChatGPT و فراخوانی با @">
                       نام @ در ChatGPT: <code className="mono">{assets.named_ref_files.join("، ")}</code>
@@ -1814,19 +1756,14 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
             <>
               <div className="playbook-card">
                 <div className="spread" style={{ marginBottom: 10 }}>
-                  <div>
-                    <div className="row" style={{ gap: 8 }}>
-                      <Sparkles size={16} color="var(--accent)" />
-                      <strong>کتابچه سبک کارگردانی هوشمند (Style Playbook)</strong>
-                      <span className={`pill ${styleInfo?.style_playbook_enabled ? "ok" : "warn"}`}>
-                        {styleInfo?.style_playbook_enabled ? "فعال در دکوپاژ" : "غیرفعال"}
-                      </span>
-                    </div>
-                    <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>
-                      ایجنت از جفت (متن نریشن + دکوپاژ + تصاویر نمونه) اصول انتزاعی ریتم، کنایه و کادربندی را یاد می‌گیرد و بدون کپی صحنه‌ها در قسمت‌های جدید اعمال می‌کند.
-                    </div>
+                  <div className="row" style={{ gap: 8 }}>
+                    <Sparkles size={15} color="var(--accent)" />
+                    <strong>کتابچه سبک</strong>
+                    <span className={`pill ${styleInfo?.style_playbook_enabled ? "ok" : "warn"}`}>
+                      {styleInfo?.style_playbook_enabled ? "فعال" : "خاموش"}
+                    </span>
                   </div>
-                  <label className="switch" title="فعال/غیرفعال‌سازی اعمال کتابچه سبک و نمونه‌ها در دکوپاژ خودکار">
+                  <label className="switch">
                     <input
                       type="checkbox"
                       checked={Boolean(styleInfo?.style_playbook_enabled ?? true)}
@@ -1838,12 +1775,12 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
 
                 <div className="row" style={{ marginBottom: 10 }}>
                   <select
-                    style={{ width: "auto", minWidth: 230, maxWidth: "100%" }}
+                    style={{ width: "auto", minWidth: 165, maxWidth: "100%" }}
                     value={learnMode}
                     onChange={(e) => setLearnMode(e.target.value as "merge" | "replace")}
                   >
-                    <option value="merge">ادغام هوشمند (حفظ ویرایش‌های فعلی)</option>
-                    <option value="replace">بازنویسی کامل از روی نمونه‌های فعال</option>
+                    <option value="merge">ادغام</option>
+                    <option value="replace">بازنویسی کامل</option>
                   </select>
                   <button
                     className="primary sm"
@@ -1851,37 +1788,28 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     onClick={runLearnStyle}
                   >
                     {learningStyle ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                    {learningStyle ? "در حال تحلیل نمونه‌ها..." : "تحلیل و یادگیری سبک از نمونه‌ها ✦"}
+                    {learningStyle ? "در حال تحلیل..." : "یادگیری از نمونه‌ها"}
                   </button>
-                  <span className="muted" style={{ fontSize: 12 }}>
-                    {styleInfo?.enabled_samples ?? 0} نمونه فعال · {styleInfo?.sample_images_count ?? 0} تصویر
-                    {styleInfo?.style_playbook_updated_at ? ` · آخرین تحلیل: ${styleInfo.style_playbook_updated_at.replace("T", " ").slice(0, 16)}` : ""}
-                  </span>
                 </div>
 
                 <textarea
                   rows={6}
                   value={playbookDraft}
                   onChange={(e) => setPlaybookDraft(e.target.value)}
-                  placeholder="هنوز کتابچه سبکی استخراج نشده است. پایین یک یا چند نمونه قسمت (متن نریشن + دکوپاژ + تصاویر) اضافه کنید و دکمه «تحلیل و یادگیری سبک» را بزنید، یا اصول کارگردانی را خودتان اینجا بنویسید..."
+                  placeholder=""
                 />
                 <div className="spread" style={{ marginTop: 8 }}>
                   <span className="muted" style={{ fontSize: 12 }}>
-                    {styleInfo?.style_playbook_enabled ? "این متن هنگام دکوپاژ خودکار همراه با دستور ضدکپی‌برداری به ایجنت داده می‌شود." : "هم‌اکنون اعمال یادگیری سبک خاموش است و در دکوپاژ جدید تزریق نمی‌شود."}
+                    {styleInfo?.enabled_samples ?? 0} نمونه · {styleInfo?.sample_images_count ?? 0} تصویر
                   </span>
                   <button className="sm" disabled={savingStyle} onClick={savePlaybookText}>
                     {savingStyle ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-                    ذخیره کتابچه سبک
+                    ذخیره
                   </button>
                 </div>
 
                 <div className="toggle-row" style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)", paddingBottom: 0 }}>
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>رشد خودکار کتابچه سبک (در سبک کارگردانی هوشمند)</div>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      پس از دکوپاژ هوشمند و ویرایش‌های شما روی پلان‌ها، کتابچه سبک پروژه به‌صورت خودکار به‌روزرسانی و پخته‌تر می‌شود.
-                    </div>
-                  </div>
+                  <div style={{ fontWeight: 500, fontSize: 13 }}>رشد خودکار کتابچه سبک</div>
                   <label className="switch">
                     <input
                       type="checkbox"
@@ -1892,7 +1820,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                           const st = await api.updateProjectStyle(project.id, { style_auto_grow: checked });
                           setStyleInfo(st);
                           onChanged();
-                          onNotify(checked ? "رشد خودکار کتابچه سبک فعال شد." : "رشد خودکار کتابچه سبک خاموش شد.");
+                          onNotify(checked ? "رشد خودکار فعال شد." : "رشد خودکار خاموش شد.");
                         } catch (err: unknown) {
                           onNotify((err as Error).message, true);
                         }
@@ -2139,12 +2067,6 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
 
           {tab === "video" && (
             <div className="video-settings-stack">
-              <div className="banner" style={{ marginBottom: 14 }}>
-                <span>
-                  تنظیمات مرحله ۵ (اختیاری) — این بخش فقط برای تولید ویدیو از پلان‌ها در گالری کاربرد دارد و تنظیمات پروژه یا اکانت‌های عادی را شلوغ نمی‌کند.
-                </span>
-              </div>
-
               {/* Collapsible Section 1: Video API Configuration */}
               <div className="collapsible-card">
                 <button
@@ -2155,7 +2077,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 >
                   <span className="row" style={{ gap: 8 }}>
                     <VideoProviderLogo provider={draft.video_api_provider || "gemini"} size={18} />
-                    <strong>تنظیمات API ویدیو</strong>
+                    <strong>API ویدیو</strong>
                     <span className="pill">
                       {draft.video_api_provider === "custom_http"
                         ? "HTTP سفارشی"
@@ -2323,17 +2245,14 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 >
                   <span className="row" style={{ gap: 8 }}>
                     <Users size={16} color="var(--accent)" />
-                    <strong>اکانت‌های دستی ویدیو (ورود با مرورگر — مجزا از ChatGPT)</strong>
-                    <span className="pill">{videoAccounts.length} اکانت</span>
+                    <strong>اکانت‌های ویدیو</strong>
+                    <span className="pill">{videoAccounts.length}</span>
                   </span>
                   {videoAccountsOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
                 </button>
 
                 {videoAccountsOpen && (
                   <div className="collapsible-body">
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      هر اکانت ویدیو یک پروفایل کروم اختصاصی و جدا از صف تصویرسازی ChatGPT دارد. اکانت بسازید و با «ورود دستی» در سایت ویدیوساز (Flow / Seedance / سایت دلخواه) لاگین کنید تا نشست ذخیره بماند.
-                    </div>
 
                     <div className="row" style={{ gap: 8 }}>
                       <input
@@ -2592,33 +2511,31 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
           )}
 
           {tab === "rules" && (
-            <>
-              <div className="muted" style={{ marginBottom: 12 }}>
-                بازخوردهای شما در گالری به‌طور خودکار اینجا ذخیره می‌شوند و هنگام دکوپاژ و ساخت تصویر به پرامپت اضافه می‌گردند.
-              </div>
+            <div className="settings-section-card">
+              <div className="settings-section-title">قوانین باید / نباید</div>
               <div className="row" style={{ marginBottom: 14 }}>
-                <select style={{ width: 120 }} value={ruleType} onChange={(e) => setRuleType(e.target.value as "do" | "dont")}>
-                  <option value="dont">نباید (Don't)</option>
-                  <option value="do">باید (Do)</option>
+                <select style={{ width: 110 }} value={ruleType} onChange={(e) => setRuleType(e.target.value as "do" | "dont")}>
+                  <option value="dont">نباید</option>
+                  <option value="do">باید</option>
                 </select>
                 <select style={{ width: 120 }} value={ruleScope} onChange={(e) => setRuleScope(e.target.value as "both" | "decoupage" | "image")}>
                   <option value="both">همه</option>
-                  <option value="image">فقط تصویر</option>
-                  <option value="decoupage">فقط دکوپاژ</option>
+                  <option value="image">تصویر</option>
+                  <option value="decoupage">دکوپاژ</option>
                 </select>
                 <input
                   style={{ flex: 1 }}
                   type="text"
-                  placeholder="مثلاً: کاراکترها بیش از حد ریز نشوند"
+                  placeholder=""
                   value={ruleText}
                   onChange={(e) => setRuleText(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && addRule()}
                 />
-                <button className="primary" onClick={addRule}><Plus size={15} /> افزودن</button>
+                <button className="primary sm" onClick={addRule}><Plus size={14} /> افزودن</button>
               </div>
 
               {rules.length === 0 ? (
-                <div className="muted" style={{ textAlign: "center", padding: 24 }}>هنوز قانونی ثبت نشده است.</div>
+                <div className="muted" style={{ textAlign: "center", padding: 18 }}>قانونی ثبت نشده است.</div>
               ) : (
                 rules.map((r) => (
                   <div key={r.id} className="toggle-row">
@@ -2627,7 +2544,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                         {r.type === "do" ? "باید" : "نباید"}
                       </span>
                       <span style={{ opacity: r.enabled ? 1 : 0.45 }}>{r.text}</span>
-                      {r.weight > 1 && <span className="muted">(تکرار: {r.weight})</span>}
+                      {r.weight > 1 && <span className="muted">({r.weight})</span>}
                     </div>
                     <div className="row" style={{ gap: 6 }}>
                       <label className="switch">
@@ -2645,8 +2562,9 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                   </div>
                 ))
               )}
-            </>
+            </div>
           )}
+          </div>
         </div>
       </div>
 

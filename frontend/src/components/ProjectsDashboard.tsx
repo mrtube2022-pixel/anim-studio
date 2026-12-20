@@ -391,16 +391,16 @@ export function ProjectsDashboard({
                   <label>نام پروژه</label>
                   <input
                     type="text"
-                    placeholder="مثلاً: کانال تاریخ، داستان کودکان، ..."
+                    placeholder=""
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label>توضیح کوتاه (اختیاری)</label>
+                  <label>توضیح کوتاه</label>
                   <input
                     type="text"
-                    placeholder="سبک یا هدف این پروژه"
+                    placeholder=""
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                   />
@@ -408,11 +408,12 @@ export function ProjectsDashboard({
               </div>
 
               <div className="field">
-                <label>نام انگلیسی پروژه برای فایل رفرنس‌ها (اختیاری — در صورت خالی بودن خودکار از نام پروژه ساخته می‌شود)</label>
+                <label>نام انگلیسی</label>
                 <input
                   className="mono"
+                  dir="ltr"
                   type="text"
-                  placeholder="مثلاً: history_channel (فایل رفرنس: history_channel_1.png)"
+                  placeholder=""
                   value={englishSlug}
                   onChange={(e) => setEnglishSlug(e.target.value)}
                 />
@@ -512,12 +513,12 @@ export function ProjectsDashboard({
               )}
 
               <div className="field">
-                <label>مسیر پوشه خروجی (در صورت خالی بودن خودکار ساخته می‌شود)</label>
+                <label>مسیر پوشه خروجی</label>
                 <div className="row" style={{ flexWrap: "nowrap" }}>
                   <input
                     className="mono"
                     type="text"
-                    placeholder="مثلاً C:\Users\...\anim-studio\output\project-2"
+                    placeholder=""
                     value={outputDir}
                     onChange={(e) => setOutputDir(e.target.value)}
                   />
@@ -535,9 +536,6 @@ export function ProjectsDashboard({
                       <ExternalLink size={14} />
                     </button>
                   )}
-                </div>
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
-                  تغییر مسیر فقط روی قسمت‌های جدید اعمال می‌شود و فایل‌های قبلی دست‌نخورده می‌مانند.
                 </div>
               </div>
 
@@ -585,25 +583,22 @@ export function ProjectsDashboard({
               </div>
 
               <div className="field">
-                <label>سبک کارگردانی دکوپاژ</label>
+                <label>سبک کارگردانی</label>
                 <select value={directingStyle} onChange={(e) => setDirectingStyle(e.target.value as DirectingStyle)}>
-                  <option value="smart">هوشمند و تطبیقی (تحلیل هدف نویسنده + رشد از دکوپاژهای قبلی)</option>
-                  <option value="balanced">متعادل و هوشمند (تحلیل زیرمتن + تضاد تصویری در صورت نیاز)</option>
-                  <option value="literal">وفادار به متن (تصویر مطابق ظاهر نریشن)</option>
-                  <option value="ironic">طنز و تضاد تصویری (تأکید بر کنایه و تصویر خلاف نریشن)</option>
+                  <option value="smart">هوشمند و تطبیقی</option>
+                  <option value="balanced">متعادل</option>
+                  <option value="literal">وفادار به متن</option>
+                  <option value="ironic">طنز و تضاد</option>
                 </select>
               </div>
 
               <div className="toggle-row">
-                <div>
-                  <div style={{ fontWeight: 500 }}>
-                    برش دقیق به ابعاد پروژه (
-                    <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
-                      {aspectRatio === "custom" ? `${projWidth}×${projHeight}` : aspectRatio}
-                    </span>
-                    )
-                  </div>
-                  <div className="muted">خروجی تصاویر جدید این پروژه را به نسبت انتخاب‌شده استاندارد می‌کند.</div>
+                <div style={{ fontWeight: 500 }}>
+                  برش دقیق به ابعاد (
+                  <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
+                    {aspectRatio === "custom" ? `${projWidth}×${projHeight}` : aspectRatio}
+                  </span>
+                  )
                 </div>
                 <label className="switch">
                   <input type="checkbox" checked={crop169} onChange={(e) => setCrop169(e.target.checked)} />

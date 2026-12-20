@@ -116,8 +116,8 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                 </div>
                 <div className="muted" style={{ fontSize: 12.5 }}>
                   {health.db.latest_backup
-                    ? `آخرین بکاپ: ${health.db.latest_backup.name} (${Math.round(health.db.latest_backup.size / 1024)} KB)`
-                    : "بکاپ خودکار هنگام راه‌اندازی ذخیره می‌شود"}
+                    ? `بکاپ: ${health.db.latest_backup.name} (${Math.round(health.db.latest_backup.size / 1024)} KB)`
+                    : "بدون بکاپ"}
                 </div>
               </div>
 
