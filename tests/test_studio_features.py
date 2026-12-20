@@ -268,6 +268,19 @@ class NewStudioFeaturesTests(unittest.TestCase):
             self.assertEqual(mock_direct_send.await_count, 1)
             self.assertTrue(any("بازگشت خودکار به آپلود مستقیم" in m for m in logs))
 
+    def test_mention_menu_item_selection(self):
+        from backend.providers.web_provider import pick_mention_index as pick
+
+        # exact filename wins even if an earlier item shares the stem prefix
+        self.assertEqual(pick(["history_10.png", "history_1.png"], "history_1.png"), 1)
+        # hidden items are skipped
+        self.assertEqual(pick([None, "history.png"], "history.png"), 1)
+        # exact stem token beats substring
+        self.assertEqual(pick(["my_history_x", "history file"], "history.png"), 1)
+        # substring fallback, and no match
+        self.assertEqual(pick(["xhistoryx"], "history.png"), 0)
+        self.assertEqual(pick(["other.png", None], "history.png"), -1)
+
     def test_project_dimensions_mid_project_change_and_premiere_resolution(self):
         client = TestClient(app_mod.app)
         p = client.post("/api/projects", json={"name": "Reels Project", "aspect_ratio": "9:16"}).json()

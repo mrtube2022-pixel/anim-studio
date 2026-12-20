@@ -46,6 +46,26 @@ def load_selectors() -> dict:
     return json.loads(SELECTORS_FILE.read_text(encoding="utf-8"))
 
 
+def pick_mention_index(texts: list[str | None], fname: str) -> int:
+    """Choose the @-menu entry for `fname`. `None` marks a hidden/unreadable item.
+    Priority: full filename > exact stem token > stem substring. Returns -1 if none."""
+    fname_l = fname.lower()
+    stem_l = Path(fname).stem.lower()
+    exact_stem = -1
+    substr = -1
+    for i, raw in enumerate(texts):
+        if raw is None:
+            continue
+        t = raw.lower()
+        if fname_l in t:
+            return i
+        if exact_stem < 0 and stem_l in t.replace("\n", " ").split():
+            exact_stem = i
+        if substr < 0 and stem_l in t:
+            substr = i
+    return exact_stem if exact_stem >= 0 else substr
+
+
 def find_browser_executable(preferred: str = "chrome") -> str | None:
     """Locate Chrome, Edge, or Chromium on Windows/macOS/Linux."""
     candidates: list[str] = []
@@ -1032,29 +1052,17 @@ class WebProvider(ChatGPTProvider):
                 items = page.locator(pop_sel)
                 cnt = await items.count()
                 if cnt > 0:
-                    chosen_idx = -1
-                    exact_stem_idx = -1
-                    stem_fallback_idx = -1
-                    fname_l = fname.lower()
-                    stem_l = stem.lower()
+                    texts: list[str | None] = []
                     for i in range(min(cnt, 15)):
                         item = items.nth(i)
                         try:
                             if not await item.is_visible():
+                                texts.append(None)
                                 continue
-                            it_txt = (await item.inner_text()).lower()
+                            texts.append(await item.inner_text())
                         except Exception:
-                            continue
-                        if fname_l in it_txt:
-                            chosen_idx = i
-                            break
-                        tokens = it_txt.replace("\n", " ").split()
-                        if exact_stem_idx < 0 and stem_l in tokens:
-                            exact_stem_idx = i
-                        if stem_fallback_idx < 0 and stem_l in it_txt:
-                            stem_fallback_idx = i
-                    if chosen_idx < 0:
-                        chosen_idx = exact_stem_idx if exact_stem_idx >= 0 else stem_fallback_idx
+                            texts.append(None)
+                    chosen_idx = pick_mention_index(texts, fname)
                     if chosen_idx >= 0:
                         await items.nth(chosen_idx).click()
                         matched = True

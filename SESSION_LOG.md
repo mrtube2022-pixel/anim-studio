@@ -4,7 +4,8 @@
 
 ## وضعیت فعلی (2026-12-20)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
-- **وضعیت تست‌ها و بیلد:** ۴۸ از ۴۸ تست بک‌اند پاس (`unittest discover -s tests -v`).
+- **وضعیت تست‌ها و بیلد:** ۴۹ از ۴۹ تست بک‌اند پاس (`unittest discover -s tests -v`).
+  - جداسازی منطق انتخاب گزینه منوی `@` در تابع خالص `pick_mention_index` (`web_provider.py`) + تست `test_mention_menu_item_selection`.
 - **تغییر جدید (2026-12-20) — بهینه‌سازی انتخاب فایل‌های رفرنس از منوی `@` در ChatGPT Projects:**
   - در `backend/providers/web_provider.py` (`_send_with_mentions`): اضافه کردن بررسی `is_visible()` برای گزینه‌های منوی `@` تا المان‌های مخفی باعث خطا یا تایم‌اوت نشوند، افزایش دامنه بررسی از ۱۰ به ۱۵ آیتم، و اولویت‌بندی سه‌مرحله‌ای تطبیق (`exact filename` → `exact stem token` → `substring`) برای جلوگیری از انتخاب اشتباه در نام‌های مشابه.
   - گام بعدی: تست عملی روی یک اکانت واقعی وب ChatGPT هنگام اجرای پروژه.
