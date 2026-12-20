@@ -24,9 +24,22 @@ def _available(a: dict) -> bool:
     return not cu or datetime.fromisoformat(cu) <= datetime.now()
 
 
+def account_health_score(a: dict) -> float:
+    """Compute a 0..100 health score from reliability, streak, and current status."""
+    done = int(a.get("images_done") or 0)
+    fails = int(a.get("fail_count") or 0)
+    streak = int(a.get("success_streak") or 0)
+    total = done + fails
+    base = 100.0 if total == 0 else (done / total) * 100.0
+    bonus = min(8.0, streak * 1.0) if fails > 0 else 0.0
+    st = str(a.get("status") or "ok")
+    penalty = 15.0 if st == "limited" else 50.0 if st in ("auth_error", "bot_check") else 0.0
+    return round(max(0.0, min(100.0, base + bonus - penalty)), 1)
+
+
 def pick(provider: str, prefer_id: int | None = None, exclude: set[int] | None = None,
          only: int | None = None, allowed: set[int] | None = None) -> dict | None:
-    """Active (prefer) account if available, else next available by priority & LRU."""
+    """Active (prefer) account if available, else next available by logged-in, priority, health & LRU."""
     kind = kind_for(provider)
     if not kind:
         return None
@@ -45,7 +58,13 @@ def pick(provider: str, prefer_id: int | None = None, exclude: set[int] | None =
         for a in accts:
             if a["id"] == prefer_id and (kind != "web" or not has_logged_in or a.get("logged_in")):
                 return a
-    accts.sort(key=lambda a: (0 if (kind != "web" or a.get("logged_in")) else 1, a["priority"], a.get("last_used") or "", a["id"]))
+    accts.sort(key=lambda a: (
+        0 if (kind != "web" or a.get("logged_in")) else 1,
+        a["priority"],
+        -int(account_health_score(a) // 10),
+        a.get("last_used") or "",
+        a["id"],
+    ))
     return accts[0]
 
 
@@ -113,9 +132,25 @@ def mark_bot_check(acct_id: int, err: str) -> None:
     db.ex("UPDATE accounts SET status='bot_check', last_error=? WHERE id=?", (err[:500], acct_id))
 
 
-def mark_ok(acct_id: int, email: str | None = None) -> None:
+def mark_failure(acct_id: int, err: str = "") -> None:
+    db.ex(
+        "UPDATE accounts SET fail_count=COALESCE(fail_count,0)+1, success_streak=0, last_error=? WHERE id=?",
+        ((err or "")[:500] or None, acct_id),
+    )
+
+
+def mark_ok(acct_id: int, email: str | None = None, gen_sec: float | None = None) -> None:
     db.ex("UPDATE accounts SET session_images=0, limited_at=NULL WHERE id=? AND status='limited'", (acct_id,))
-    db.ex("UPDATE accounts SET status='ok', logged_in=1, cooldown_until=NULL, last_error=NULL WHERE id=?", (acct_id,))
+    db.ex(
+        "UPDATE accounts SET status='ok', logged_in=1, cooldown_until=NULL, last_error=NULL, "
+        "success_streak=COALESCE(success_streak,0)+1 WHERE id=?",
+        (acct_id,),
+    )
+    if gen_sec is not None and gen_sec > 0:
+        row = db.one("SELECT avg_gen_sec FROM accounts WHERE id=?", (acct_id,))
+        prev = float((row or {}).get("avg_gen_sec") or 0.0)
+        new_avg = gen_sec if prev <= 0 else (prev * 0.7) + (gen_sec * 0.3)
+        db.ex("UPDATE accounts SET avg_gen_sec=? WHERE id=?", (round(new_avg, 2), acct_id))
     clean_email = (email or "").strip()
     if clean_email:
         db.ex("UPDATE accounts SET email=? WHERE id=?", (clean_email, acct_id))

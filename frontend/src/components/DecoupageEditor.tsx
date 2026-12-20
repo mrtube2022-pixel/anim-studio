@@ -79,6 +79,8 @@ export function DecoupageEditor({
   const [downloadingExcel, setDownloadingExcel] = useState(false);
   const [uploadingAudio, setUploadingAudio] = useState(false);
   const [analysisOpen, setAnalysisOpen] = useState(true);
+  const [bibleOpen, setBibleOpen] = useState(Boolean(episode.visual_bible));
+  const [buildingBible, setBuildingBible] = useState(false);
   const [showRedoBox, setShowRedoBox] = useState(episode.plans.length === 0 || Boolean(episode.error));
   const [feedback, setFeedback] = useState("");
   const [style, setStyle] = useState<DirectingStyle>(episode.directing_style || "balanced");
@@ -348,7 +350,21 @@ export function DecoupageEditor({
     }
   }
 
-  const anyBusy = busy || generatingPrompts || syncingExcel || importingExcel;
+  async function handleBuildVisualBible() {
+    setBuildingBible(true);
+    try {
+      const updated = await api.buildVisualBible(episode.id);
+      onUpdated(updated);
+      setBibleOpen(true);
+      onNotify("شناسنامه بصری قسمت ساخته شد.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBuildingBible(false);
+    }
+  }
+
+  const anyBusy = busy || generatingPrompts || syncingExcel || importingExcel || buildingBible;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -528,6 +544,54 @@ export function DecoupageEditor({
         onEpisodeChange={(ep) => onUpdated(ep)}
         onNotify={onNotify}
       />
+
+      {/* Collapsible Visual Bible (Episode Continuity) */}
+      <div className="collapsible-card">
+        <div
+          className="collapsible-head"
+          style={{ cursor: "pointer" }}
+          onClick={() => setBibleOpen((v) => !v)}
+        >
+          <span className="row" style={{ gap: 8 }}>
+            <Sparkles size={15} color="var(--accent)" />
+            <strong style={{ fontSize: 13.5 }}>شناسنامه بصری قسمت (Visual Bible)</strong>
+            {episode.visual_bible && <span className="pill ok" style={{ fontSize: 11 }}>آماده</span>}
+          </span>
+          <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="sm"
+              style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
+              disabled={anyBusy || plans.length === 0}
+              onClick={handleBuildVisualBible}
+            >
+              {buildingBible ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+              {episode.visual_bible ? "بروزرسانی" : "ساخت"}
+            </button>
+            <button
+              type="button"
+              className="sm ghost"
+              style={{ minHeight: 26, padding: "0 4px" }}
+              onClick={() => setBibleOpen((v) => !v)}
+            >
+              {bibleOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+            </button>
+          </div>
+        </div>
+        {bibleOpen && (
+          <div className="collapsible-body">
+            {episode.visual_bible ? (
+              <div style={{ fontSize: 13, lineHeight: 1.75, whiteSpace: "pre-wrap" }}>
+                {episode.visual_bible}
+              </div>
+            ) : (
+              <div className="muted" style={{ fontSize: 12.5 }}>
+                برای حفظ پیوستگی رنگ، نور و لباس کاراکترها در پلان‌های این قسمت، دکمه «ساخت» را بزنید.
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Collapsible Smart Directing Analysis Summary */}
       {smartAnalysis && (

@@ -179,6 +179,14 @@ MIGRATIONS = [
     ("projects", "width", "INTEGER NOT NULL DEFAULT 1920"),
     ("projects", "height", "INTEGER NOT NULL DEFAULT 1080"),
     ("projects", "style_auto_grow", "INTEGER NOT NULL DEFAULT 1"),
+    ("episodes", "visual_bible", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "qa_score", "REAL"),
+    ("images", "qa_notes", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "qa_provider", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "qa_retries", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "fail_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "success_streak", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "avg_gen_sec", "REAL NOT NULL DEFAULT 0"),
 ]
 
 
@@ -227,7 +235,10 @@ def conn() -> sqlite3.Connection:
                       limited_at TEXT,
                       session_images INTEGER NOT NULL DEFAULT 0,
                       email TEXT,
-                      source TEXT NOT NULL DEFAULT ''
+                      source TEXT NOT NULL DEFAULT '',
+                      fail_count INTEGER NOT NULL DEFAULT 0,
+                      success_streak INTEGER NOT NULL DEFAULT 0,
+                      avg_gen_sec REAL NOT NULL DEFAULT 0
                     );
                     INSERT INTO accounts_new({col_list}) SELECT {col_list} FROM accounts;
                     DROP TABLE accounts;

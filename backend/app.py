@@ -455,6 +455,15 @@ def get_project_agent_memory(pid: int):
     return mcp_server.export_project_agent_memory(pid)
 
 
+@app.get("/api/mcp/config")
+def get_mcp_config():
+    return {
+        "config": mcp_server.build_mcp_client_config(),
+        "tools_count": len(mcp_server._TOOLS),
+        "tools": [t["name"] for t in mcp_server._TOOLS],
+    }
+
+
 @app.post("/api/projects/{pid}/learn_style")
 async def learn_project_style_route(pid: int, body: Optional[LearnStyleIn] = None):
     proj = _require_project(pid)
@@ -1056,6 +1065,7 @@ def _public(a: dict, chrome_emails: set[str] | None = None, chrome_names: set[st
             from_chrome = True
     a["source"] = "chrome" if from_chrome else (src or "manual")
     a["from_chrome"] = from_chrome
+    a["health_score"] = pool.account_health_score(a)
     return a
 
 
@@ -1421,8 +1431,11 @@ def episode_full(eid: int) -> dict:
         err("قسمت یافت نشد", 404)
     plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
     for p in plans:
-        p["images"] = db.q("SELECT id,idx,status,review,comment,error,version,updated_at FROM images "
-                           "WHERE plan_id=? ORDER BY idx", (p["id"],))
+        p["images"] = db.q(
+            "SELECT id,idx,status,review,comment,error,version,updated_at,qa_score,qa_notes,qa_provider,qa_retries "
+            "FROM images WHERE plan_id=? ORDER BY idx",
+            (p["id"],),
+        )
         for im in p["images"]:
             im["url"] = f"/api/images/{im['id']}/file?v={im['version']}" if im["status"] == "done" else None
         p["videos"] = _load_plan_videos(p["id"])
@@ -1441,6 +1454,7 @@ def episode_full(eid: int) -> dict:
     ep["audio_name"] = ap.name if (ap and ap.is_file()) else None
     ep["audio_url"] = f"/api/episodes/{eid}/audio?v={int(ap.stat().st_mtime)}" if (ap and ap.is_file()) else None
     ep["smart_analysis"] = ep.get("smart_analysis") or ""
+    ep["visual_bible"] = ep.get("visual_bible") or ""
     px = premiere.premiere_xml_path(folder, ep["name"]) if folder else None
     ep["premiere_xml_exists"] = bool(px and px.is_file())
     ep["characters"] = _load_episode_characters(eid)
@@ -1954,12 +1968,15 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
             runner.resume()
 
         ep_chars = _load_episode_characters(eid)
+        ep_vb = (ep.get("visual_bible") or "").strip()
+        run_critic = bool(s.get("director_critic_pass", False)) and style == "smart"
 
         async def _run_gen():
             return await runner.run_with_failover(
                 lambda p: decoupage.generate_prompts_for_plans(
                     p, plans, limit, project_id=pid, directing_style=style, feedback=feedback,
                     exclude_episode_id=eid, return_analysis=True, characters=ep_chars,
+                    visual_bible=ep_vb, run_critic=run_critic,
                 ),
                 allowed=allowed,
                 provider_override=eff_text_prov,
@@ -3268,6 +3285,62 @@ def regenerate(iid: int):
     enqueue_regenerate(iid)
     runner.kick()
     return {"ok": True}
+
+
+@app.post("/api/images/{iid}/qa")
+async def run_image_qa_route(iid: int):
+    from .pipeline import visual_qa
+
+    row = db.one(
+        "SELECT i.*, p.prompt_en, p.frame_text, e.project_id "
+        "FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id "
+        "WHERE i.id=?",
+        (iid,),
+    )
+    if not row:
+        err("تصویر یافت نشد", 404)
+    img_path = Path(row.get("path") or "")
+    if not img_path.is_file():
+        err("فایل تصویر روی دیسک یافت نشد", 404)
+    proj = db.get_project(int(row.get("project_id") or 1))
+    prompt = (row.get("prompt_en") or row.get("frame_text") or "").strip()
+    qa = await visual_qa.evaluate_image(
+        image_id=iid,
+        image_path=img_path,
+        prompt=prompt,
+        target_width=int((proj or {}).get("width") or 1920),
+        target_height=int((proj or {}).get("height") or 1080),
+        allow_api_vision=True,
+    )
+    return {"ok": True, "qa": qa}
+
+
+@app.post("/api/episodes/{eid}/visual_bible")
+async def build_episode_visual_bible_route(eid: int):
+    ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+    if not ep:
+        err("قسمت یافت نشد", 404)
+    plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    if not plans:
+        err("هنوز پلانی برای استخراج شناسنامه بصری وجود ندارد.")
+    pid = int(ep.get("project_id") or 1)
+    proj = _require_project(pid)
+    s = db.get_settings()
+    allowed = set(proj["allowed_accounts"]) if proj.get("allowed_accounts") else None
+    eff_text_prov = proj.get("text_provider") or s.get("provider", "web")
+    chars = _load_episode_characters(eid)
+    try:
+        vb, _ = await runner.run_with_failover(
+            lambda p: decoupage.extract_episode_visual_bible(p, plans, characters=chars, project_id=pid),
+            allowed=allowed,
+            provider_override=eff_text_prov,
+        )
+        db.ex("UPDATE episodes SET visual_bible=? WHERE id=?", ((vb or "").strip(), eid))
+    except (QueuePaused, NoAccount) as e:
+        err(str(e) or runner.message or "اکانت فعالی برای ساخت شناسنامه بصری یافت نشد.")
+    except Exception as e:
+        err(f"ساخت شناسنامه بصری ناموفق بود: {e}")
+    return episode_full(eid)
 
 
 # ---- health & debug --------------------------------------------------------

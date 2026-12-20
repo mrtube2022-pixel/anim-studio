@@ -50,6 +50,10 @@ export interface Settings {
   parallel_workers: number;
   web_use_chatgpt_projects?: boolean;
   free_stage_testing?: boolean;
+  qa_enabled?: boolean;
+  qa_auto_regen?: boolean;
+  qa_min_score?: number;
+  director_critic_pass?: boolean;
   font: "Vazirmatn" | "Yekan Bakh";
   premiere_version?: string;
   premiere_fps?: number;
@@ -193,6 +197,10 @@ export interface Account {
   busy?: boolean;
   source?: string;
   from_chrome?: boolean;
+  health_score?: number;
+  fail_count?: number;
+  success_streak?: number;
+  avg_gen_sec?: number;
 }
 
 export interface Rule {
@@ -215,6 +223,10 @@ export interface PlanImage {
   version: number;
   url: string | null;
   updated_at?: string;
+  qa_score?: number | null;
+  qa_notes?: string;
+  qa_provider?: string;
+  qa_retries?: number;
 }
 
 export interface PlanVideo {
@@ -316,6 +328,7 @@ export interface Episode extends EpisodeSummary {
   audio_name?: string | null;
   audio_url?: string | null;
   smart_analysis?: string;
+  visual_bible?: string;
   premiere_xml_exists?: boolean;
   characters?: EpisodeCharacter[];
 }
@@ -611,7 +624,24 @@ export const api = {
   deleteEpisodeCharacter: (cid: number) =>
     req<Episode>(`/api/episode_characters/${cid}`, { method: "DELETE" }),
   getProjectAgentMemory: (pid: number) =>
-    req<Record<string, unknown>>(`/api/projects/${pid}/agent_memory`),
+    req<{
+      project_id: number;
+      approved_count?: number;
+      rejected_count?: number;
+      qa_evaluated_count?: number;
+      avg_qa_score?: number | null;
+      updated_at?: string;
+      [k: string]: unknown;
+    }>(`/api/projects/${pid}/agent_memory`),
+  getMcpConfig: () =>
+    req<{ config: Record<string, unknown>; tools_count: number; tools: string[] }>("/api/mcp/config"),
+  runImageQa: (iid: number) =>
+    req<{ ok: boolean; qa: { score: number; notes: string; issues: string[]; provider: string } }>(
+      `/api/images/${iid}/qa`,
+      { method: "POST" }
+    ),
+  buildVisualBible: (eid: number) =>
+    req<Episode>(`/api/episodes/${eid}/visual_bible`, { method: "POST" }),
   reviewImage: (id: number, review: "approved" | "rejected" | "pending", comment: string) =>
     req<{ ok: boolean; rule_id?: number | null; learned?: boolean; mcp_synced?: boolean }>(
       `/api/images/${id}/review`,

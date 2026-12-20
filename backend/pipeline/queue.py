@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -250,7 +251,9 @@ class QueueRunner:
                 self.blocked_account_name = acct["name"] if acct else None
                 self.pause(f"{e}" + (f" (اکانت «{acct['name']}»)" if acct else ""))
                 raise QueuePaused()
-            except ProviderError:
+            except ProviderError as e:
+                if acct:
+                    pool.mark_failure(aid, str(e))
                 if prov_name == "web" and acct:
                     p = self._providers.pop(key, None)
                     if p:
@@ -436,6 +439,7 @@ class QueueRunner:
                 "_log_fn": self._log,
             }
             eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
+            t0 = time.monotonic()
             _, acct = await self.run_with_failover(
                 lambda p: p.generate_image(prompt, refs, out),
                 on_account=on_acct,
@@ -443,13 +447,29 @@ class QueueRunner:
                 settings_override=override,
                 provider_override=eff_prov,
             )
+            gen_sec = max(0.1, time.monotonic() - t0)
             db.ex("UPDATE images SET status='done', path=?, account_id=?, error=NULL, updated_at=? WHERE id=?",
                   (str(out), acct["id"] if acct else None, db.now(), img["id"]))
             if acct:
                 db.ex("UPDATE accounts SET images_done=images_done+1, session_images=session_images+1, last_used=? WHERE id=?",
                       (db.now(), acct["id"]))
+                row_avg = db.one("SELECT avg_gen_sec FROM accounts WHERE id=?", (acct["id"],))
+                prev_avg = float((row_avg or {}).get("avg_gen_sec") or 0.0)
+                new_avg = gen_sec if prev_avg <= 0 else (prev_avg * 0.7) + (gen_sec * 0.3)
+                db.ex("UPDATE accounts SET avg_gen_sec=? WHERE id=?", (round(new_avg, 2), acct["id"]))
             db.ex("DELETE FROM jobs WHERE id=?", (job["id"],))
             self._log(f"پلان {plan['number']} / تصویر {img['idx']} ساخته شد" + (f" ({acct['name']})" if acct else ""))
+            if settings.get("qa_enabled", True):
+                asyncio.create_task(
+                    self._run_post_gen_qa(
+                        int(img["id"]),
+                        out,
+                        subject,
+                        int(override["target_width"]),
+                        int(override["target_height"]),
+                        settings,
+                    )
+                )
         except QueuePaused:
             db.ex("UPDATE jobs SET state='queued' WHERE id=?", (job["id"],))
             db.ex("UPDATE images SET status='pending' WHERE id=?", (img["id"],))
@@ -473,6 +493,41 @@ class QueueRunner:
         finally:
             self.workers.pop(idx, None)
             refresh_status(plan["id"], ep["id"])
+
+    async def _run_post_gen_qa(
+        self,
+        image_id: int,
+        out_path: Path,
+        subject: str,
+        target_width: int,
+        target_height: int,
+        settings: dict,
+    ) -> None:
+        try:
+            from . import visual_qa
+
+            qa = await visual_qa.evaluate_image(
+                image_id=image_id,
+                image_path=out_path,
+                prompt=subject,
+                target_width=target_width,
+                target_height=target_height,
+                allow_api_vision=True,
+            )
+            if settings.get("qa_auto_regen", False):
+                min_score = float(settings.get("qa_min_score") or 6.0)
+                if float(qa.get("score") or 0.0) < min_score:
+                    row = db.one("SELECT qa_retries FROM images WHERE id=?", (image_id,))
+                    retries = int((row or {}).get("qa_retries") or 0)
+                    if retries < 1:
+                        db.ex("UPDATE images SET qa_retries=qa_retries+1 WHERE id=?", (image_id,))
+                        enqueue_regenerate(image_id)
+                        self.kick()
+                        self._log(
+                            f"ناظر بصری: نمره پایین ({qa['score']}/10) — بازتولید خودکار تصویر #{image_id}"
+                        )
+        except Exception:
+            return
 
 
 def refresh_status(plan_id: int, episode_id: int):

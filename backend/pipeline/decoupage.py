@@ -460,8 +460,10 @@ async def learn_project_style(provider, project_id: int, mode: str = "merge") ->
     }
 
 
-def _collect_project_history_context(project_id: int, exclude_episode_id: int | None = None) -> str:
-    """Gather concise context from past episodes' decoupages and image review feedback in the same project."""
+def _collect_project_history_context(project_id: int, exclude_episode_id: int | None = None, query_text: str = "") -> str:
+    """Gather concise context from past episodes' decoupages and semantically relevant approved images."""
+    from . import memory
+
     parts: list[str] = []
     if exclude_episode_id is not None:
         past_eps = db.q(
@@ -517,12 +519,10 @@ def _collect_project_history_context(project_id: int, exclude_episode_id: int | 
             rev_lines.append(f"- [{tag}] بازخورد کاربر: {r['comment'].strip()[:180]}")
         parts.append("بازخوردهای واقعی کاربر روی تصاویر قبلی این پروژه:\n" + "\n".join(rev_lines))
 
-    approved_imgs = db.q(
-        "SELECT i.comment, p.narration, p.mood, p.frame_text, p.prompt_en "
-        "FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id "
-        "WHERE e.project_id=? AND i.review='approved' "
-        "ORDER BY i.id DESC LIMIT 8",
-        (project_id,),
+    approved_imgs = memory.retrieve_relevant_approved_examples(
+        project_id=project_id,
+        query_text=query_text,
+        limit=8,
     )
     if approved_imgs:
         ap_lines = []
@@ -538,7 +538,7 @@ def _collect_project_history_context(project_id: int, exclude_episode_id: int | 
                 line += f" | نکته کاربر: {cmt}"
             ap_lines.append(line)
         parts.append(
-            "نمونه پلان‌ها و پرامپت‌های تاییدشده توسط کاربر (الگوی بصری موفق برای رشد کیفیت):\n"
+            "نمونه پلان‌ها و پرامپت‌های تاییدشده مرتبط با این قسمت (الگوی بصری موفق برای رشد کیفیت):\n"
             + "\n".join(ap_lines)
         )
 
@@ -768,6 +768,7 @@ def build_prompt_gen_prompt(
     feedback: str = "",
     exclude_episode_id: int | None = None,
     characters: list[dict] | None = None,
+    visual_bible: str = "",
 ) -> tuple[str, str]:
     style_key = directing_style or "balanced"
     style_guidance = DIRECTING_STYLES.get(style_key, DIRECTING_STYLES["balanced"])
@@ -788,8 +789,19 @@ def build_prompt_gen_prompt(
             f"{playbook[:4500]}"
         )
 
+    if (visual_bible or "").strip():
+        system += (
+            "\n\nشناسنامه بصری این قسمت (Visual Bible — ثبات لباس، پالت رنگ، نورپردازی و لوکیشن را در تمام پلان‌ها حفظ کن):\n"
+            f"{visual_bible.strip()[:2000]}"
+        )
+
     if style_key == "smart":
-        hist_ctx = _collect_project_history_context(project_id, exclude_episode_id=exclude_episode_id)
+        query_txt = " ".join((p.get("narration") or p.get("frame_text") or "") for p in plans[:25])
+        hist_ctx = _collect_project_history_context(
+            project_id,
+            exclude_episode_id=exclude_episode_id,
+            query_text=query_txt,
+        )
         if hist_ctx:
             system += f"\n\n{hist_ctx[:4500]}"
 
@@ -835,6 +847,8 @@ async def generate_prompts_for_plans(
     exclude_episode_id: int | None = None,
     return_analysis: bool = False,
     characters: list[dict] | None = None,
+    visual_bible: str = "",
+    run_critic: bool = False,
 ):
     """Generate prompt_fa (frame_text) and prompt_en for Stage-1 decoupage plans."""
     if not plans:
@@ -843,7 +857,7 @@ async def generate_prompts_for_plans(
     system, user = build_prompt_gen_prompt(
         plans, limit, project_id=project_id, directing_style=directing_style,
         feedback=feedback, exclude_episode_id=exclude_episode_id,
-        characters=characters,
+        characters=characters, visual_bible=visual_bible,
     )
     text = await provider.generate_text(system, user)
     parsed: list[dict] = []
@@ -903,9 +917,118 @@ async def generate_prompts_for_plans(
             "frame_text": p_fa,
             "prompt_en": p_en,
         })
+    if run_critic and len(merged) >= 2:
+        try:
+            merged = await critique_and_refine_prompts(
+                provider, merged, visual_bible=visual_bible, characters=characters
+            )
+        except Exception:
+            pass
     if return_analysis:
         return merged, smart_analysis
     return merged
+
+
+VISUAL_BIBLE_SYSTEM = """تو طراح تولید و کارگردان هنری ارشد انیمیشن هستی. بر اساس دکوپاژ و کاراکترهای این قسمت، یک «شناسنامه بصری قسمت» (Visual Bible) فشرده، عملیاتی و یکپارچه بنویس تا در تمام پلان‌ها پیوستگی کامل حفظ شود.
+مواردی که باید به شکل بولت‌پوینت کوتاه و روشن مشخص شوند (حداکثر ۲۲۰ کلمه، بدون مقدمه):
+- ظاهر و لباس ثابت کاراکترهای اصلی (با اشاره به تگ @ آن‌ها اگر وجود دارد)
+- پالت رنگ غالب و کنتراست بصری
+- فضای نورپردازی و اتمسفر اصلی
+- لوکیشن‌ها و اکسسوارهای تکرارشونده
+- زبان دوربین و کادربندی پیشنهادی"""
+
+
+async def extract_episode_visual_bible(
+    provider,
+    plans: list[dict],
+    characters: list[dict] | None = None,
+    project_id: int = 1,
+) -> str:
+    """Extract a concise visual continuity bible for an episode."""
+    if not plans:
+        return ""
+    proj = db.get_project(project_id)
+    parts: list[str] = []
+    if proj and (proj.get("style_playbook") or "").strip() and proj.get("style_playbook_enabled", True):
+        parts.append("سبک پروژه:\n" + proj["style_playbook"].strip()[:1200])
+    if characters:
+        c_lines = [
+            f"- {ch.get('name', '')} (@{(ch.get('tag') or ch.get('english_tag') or '').lstrip('@#')})"
+            + (f": {ch.get('description')}" if ch.get("description") else "")
+            for ch in characters
+        ]
+        parts.append("کاراکترهای خاص قسمت:\n" + "\n".join(c_lines))
+    p_lines = [
+        f"پلان {p.get('number') or i}: {(p.get('narration') or p.get('frame_text') or '').strip()[:160]}"
+        for i, p in enumerate(plans[:30], 1)
+    ]
+    parts.append("دکوپاژ پلان‌های قسمت:\n" + "\n".join(p_lines))
+    try:
+        out = (await provider.generate_text(VISUAL_BIBLE_SYSTEM, "\n\n".join(parts))).strip()
+        return out[:2500]
+    except Exception:
+        return ""
+
+
+DIRECTOR_CRITIC_SYSTEM = """تو ناظر کیفی و کارگردان منتقد (Director Critic) هستی.
+لیست پرامپت‌های فعلی پلان‌ها را بررسی و فقط نقاط ضعف را اصلاح کن:
+1) از تکرار پشت‌سرهم یک نوع نما/زاویه دوربین (مثلاً سه Medium Shot پشت‌سرهم) جلوگیری کن و تنوع بصری (Close-up / Wide / Low-angle / Over-the-shoulder) بساز.
+2) ثبات لباس، پالت رنگ و نورپردازی را مطابق شناسنامه بصری قسمت (Visual Bible) حفظ کن.
+3) تگ‌های @کاراکترهای موجود در پلان‌ها را هرگز حذف نکن.
+4) خروجی فقط یک آرایه JSON معتبر با کلیدهای shot, mood, contrast, director_note, prompt_fa, prompt_en باشد."""
+
+
+async def critique_and_refine_prompts(
+    provider,
+    plans: list[dict],
+    visual_bible: str = "",
+    characters: list[dict] | None = None,
+) -> list[dict]:
+    """Second-pass critic that improves camera variety, character tags, and visual continuity."""
+    if not plans:
+        return plans
+    user_parts: list[str] = []
+    if (visual_bible or "").strip():
+        user_parts.append(f"شناسنامه بصری قسمت:\n{visual_bible.strip()[:1800]}")
+    if characters:
+        tags = ", ".join(
+            f"@{(ch.get('tag') or ch.get('english_tag') or '').lstrip('@#')}"
+            for ch in characters
+            if (ch.get("tag") or ch.get("english_tag"))
+        )
+        if tags:
+            user_parts.append(f"تگ کاراکترهای مهم: {tags}")
+    lines = []
+    for p in plans:
+        lines.append(
+            f"پلان {p['number']} | mood={p.get('mood', '')} | fa={p.get('frame_text', '')} | en={p.get('prompt_en', '')}"
+        )
+    user_parts.append("پرامپت‌های فعلی برای بازبینی:\n" + "\n".join(lines))
+
+    raw = await provider.generate_text(DIRECTOR_CRITIC_SYSTEM, "\n\n".join(user_parts))
+    parsed = extract_json(raw)
+    if not isinstance(parsed, list) or not parsed:
+        return plans
+    by_num = {}
+    for idx, it in enumerate(parsed, 1):
+        if isinstance(it, dict):
+            shot_n = int(it.get("shot") or it.get("shot_number") or it.get("plan") or idx)
+            by_num[shot_n] = it
+    refined = []
+    for idx, orig in enumerate(plans):
+        num = int(orig.get("number") or (idx + 1))
+        it = by_num.get(num)
+        if not it:
+            refined.append(orig)
+            continue
+        refined.append({
+            **orig,
+            "mood": str(it.get("mood") or orig.get("mood") or "").strip(),
+            "director_note": str(it.get("director_note") or orig.get("director_note") or "").strip(),
+            "frame_text": str(it.get("prompt_fa") or orig.get("frame_text") or "").strip(),
+            "prompt_en": str(it.get("prompt_en") or orig.get("prompt_en") or "").strip(),
+        })
+    return refined
 
 
 EVOLVE_PLAYBOOK_SYSTEM = """تو کارگردان ارشد پروژه هستی. مأموریت تو «تکامل کتابچه سبک کارگردانی» (Style Playbook) بر اساس دکوپاژ جدید یا ویرایش‌های دستی کاربر است.

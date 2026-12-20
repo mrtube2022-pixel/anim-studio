@@ -29,6 +29,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
   // Learning & Style Playbook state
   const [styleInfo, setStyleInfo] = useState<ProjectStyle | null>(null);
   const [playbookDraft, setPlaybookDraft] = useState("");
+  const [mcpStats, setMcpStats] = useState<{ tools_count: number; approved_count: number; avg_qa_score: number | null; config?: Record<string, unknown> } | null>(null);
   const [learnMode, setLearnMode] = useState<"merge" | "replace">("merge");
   const [learningStyle, setLearningStyle] = useState(false);
   const [savingStyle, setSavingStyle] = useState(false);
@@ -188,6 +189,16 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
       .then((st) => {
         setStyleInfo(st);
         setPlaybookDraft(st.style_playbook || "");
+      })
+      .catch(() => {});
+    Promise.all([api.getMcpConfig(), api.getProjectAgentMemory(project.id)])
+      .then(([cfg, mem]) => {
+        setMcpStats({
+          tools_count: cfg.tools_count || 10,
+          approved_count: Number(mem.approved_count || 0),
+          avg_qa_score: typeof mem.avg_qa_score === "number" ? mem.avg_qa_score : null,
+          config: cfg.config,
+        });
       })
       .catch(() => {});
   }, [project]);
@@ -1220,6 +1231,21 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                   label="حالت تست آزاد مراحل (بدون پیش‌نیاز مراحل قبل)"
                   desc="با فعال کردن این گزینه می‌توانید مستقیماً روی هر یک از مراحل ۱ تا ۵ کلیک کنید و هر مرحله را مستقل تست نمایید."
                 />
+                <Toggle
+                  k="qa_enabled"
+                  label="ناظر بصری خودکار (Visual QA)"
+                  desc="پس از ساخت هر تصویر، کیفیت فنی و وضوح (و در صورت وجود کلید API، ارزیابی بینایی) در پس‌زمینه بررسی می‌شود و سهمیه وب ChatGPT را مصرف نمی‌کند."
+                />
+                <Toggle
+                  k="qa_auto_regen"
+                  label="بازتولید خودکار تصاویر زیر آستانه کیفیت"
+                  desc="در صورت فعال بودن، تصاویر با نمره QA زیر آستانه حداکثر ۱ بار خودکار دوباره تولید می‌شوند."
+                />
+                <Toggle
+                  k="director_critic_pass"
+                  label="پاس دوم کارگردان منتقد (اختیاری)"
+                  desc="در سبک هوشمند، پس از ساخت پرامپت‌ها یک بازبینی اضافه برای تنوع زاویه دوربین و تطابق با شناسنامه بصری انجام می‌دهد."
+                />
               </div>
 
               <h4 style={{ margin: "18px 0 6px", fontSize: 14, color: "var(--text-muted)" }}>
@@ -1503,6 +1529,16 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                                           </span>
                                           <span className="acct-metric-pill">دوره: {a.session_images ?? 0}</span>
                                           <span className="acct-metric-pill is-total">کل: {a.images_done ?? 0}</span>
+                                          {a.health_score !== undefined && (
+                                            <span
+                                              className={`acct-health-pill ${
+                                                a.health_score >= 85 ? "ok" : a.health_score >= 60 ? "warn" : "bad"
+                                              }`}
+                                              title="امتیاز سلامت اکانت بر اساس نرخ موفقیت"
+                                            >
+                                              سلامت {Math.round(a.health_score)}%
+                                            </span>
+                                          )}
                                         </div>
                                         {a.last_error && (
                                           <div style={{ fontSize: 11.5, color: "var(--bad)", marginTop: 2 }}>{a.last_error}</div>
@@ -1864,6 +1900,38 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     />
                     <span className="slider" />
                   </label>
+                </div>
+              </div>
+
+              {/* MCP Hub & Agent Growth Card */}
+              <div className="mcp-hub-card">
+                <div className="spread" style={{ gap: 10, flexWrap: "wrap" }}>
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: 13.5 }}>هاب MCP و وضعیت رشد ایجنت</strong>
+                    <span className="pill ok" style={{ fontSize: 11 }}>{mcpStats?.tools_count ?? 10} ابزار MCP</span>
+                    <span className="pill" style={{ fontSize: 11 }}>
+                      {mcpStats?.approved_count ?? 0} نمونه تاییدشده
+                    </span>
+                    {mcpStats?.avg_qa_score != null && (
+                      <span className="pill" style={{ fontSize: 11 }} dir="ltr">
+                        QA avg: {mcpStats.avg_qa_score}/10
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={!mcpStats?.config}
+                    onClick={() => {
+                      if (!mcpStats?.config) return;
+                      navigator.clipboard?.writeText(JSON.stringify(mcpStats.config, null, 2)).then(
+                        () => onNotify("کانفیگ آماده سرور MCP کپی شد ✓"),
+                        () => onNotify("کپی در کلیپ‌بورد ناموفق بود.", true)
+                      );
+                    }}
+                  >
+                    کپی کانفیگ MCP
+                  </button>
                 </div>
               </div>
 

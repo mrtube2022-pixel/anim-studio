@@ -147,6 +147,22 @@ function ImageCard({
     }
   }
 
+  async function runQaCheck() {
+    setBusy(true);
+    try {
+      const r = await api.runImageQa(img.id);
+      onRefresh();
+      onNotify(`ارزیابی کیفیت تصویر ${img.idx}: ${r.qa.score}/10 — ${r.qa.notes}`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const qaScore = img.qa_score;
+  const qaCls = qaScore == null ? "" : qaScore >= 7.5 ? "ok" : qaScore >= 6 ? "warn" : "bad";
+
   return (
     <div className={`img-card ${img.review}`}>
       <div
@@ -161,6 +177,19 @@ function ImageCard({
             <span className="img-badge">
               <ZoomIn size={13} /> تصویر {img.idx}
             </span>
+            {qaScore != null && (
+              <span
+                className={`qa-badge ${qaCls}`}
+                dir="ltr"
+                title={img.qa_notes || `Visual QA (${img.qa_provider || "local"})`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  runQaCheck();
+                }}
+              >
+                QA {qaScore}/10
+              </span>
+            )}
           </>
         ) : img.status === "running" ? (
           <div className="img-placeholder">
@@ -201,14 +230,27 @@ function ImageCard({
               <ThumbsDown size={14} /> رد
             </button>
           </div>
-          <button
-            className="sm"
-            disabled={busy || img.status === "running"}
-            onClick={regen}
-            title="تولید مجدد این تصویر"
-          >
-            <RefreshCw size={13} /> تولید مجدد
-          </button>
+          <div className="row" style={{ gap: 4 }}>
+            {img.status === "done" && (
+              <button
+                className="sm ghost"
+                disabled={busy}
+                onClick={runQaCheck}
+                title="بررسی کیفیت تصویری (Visual QA)"
+                style={{ minHeight: 30, padding: "0 7px", fontSize: 11.5 }}
+              >
+                <Sparkles size={12.5} /> QA
+              </button>
+            )}
+            <button
+              className="sm"
+              disabled={busy || img.status === "running"}
+              onClick={regen}
+              title="تولید مجدد این تصویر"
+            >
+              <RefreshCw size={13} /> تولید مجدد
+            </button>
+          </div>
         </div>
 
         <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>

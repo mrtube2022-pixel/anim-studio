@@ -4,8 +4,16 @@
 
 ## وضعیت فعلی (2026-12-20)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
-- **وضعیت تست‌ها و بیلد:** ۵۳ از ۵۳ تست بک‌اند پاس (`unittest discover -s tests -v`) + `tsc --noEmit` و بیلد فرانت‌اند Vite بدون خطا.
-- **تغییر جدید (2026-12-20) — اعمال کامل ۱۷ اصلاح UX/UI، کاراکترهای خاص قسمت، ویرایش تک‌پلان و رشد ایجنت (LLM + MCP):**
+- **وضعیت تست‌ها و بیلد:** ۵۸ از ۵۸ تست بک‌اند پاس (`unittest discover -s tests -v`) + `tsc --noEmit` و بیلد فرانت‌اند Vite بدون خطا.
+- **تغییر جدید (2026-12-20) — ارتقای ۴محوری کل ایجنت (ARA AGENT v2.0 — افزایشی، بدون تغییر مخرب در مسیر فعلی):**
+  1. **حافظه هوشمند دوزبانه (`backend/pipeline/memory.py`):** بازیابی مشابهت‌محور (TF-IDF فارسی/انگلیسی با نرمال‌سازی نیم‌فاصله) از میان تمام تصاویر تاییدشده پروژه به‌جای فقط ۸ تای آخر، و تزریق مرتبط‌ترین الگوها به `decoupage.py`.
+  2. **شناسنامه بصری قسمت (`visual_bible`) و پاس منتقد اختیاری (`director_critic_pass`):** افزودن `extract_episode_visual_bible` و `critique_and_refine_prompts` در `decoupage.py` + اندپوینت `POST /api/episodes/{eid}/visual_bible` + کارت تاشوی شناسنامه بصری در `DecoupageEditor.tsx`. (کلید `director_critic_pass` به‌صورت پیش‌فرض خاموش است تا سرعت و خلاقیت دست‌نخورده ChatGPT در پاس اول حفظ شود و متن خام Visual Bible وارد پرامپت ساخت تصویر در `queue.py` نشود.)
+  3. **ناظر بصری هیبریدی غیرمسدودکننده (`backend/pipeline/visual_qa.py`):** بررسی فنی محلی سریع با Pillow (سلامت فایل، وضوح، ابعاد، تشخیص تصویر خالی/تک‌رنگ و تاری) + ارزیابی بینایی API در صورت وجود کلید Gemini/OpenAI API (**بدون مصرف سهمیه وب ChatGPT**). ذخیره `qa_score`/`qa_notes`/`qa_provider` در پس‌زمینه صف، نمایش badge امتیاز `QA` و دکمه بررسی دستی در `Gallery.tsx`، و کلید `qa_auto_regen` (پیش‌فرض خاموش، حداکثر ۱ بار).
+  4. **هاب کامل MCP (۱۰ ابزار):** ارتقای `backend/mcp_server.py` به ۱۰ ابزار استودیو (`list_projects`، `get_project_style_memory`، `get_approved_visual_examples` با جستجوی هوشمند، `list_episodes`، `get_episode_details`، `update_plan`، `list_episode_characters`، `record_image_feedback`، `get_accounts_report`، `trigger_premiere_export`) + منابع `visual_bible` و `memory` + پرامپت کارگردانی + اندپوینت `GET /api/mcp/config` و کارت ۱-کلیکی «کپی کانفیگ MCP» در تب یادگیری (`SettingsModal.tsx`).
+  5. **امتیازدهی سلامت اکانت‌ها (`account_pool.py`):** افزودن `fail_count`، `success_streak`، `avg_gen_sec` و محاسبه `health_score` (`0..100`) با حفظ کامل اولویت‌بندی قبلی (`logged_in` → `priority` → `health_bucket` → `LRU`) + نمایش پیل سلامت در تب `اکانت‌ها`.
+  6. **اصلاح سازگاری دیتابیس قدیمی (`db.py`):** افزودن ستون‌های `fail_count`، `success_streak` و `avg_gen_sec` به بلوک بازسازی `accounts_new` برای مهاجرت بی‌خطا از دیتابیس‌های بسیار قدیمی.
+  7. **تست‌های جدید:** افزودن `tests/test_agent_intelligence.py` (۵ تست جامع پوشش‌دهنده هر ۴ محور).
+- **تغییر قبلی (2026-12-20) — اعمال کامل ۱۷ اصلاح UX/UI، کاراکترهای خاص قسمت، ویرایش تک‌پلان و رشد ایجنت (LLM + MCP):**
   1. **گزارش تولید تصویر اکانت‌ها:** افزودن کارت گرافیکی با نوار پیشرفت، درصد سهم، آمار دوره و کل در تب `اکانت‌ها` (`SettingsModal.tsx`) و پنجره گزارش زنده (`HealthModal.tsx`).
   2. **حذف دو‌مرحله‌ای قسمت‌ها:** ساخت کامپوننت `ConfirmDeleteModal.tsx` و استفاده در سایدبار (`App.tsx`) و مدیریت قسمت‌ها (`EpisodesManager.tsx`).
   3. **ویرایش پلان در قسمت تکمیل‌شده:** افزودن `PUT /api/plans/{plan_id}` (به‌روزرسانی درجا بدون حذف تصاویر/ویدیوها + گزینه تولید مجدد) و فرم ویرایش درون‌خطی در مرحله ۳ (`Gallery.tsx`).
