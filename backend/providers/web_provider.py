@@ -1029,6 +1029,24 @@ class WebProvider(ChatGPTProvider):
         )
         return proj_url
 
+    def _project_recently_failed(self, project_id: int, cooldown_sec: int = 600) -> bool:
+        """True if the Project/@ flow failed for this account within `cooldown_sec`,
+        so following images go straight to direct upload instead of re-failing slowly."""
+        from datetime import datetime
+        from .. import db as _db
+
+        try:
+            row = _db.one(
+                "SELECT supported, last_synced_at FROM chatgpt_project_sync WHERE account_id=? AND project_id=?",
+                (int(self.account["id"]), project_id),
+            )
+            if not row or row.get("supported") != 0 or not row.get("last_synced_at"):
+                return False
+            age = (datetime.now() - datetime.fromisoformat(row["last_synced_at"])).total_seconds()
+            return 0 <= age < cooldown_sec
+        except Exception:
+            return False
+
     async def _send_with_mentions(self, page, text: str, filenames: list[str]) -> None:
         """Type @ mentions for each English-named project file, then paste prompt and send."""
         box = page.locator(self.sel["prompt_box"]).first
@@ -1150,6 +1168,8 @@ class WebProvider(ChatGPTProvider):
         project_name = (self.settings.get("project_name") or "").strip()
         english_slug = (self.settings.get("english_slug") or "").strip()
         use_projects = bool(self.settings.get("web_use_chatgpt_projects", True)) and bool(project_id) and bool(ref_paths)
+        if use_projects and self._project_recently_failed(int(project_id)):
+            use_projects = False  # skip a flow that just failed; retry after the cooldown
 
         async with self._lock():
             # Image generation is disabled in Temporary Chat on ChatGPT; always open a fresh regular chat.
@@ -1182,9 +1202,9 @@ class WebProvider(ChatGPTProvider):
                             )
                             try:
                                 _db.ex(
-                                    "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error) VALUES(?,?,0,?) "
-                                    "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error",
-                                    (int(self.account["id"]), int(project_id), reason),
+                                    "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error,last_synced_at) VALUES(?,?,0,?,?) "
+                                    "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error, last_synced_at=excluded.last_synced_at",
+                                    (int(self.account["id"]), int(project_id), reason, _db.now()),
                                 )
                             except Exception:
                                 pass
