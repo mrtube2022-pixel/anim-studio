@@ -1033,19 +1033,28 @@ class WebProvider(ChatGPTProvider):
                 cnt = await items.count()
                 if cnt > 0:
                     chosen_idx = -1
+                    exact_stem_idx = -1
                     stem_fallback_idx = -1
-                    for i in range(min(cnt, 10)):
+                    fname_l = fname.lower()
+                    stem_l = stem.lower()
+                    for i in range(min(cnt, 15)):
+                        item = items.nth(i)
                         try:
-                            it_txt = (await items.nth(i).inner_text()).lower()
+                            if not await item.is_visible():
+                                continue
+                            it_txt = (await item.inner_text()).lower()
                         except Exception:
-                            it_txt = ""
-                        if fname.lower() in it_txt:
+                            continue
+                        if fname_l in it_txt:
                             chosen_idx = i
                             break
-                        if stem_fallback_idx < 0 and stem.lower() in it_txt:
+                        tokens = it_txt.replace("\n", " ").split()
+                        if exact_stem_idx < 0 and stem_l in tokens:
+                            exact_stem_idx = i
+                        if stem_fallback_idx < 0 and stem_l in it_txt:
                             stem_fallback_idx = i
                     if chosen_idx < 0:
-                        chosen_idx = stem_fallback_idx
+                        chosen_idx = exact_stem_idx if exact_stem_idx >= 0 else stem_fallback_idx
                     if chosen_idx >= 0:
                         await items.nth(chosen_idx).click()
                         matched = True

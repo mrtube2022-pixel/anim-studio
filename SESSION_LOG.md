@@ -2,10 +2,13 @@
 
 > این فایل به‌صورت خودکار پس از هر تغییر مهم به‌روزرسانی و روی گیتهاب پوش می‌شود تا روی هر سیستمی، ایجنت دقیقاً بداند الان در چه نقطه‌ای از پروژه هستیم.
 
-## وضعیت فعلی (2026-12-19)
+## وضعیت فعلی (2026-12-20)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
-- **وضعیت تست‌ها و بیلد:** ۴۶ از ۴۷ تست بک‌اند پاس (خطای تمیزکاری فایل موقت `gem_out.png` در `test_gemini_provider_and_per_project_switching` روی ویندوز از قبل موجود بوده است)، `0` خطای TypeScript و بیلد نهایی `frontend/dist/` آماده.
-- **تغییر جدید (2026-12-19) — اصلاح راه‌اندازی خودکار سرویس پس‌زمینه CEP پریمیر (v1.2.0):**
+- **وضعیت تست‌ها و بیلد:** ۴۸ از ۴۸ تست بک‌اند پاس (`unittest discover -s tests -v`).
+- **تغییر جدید (2026-12-20) — بهینه‌سازی انتخاب فایل‌های رفرنس از منوی `@` در ChatGPT Projects:**
+  - در `backend/providers/web_provider.py` (`_send_with_mentions`): اضافه کردن بررسی `is_visible()` برای گزینه‌های منوی `@` تا المان‌های مخفی باعث خطا یا تایم‌اوت نشوند، افزایش دامنه بررسی از ۱۰ به ۱۵ آیتم، و اولویت‌بندی سه‌مرحله‌ای تطبیق (`exact filename` → `exact stem token` → `substring`) برای جلوگیری از انتخاب اشتباه در نام‌های مشابه.
+  - گام بعدی: تست عملی روی یک اکانت واقعی وب ChatGPT هنگام اجرای پروژه.
+- **تغییر قبلی (2026-12-19) — اصلاح راه‌اندازی خودکار سرویس پس‌زمینه CEP پریمیر (v1.2.0):**
   - در `backend/premiere_cep/CSXS/manifest.xml`: ارتقا به `1.2.0`، افزودن `<Geometry>` الزامی به بلوک `<UI><Type>Custom</Type></UI>` اکستنشن پس‌زمینه `com.araagent.premiere.service` و تکمیل رویدادهای `<StartOn>` مخصوص پریمیر (`com.adobe.csxs.events.ApplicationActivate`، `com.adobe.csxs.events.ApplicationInitialized`، `com.adobe.csxs.events.AppOnline` و `applicationActivate`).
   - در `backend/premiere_cep/js/main.js`: جلوگیری از مصرف صف `/api/premiere/pending` تا زمانی که `window.__adobe_cep__.evalScript` آماده نشده باشد.
   - در `backend/premiere_cep/jsx/host.jsx`: ایجاد خودکار پوشه والد `.prproj` (`pf.parent.create()`) و بازگرداندن پیام خطای واضح در صورت شکست `app.openDocument` یا `app.newProject`.
