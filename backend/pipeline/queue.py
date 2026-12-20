@@ -386,9 +386,45 @@ class QueueRunner:
             template = skill_loader.get_prompt(pid)
             if (not template or PLACEHOLDER not in template) and settings.get("free_stage_testing"):
                 template = PLACEHOLDER
+            refs = list(skill_loader.get_refs(pid))
+            ep_chars = db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (ep["id"],))
+            if ep_chars:
+                haystack = " ".join([
+                    str(plan.get("narration") or ""),
+                    str(plan.get("frame_text") or ""),
+                    str(plan.get("prompt_en") or ""),
+                ]).lower()
+                matched_chars = []
+                for ch in ep_chars:
+                    p_str = (ch.get("path") or "").strip()
+                    if not p_str or not Path(p_str).is_file():
+                        continue
+                    tokens = [
+                        (ch.get("tag") or "").strip().lstrip("@#").lower(),
+                        (ch.get("english_tag") or "").strip().lstrip("@#").lower(),
+                        (ch.get("name") or "").strip().lower(),
+                    ]
+                    if any(tok and tok in haystack for tok in tokens):
+                        matched_chars.append(ch)
+                chosen_chars = matched_chars if matched_chars else [
+                    ch for ch in ep_chars if ch.get("path") and Path(ch["path"]).is_file()
+                ]
+                char_notes = []
+                for ch in chosen_chars:
+                    if ch["path"] not in refs:
+                        refs.append(ch["path"])
+                    c_name = (ch.get("name") or "").strip()
+                    c_tag = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
+                    c_desc = (ch.get("description") or "").strip()
+                    note = f"[Character ref: {c_name} (@{c_tag})"
+                    if c_desc:
+                        note += f" - {c_desc}"
+                    note += "]"
+                    char_notes.append(note)
+                if char_notes:
+                    subject = f"{subject}\n" + "\n".join(char_notes)
             prompt = build_image_prompt(template, subject,
                                         int(settings.get("max_rules_injected", 15)), project_id=pid)
-            refs = skill_loader.get_refs(pid)
             override = {
                 "crop_16_9": bool(proj["crop_16_9"]) if proj else bool(settings.get("crop_16_9", True)),
                 "aspect_ratio": (proj.get("aspect_ratio") if proj else None) or "16:9",

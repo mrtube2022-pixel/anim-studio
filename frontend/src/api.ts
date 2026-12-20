@@ -296,6 +296,17 @@ export interface PremiereBridgeStatus {
   extension_path: string;
 }
 
+export interface EpisodeCharacter {
+  id: number;
+  episode_id: number;
+  name: string;
+  tag: string;
+  english_tag: string;
+  description: string;
+  url: string;
+  created_at?: string;
+}
+
 export interface Episode extends EpisodeSummary {
   source_text: string;
   error: string | null;
@@ -306,6 +317,7 @@ export interface Episode extends EpisodeSummary {
   audio_url?: string | null;
   smart_analysis?: string;
   premiere_xml_exists?: boolean;
+  characters?: EpisodeCharacter[];
 }
 
 export interface QueueWorker {
@@ -581,8 +593,30 @@ export const api = {
 
   previewPrompt: (frame: string, projectId = 1) =>
     req<{ prompt: string }>(`/api/preview_prompt?frame=${encodeURIComponent(frame)}&project_id=${projectId}`),
+  updatePlan: (
+    planId: number,
+    body: { narration?: string; frame_text?: string; prompt_en?: string; mood?: string; regenerate?: boolean }
+  ) => req<Episode>(`/api/plans/${planId}`, json("PUT", body)),
+  listEpisodeCharacters: (eid: number) => req<EpisodeCharacter[]>(`/api/episodes/${eid}/characters`),
+  uploadEpisodeCharacter: (eid: number, file: File, opts: { name: string; tag?: string; description?: string }) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("name", opts.name);
+    if (opts.tag) fd.append("tag", opts.tag);
+    if (opts.description) fd.append("description", opts.description);
+    return req<Episode>(`/api/episodes/${eid}/characters`, { method: "POST", body: fd });
+  },
+  updateEpisodeCharacter: (cid: number, body: { name?: string; tag?: string; description?: string }) =>
+    req<Episode>(`/api/episode_characters/${cid}`, json("PUT", body)),
+  deleteEpisodeCharacter: (cid: number) =>
+    req<Episode>(`/api/episode_characters/${cid}`, { method: "DELETE" }),
+  getProjectAgentMemory: (pid: number) =>
+    req<Record<string, unknown>>(`/api/projects/${pid}/agent_memory`),
   reviewImage: (id: number, review: "approved" | "rejected" | "pending", comment: string) =>
-    req(`/api/images/${id}/review`, json("POST", { review, comment })),
+    req<{ ok: boolean; rule_id?: number | null; learned?: boolean; mcp_synced?: boolean }>(
+      `/api/images/${id}/review`,
+      json("POST", { review, comment })
+    ),
   regenerateImage: (id: number) => req(`/api/images/${id}/regenerate`, { method: "POST" }),
 
   getQueue: () => req<QueueStatus>("/api/queue"),

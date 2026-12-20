@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Activity, ArrowRight, Clock, ExternalLink, FileSpreadsheet, FolderOpen, Layers, Loader2, Moon, Music, Pause, Play, Plus, Settings as SettingsIcon, Sparkles, Sun, Trash2, Upload, Users, X } from "lucide-react";
 import { Account, api, Assets, DirectingStyle, Episode, EpisodeSummary, Project, QueueStatus, Settings } from "./api";
 import { readAudioFileDuration } from "./audioMeta";
+import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { DecoupageEditor } from "./components/DecoupageEditor";
 import { EpisodesManager } from "./components/EpisodesManager";
 import { Gallery } from "./components/Gallery";
@@ -95,6 +96,7 @@ export default function App() {
   const [audioSec, setAudioSec] = useState("");
   const [epAudioFile, setEpAudioFile] = useState<File | null>(null);
   const [stageOverride, setStageOverride] = useState<1 | 2 | 3 | 4 | 5 | null>(null);
+  const [confirmDelEp, setConfirmDelEp] = useState<EpisodeSummary | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [pickingPath, setPickingPath] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -284,9 +286,16 @@ export default function App() {
     }
   }, [freeStageTesting, stageOverride]);
 
+  const canClickStep = (stepNum: 1 | 2 | 3 | 4 | 5): boolean => {
+    if (freeStageTesting) return true;
+    if (!activeEp) return false;
+    if (activeEp.status !== "draft") return true;
+    return stepNum === 1 || stepNum === 2;
+  };
+
   async function handleStepClick(stepNum: 1 | 2 | 3 | 4 | 5) {
-    if (!freeStageTesting) return;
     if (!activeEp) {
+      if (!freeStageTesting) return;
       if (stepNum === 1) {
         setStageOverride(null);
         return;
@@ -311,8 +320,19 @@ export default function App() {
       }
       return;
     }
+    if (!canClickStep(stepNum)) return;
     setStageOverride(stepNum);
   }
+
+  const effectiveStage: 1 | 2 | 3 | 4 | 5 = stageOverride
+    ? stageOverride
+    : !activeEp
+    ? 1
+    : activeEp.status === "draft"
+    ? activeEp.workflow_stage === "decoupage"
+      ? 1
+      : 2
+    : 3;
 
   async function handleCreate() {
     const pid = activeProject?.id ?? 1;
@@ -743,7 +763,7 @@ export default function App() {
                 <button
                   className="sm ghost"
                   style={{ minHeight: 30, padding: "0 6px" }}
-                  onClick={() => removeEpisode(ep.id)}
+                  onClick={() => setConfirmDelEp(ep)}
                   title="حذف از فهرست"
                 >
                   <Trash2 size={13} />
@@ -813,23 +833,19 @@ export default function App() {
 
           <div className="stepper">
             <div
-              className={`step-item ${freeStageTesting ? "clickable" : ""} ${
-                stageOverride === 1 || (!stageOverride && (!activeEp || (activeEp.status === "draft" && activeEp.workflow_stage === "decoupage")))
-                  ? "active"
-                  : activeEp
-                  ? "done"
-                  : ""
+              className={`step-item ${canClickStep(1) ? "clickable" : ""} ${
+                effectiveStage === 1 ? "active" : activeEp ? "done" : ""
               }`}
               onClick={() => handleStepClick(1)}
             >
               <span className="step-num">۱</span>
-              <span>دکوپاژ و اکسل اول</span>
+              <span>دکوپاژ</span>
             </div>
             <div
-              className={`step-item ${freeStageTesting ? "clickable" : ""} ${
-                stageOverride === 2 || (!stageOverride && activeEp?.status === "draft" && activeEp.workflow_stage !== "decoupage")
+              className={`step-item ${canClickStep(2) ? "clickable" : ""} ${
+                effectiveStage === 2
                   ? "active"
-                  : activeEp && activeEp.status !== "draft"
+                  : activeEp && (activeEp.status !== "draft" || effectiveStage > 2)
                   ? "done"
                   : ""
               }`}
@@ -839,8 +855,8 @@ export default function App() {
               <span>پرامپت</span>
             </div>
             <div
-              className={`step-item ${freeStageTesting ? "clickable" : ""} ${
-                stageOverride === 3 || (!stageOverride && activeEp && activeEp.status === "running")
+              className={`step-item ${canClickStep(3) ? "clickable" : ""} ${
+                effectiveStage === 3
                   ? "active"
                   : activeEp && activeEp.status === "done"
                   ? "done"
@@ -852,8 +868,8 @@ export default function App() {
               <span>ساخت و گالری تصاویر</span>
             </div>
             <div
-              className={`step-item ${freeStageTesting ? "clickable" : ""} ${
-                stageOverride === 4 || (!stageOverride && activeEp && activeEp.status === "done") ? "active" : ""
+              className={`step-item ${canClickStep(4) ? "clickable" : ""} ${
+                effectiveStage === 4 ? "active" : activeEp && activeEp.status === "done" ? "optional-ready" : ""
               }`}
               onClick={() => handleStepClick(4)}
             >
@@ -861,8 +877,8 @@ export default function App() {
               <span>تایم‌لاین پریمیر</span>
             </div>
             <div
-              className={`step-item ${freeStageTesting ? "clickable" : ""} ${
-                stageOverride === 5
+              className={`step-item ${canClickStep(5) ? "clickable" : ""} ${
+                effectiveStage === 5
                   ? "active"
                   : activeEp?.plans?.some((p) => (p.videos || []).some((v) => v.status === "done"))
                   ? "done"
@@ -903,7 +919,7 @@ export default function App() {
                   <label>نام قسمت</label>
                   <input
                     type="text"
-                    placeholder="مثلاً: قسمت اول — شروع ماجرا"
+                    placeholder=""
                     value={epName}
                     onChange={(e) => setEpName(e.target.value)}
                   />
@@ -915,7 +931,7 @@ export default function App() {
                       type="number"
                       min={1}
                       step="0.5"
-                      placeholder="خودکار از روی متن"
+                      placeholder=""
                       value={audioSec}
                       onChange={(e) => setAudioSec(e.target.value)}
                     />
@@ -1054,7 +1070,7 @@ export default function App() {
               <div className="field">
                 <div className="spread" style={{ marginBottom: 6 }}>
                   <label style={{ margin: 0 }}>
-                    {mode === "direct" ? "متن دکوپاژ شما" : "متن نریشن فارسی"}
+                    {mode === "direct" ? "متن دکوپاژ" : "متن نریشن فارسی"}
                   </label>
                   <label
                     className="sm"
@@ -1086,11 +1102,7 @@ export default function App() {
                 </div>
                 <textarea
                   rows={10}
-                  placeholder={
-                    mode === "direct"
-                      ? "پلان ۱: شخصیت اصلی با تعجب وارد اتاق تاریک می‌شود و چراغ‌قوه را روشن می‌کند.\nپلان ۲: دوربین روی چهره مضطرب او بسته می‌شود و ساعت دیواری ۵ را نشان می‌دهد.\n\n(یا هر پلان را در یک پاراگراف بنویسید)"
-                      : "متن نریشن این قسمت را اینجا بنویسید یا بچسبانید..."
-                  }
+                  placeholder=""
                   value={text}
                   onChange={(e) => setText(e.target.value)}
                 />
@@ -1114,33 +1126,39 @@ export default function App() {
                 </button>
               </div>
             </div>
-          ) : stageOverride === 1 || stageOverride === 2 || (stageOverride === null && activeEp.status === "draft") ? (
+          ) : effectiveStage === 1 || effectiveStage === 2 ? (
             <DecoupageEditor
               episode={activeEp}
               imagesPerPlan={effectiveIpp}
+              projectRefs={assets?.refs || activeProject?.refs || []}
               wordsPerSec={effectiveWps}
-              forcedStage={stageOverride === 1 ? "decoupage" : stageOverride === 2 ? "prompts" : null}
+              forcedStage={effectiveStage === 1 ? "decoupage" : "prompts"}
               freeStageTesting={freeStageTesting}
               onUpdated={(ep, startedImages) => {
                 setActiveEp(ep);
-                if (startedImages || (!freeStageTesting && ep.status !== "draft")) {
+                if (startedImages) {
+                  setStageOverride(3);
+                } else if (!freeStageTesting && ep.status !== "draft" && stageOverride === null) {
                   setStageOverride(null);
                 }
                 refreshActive();
               }}
+              onBackToGallery={activeEp.status !== "draft" ? () => setStageOverride(3) : undefined}
               onNotify={notify}
             />
           ) : (
             <Gallery
               episode={activeEp}
               project={activeProject}
+              projectRefs={assets?.refs || activeProject?.refs || []}
               queue={queue}
               countdown={countdown}
               imagesPerPlan={effectiveIpp}
               settings={settings}
               accounts={accounts}
               freeStageTesting={freeStageTesting}
-              focusStage={stageOverride === 3 || stageOverride === 4 || stageOverride === 5 ? stageOverride : null}
+              activeStage={effectiveStage}
+              onChangeStage={(s) => setStageOverride(s)}
               onSettingsChange={setSettings}
               onOpenSettings={(tab) => openSettingsModal(tab)}
               onEpisodeChange={(ep) => {
@@ -1190,6 +1208,20 @@ export default function App() {
           onClose={() => { setShowSettings(false); setSettingsTab(undefined); }}
           onChanged={loadCore}
           onNotify={notify}
+        />
+      )}
+
+      {confirmDelEp && (
+        <ConfirmDeleteModal
+          title={confirmDelEp.name}
+          itemLabel="قسمت"
+          steps={2}
+          onCancel={() => setConfirmDelEp(null)}
+          onConfirm={async () => {
+            const targetId = confirmDelEp.id;
+            setConfirmDelEp(null);
+            await removeEpisode(targetId);
+          }}
         />
       )}
     </div>

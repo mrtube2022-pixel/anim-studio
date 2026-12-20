@@ -21,14 +21,17 @@ import {
 } from "lucide-react";
 import { api, DirectingStyle, Episode, Plan } from "../api";
 import { readAudioFileDuration } from "../audioMeta";
+import { EpisodeCharactersPanel } from "./EpisodeCharactersPanel";
 
 interface Props {
   episode: Episode;
   imagesPerPlan: number;
+  projectRefs?: { slot: number; url: string }[];
   wordsPerSec?: number;
   forcedStage?: "decoupage" | "prompts" | null;
   freeStageTesting?: boolean;
   onUpdated: (ep: Episode, startedImages?: boolean) => void;
+  onBackToGallery?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -57,7 +60,16 @@ function parseSmartAnalysis(raw?: string): {
   return { plain: s };
 }
 
-export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStageTesting, onUpdated, onNotify }: Props) {
+export function DecoupageEditor({
+  episode,
+  imagesPerPlan,
+  projectRefs = [],
+  forcedStage,
+  freeStageTesting,
+  onUpdated,
+  onBackToGallery,
+  onNotify,
+}: Props) {
   const [plans, setPlans] = useState<Plan[]>(episode.plans);
   const [busy, setBusy] = useState(false);
   const [generatingPrompts, setGeneratingPrompts] = useState(false);
@@ -116,6 +128,8 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
     );
   }
 
+  const isCompletedOrStarted = episode.status !== "draft";
+
   async function saveDraft(silent = false): Promise<Episode | null> {
     const valid = validPlans();
     if (!valid.length) {
@@ -124,9 +138,32 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
     }
     setBusy(true);
     try {
-      const updated = await api.putPlans(episode.id, valid);
+      let updated: Episode = episode;
+      if (isCompletedOrStarted) {
+        for (const p of valid) {
+          if (!p.id) continue;
+          const orig = episode.plans.find((op) => op.id === p.id);
+          const changed =
+            !orig ||
+            (orig.narration || "") !== (p.narration || "") ||
+            (orig.frame_text || "") !== (p.frame_text || "") ||
+            (orig.prompt_en || "") !== (p.prompt_en || "") ||
+            (orig.mood || "") !== (p.mood || "");
+          if (changed) {
+            updated = await api.updatePlan(p.id, {
+              narration: p.narration,
+              frame_text: p.frame_text,
+              prompt_en: p.prompt_en,
+              mood: p.mood,
+            });
+          }
+        }
+        if (!silent) onNotify("تغییرات پلان‌ها بدون حذف تصاویر ذخیره شد.");
+      } else {
+        updated = await api.putPlans(episode.id, valid);
+        if (!silent) onNotify(`تغییرات ذخیره شد و فایل ${excelFilename} بروزرسانی گردید.`);
+      }
       onUpdated(updated);
-      if (!silent) onNotify(`تغییرات ذخیره شد و فایل ${excelFilename} بروزرسانی گردید.`);
       return updated;
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
@@ -315,35 +352,29 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Branded Excel Stage Action Card */}
+      {/* Clean Stage Action Card */}
       <div className="excel-stage-card">
-        <div className="spread" style={{ gap: 12 }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <div className="row" style={{ gap: 8 }}>
-              <span className="pill ok" style={{ fontWeight: 700 }}>
-                <FileSpreadsheet size={13} />
-                {stage === "decoupage" ? "مرحله ۱ — فایل اکسل دکوپاژ" : "مرحله ۲ — اکسل دکوپاژ و پرامپت‌ها"}
-              </span>
-              <strong style={{ fontSize: 16 }}>{episode.name}</strong>
-              <span className="pill">{plans.length} پلان</span>
-            </div>
-            <div className="muted" style={{ fontSize: 12.5 }}>
-              {stage === "decoupage" ? (
-                <>
-                  فایل <code className="mono">{excelFilename}</code> ساخته شده است. در صورت نیاز داخل اکسل اصلاح و ذخیره (<code className="mono">Ctrl+S</code>) کنید، سپس «خواندن تغییرات» را بزنید یا مستقیم به مرحله ساخت پرامپت بروید.
-                </>
-              ) : (
-                <>
-                  خروجی ۴ ستونه در <code className="mono">{excelFilename}</code> آماده است. در ساخت تصویر، ستون <strong>پرامپت انگلیسی</strong> جای <code className="mono">(موضوع)</code> می‌نشیند.
-                </>
-              )}
-            </div>
+        <div className="spread" style={{ gap: 10, flexWrap: "wrap" }}>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <span className="pill ok" style={{ fontWeight: 700 }}>
+              <FileSpreadsheet size={13} />
+              {stage === "decoupage" ? "مرحله ۱ — دکوپاژ" : "مرحله ۲ — پرامپت"}
+            </span>
+            {!/^تست سریع مرحله\s*\d+$/.test((episode.name || "").trim()) && (
+              <strong style={{ fontSize: 15 }}>{episode.name}</strong>
+            )}
+            <span className="pill">{plans.length} پلان</span>
           </div>
 
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
             {stage === "prompts" && (
               <button className="sm" disabled={anyBusy} onClick={() => handleSwitchStage("decoupage")}>
-                <ArrowRight size={14} /> بازگشت به مرحله ۱
+                <ArrowRight size={13} /> مرحله ۱
+              </button>
+            )}
+            {isCompletedOrStarted && onBackToGallery && (
+              <button className="sm" disabled={anyBusy} onClick={onBackToGallery}>
+                بازگشت به گالری
               </button>
             )}
             <button
@@ -352,33 +383,33 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
               onClick={() => api.openFolder(episode.id).catch((e) => onNotify(e.message, true))}
               title="باز کردن پوشه این قسمت"
             >
-              <FolderOpen size={14} /> پوشه قسمت
+              <FolderOpen size={13} /> پوشه
             </button>
           </div>
         </div>
 
-        {/* Excel Action Buttons Bar */}
+        {/* Compact Stage Toolbar */}
         <div className="excel-actions-bar">
-          <div className="row" style={{ gap: 8 }}>
-            <button className="sm" disabled={anyBusy || openingExcel} onClick={handleOpenExcel}>
-              {openingExcel ? <Loader2 size={14} className="spin" /> : <FileSpreadsheet size={14} />}
-              باز کردن در Excel
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <button className="sm" disabled={anyBusy || openingExcel} onClick={handleOpenExcel} title={`باز کردن ${excelFilename}`}>
+              {openingExcel ? <Loader2 size={13} className="spin" /> : <FileSpreadsheet size={13} />}
+              اکسل
             </button>
-            <button className="sm" disabled={anyBusy || downloadingExcel} onClick={handleDownloadExcel}>
-              {downloadingExcel ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
-              دانلود {excelFilename}
+            <button className="sm" disabled={anyBusy || downloadingExcel} onClick={handleDownloadExcel} title={`دانلود ${excelFilename}`}>
+              {downloadingExcel ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
+              دانلود
             </button>
-            <button className="sm" disabled={anyBusy} onClick={handleSyncExcel} title="پس از ذخیره فایل در Excel (Ctrl+S)، تغییرات را به برنامه منتقل می‌کند">
-              {syncingExcel ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
-              خواندن تغییرات از اکسل
+            <button className="sm" disabled={anyBusy} onClick={handleSyncExcel} title="خواندن تغییرات ذخیره‌شده از اکسل">
+              {syncingExcel ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+              همگام‌سازی
             </button>
             <label
               className="btn-link sm"
-              style={{ cursor: anyBusy ? "not-allowed" : "pointer", opacity: anyBusy ? 0.5 : 1 }}
-              title="بارگذاری و جایگزینی یک فایل اکسل ویرایش‌شده دیگر"
+              style={{ cursor: anyBusy ? "not-allowed" : "pointer", opacity: anyBusy ? 0.5 : 1, whiteSpace: "nowrap" }}
+              title="بارگذاری فایل اکسل اصلاح‌شده"
             >
-              {importingExcel ? <Loader2 size={14} className="spin" /> : <Upload size={14} />}
-              آپلود اکسل اصلاح‌شده
+              {importingExcel ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+              آپلود اکسل
               <input
                 type="file"
                 accept=".xlsx,.xlsm"
@@ -392,29 +423,29 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
             </label>
           </div>
 
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
             {stage === "decoupage" ? (
               <>
                 <select
-                  style={{ width: "auto", minWidth: 210, maxWidth: "100%", minHeight: 36, padding: "4px 10px", fontSize: 12.5 }}
+                  style={{ width: "auto", minWidth: 155, maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
                   value={style}
                   disabled={anyBusy}
                   onChange={(e) => setStyle(e.target.value as DirectingStyle)}
                   title="سبک کارگردانی پرامپت‌ها"
                 >
-                  <option value="smart">سبک: هوشمند و تطبیقی (AI)</option>
-                  <option value="balanced">سبک: متعادل و هوشمند</option>
-                  <option value="literal">سبک: وفادار به متن</option>
-                  <option value="ironic">سبک: طنز و تضاد تصویری</option>
+                  <option value="smart">هوشمند (AI)</option>
+                  <option value="balanced">متعادل</option>
+                  <option value="literal">وفادار به متن</option>
+                  <option value="ironic">طنز و تضاد</option>
                 </select>
-                <button className="primary" disabled={anyBusy || plans.length === 0} onClick={() => handleGeneratePrompts()}>
+                <button className="primary sm" style={{ minHeight: 36, padding: "0 14px" }} disabled={anyBusy || plans.length === 0} onClick={() => handleGeneratePrompts()}>
                   {generatingPrompts ? (
                     <>
-                      <Loader2 size={15} className="spin" /> در حال نوشتن پرامپت‌ها...
+                      <Loader2 size={14} className="spin" /> در حال ساخت...
                     </>
                   ) : (
                     <>
-                      <Sparkles size={15} /> ساخت پرامپت فارسی و انگلیسی (مرحله ۲) ←
+                      <Sparkles size={14} /> ساخت پرامپت ←
                     </>
                   )}
                 </button>
@@ -422,25 +453,31 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
             ) : (
               <>
                 <button className="sm" disabled={anyBusy} onClick={() => setShowRedoBox((v) => !v)}>
-                  <RefreshCw size={14} className={generatingPrompts ? "spin" : ""} /> ساخت مجدد پرامپت‌ها
+                  <RefreshCw size={13} className={generatingPrompts ? "spin" : ""} /> بازنویسی
                 </button>
-                <button className="primary" disabled={anyBusy || plans.length === 0} onClick={handleStartImages}>
-                  {busy ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
-                  تأیید و شروع ساخت تصاویر ({imagesPerPlan}/پلان) ←
-                </button>
+                {isCompletedOrStarted && onBackToGallery ? (
+                  <button className="primary sm" style={{ minHeight: 36, padding: "0 14px" }} disabled={anyBusy} onClick={onBackToGallery}>
+                    گالری تصاویر ←
+                  </button>
+                ) : (
+                  <button className="primary sm" style={{ minHeight: 36, padding: "0 14px" }} disabled={anyBusy || plans.length === 0} onClick={handleStartImages}>
+                    {busy ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
+                    ساخت تصاویر ({imagesPerPlan}) ←
+                  </button>
+                )}
               </>
             )}
           </div>
         </div>
       </div>
 
-      {/* Compact Narration Audio Upload & Inline Player (auto-retimes & carries to Premiere A1) */}
+      {/* Compact Narration Audio Upload & Inline Player */}
       <div className="audio-narration-bar">
-        <div className="row" style={{ gap: 10, flex: 1, minWidth: 220 }}>
+        <div className="row" style={{ gap: 10, flex: 1, minWidth: 160 }}>
           <span className="pill" style={{ fontWeight: 600 }}>
             <Music size={13} color="var(--accent)" /> نریشن صوتی
           </span>
-          {episode.audio_name && episode.audio_url ? (
+          {episode.audio_name && episode.audio_url && (
             <>
               <span style={{ fontSize: 13, fontWeight: 600 }}>{episode.audio_name}</span>
               {episode.audio_sec ? (
@@ -448,10 +485,6 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
               ) : null}
               <audio className="audio-narration-player" controls preload="metadata" src={episode.audio_url} />
             </>
-          ) : (
-            <span className="muted" style={{ fontSize: 12.5 }}>
-              می‌توانید فایل صدای نریشن را اینجا آپلود کنید تا زمان‌بندی پلان‌ها خودکار تنظیم و به ترک A1 پریمیر منتقل شود.
-            </span>
           )}
         </div>
         <div className="row" style={{ gap: 6 }}>
@@ -461,7 +494,7 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
             title="آپلود یا جایگزینی فایل صوتی نریشن (mp3, wav, m4a, ogg, flac)"
           >
             {uploadingAudio ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
-            {episode.audio_name ? "جایگزینی صدا" : "آپلود نریشن صوتی"}
+            {episode.audio_name ? "جایگزینی صدا" : "آپلود نریشن"}
             <input
               type="file"
               accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac"
@@ -487,6 +520,14 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
           )}
         </div>
       </div>
+
+      {/* Special Episode Characters (tagged references) */}
+      <EpisodeCharactersPanel
+        episode={episode}
+        projectRefs={projectRefs}
+        onEpisodeChange={(ep) => onUpdated(ep)}
+        onNotify={onNotify}
+      />
 
       {/* Collapsible Smart Directing Analysis Summary */}
       {smartAnalysis && (
@@ -593,20 +634,15 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
       {/* Clean In-App Preview & Quick-Edit Table */}
       <div className="card" style={{ padding: 18 }}>
         <div className="spread" style={{ marginBottom: 14 }}>
-          <div>
-            <strong style={{ fontSize: 15 }}>
-              {stage === "decoupage" ? "پیش‌نمایش و ویرایش سریع دکوپاژ" : "جدول ۴ ستونه دکوپاژ و پرامپت‌ها"}
-            </strong>
-            <div className="muted" style={{ fontSize: 12 }}>
-              هر تغییری اینجا بدهید و «ذخیره» را بزنید، هم‌زمان داخل فایل اکسل هم اعمال می‌شود.
-            </div>
-          </div>
+          <strong style={{ fontSize: 15 }}>جدول دکوپاژ</strong>
           <div className="row" style={{ gap: 8 }}>
-            <button className="sm" disabled={anyBusy} onClick={addPlan}>
-              <Plus size={14} /> افزودن پلان
-            </button>
+            {!isCompletedOrStarted && (
+              <button className="sm" disabled={anyBusy} onClick={addPlan}>
+                <Plus size={14} /> افزودن پلان
+              </button>
+            )}
             <button className="sm primary" disabled={anyBusy} onClick={() => saveDraft(false)}>
-              <Save size={14} /> ذخیره و بروزرسانی اکسل
+              <Save size={14} /> {isCompletedOrStarted ? "ذخیره تغییرات" : "ذخیره و بروزرسانی اکسل"}
             </button>
           </div>
         </div>
@@ -655,7 +691,7 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
                 <textarea
                   rows={stage === "decoupage" ? 2 : 3}
                   value={p.narration || ""}
-                  placeholder="متن دکوپاژ یا شرح این پلان..."
+                  placeholder=""
                   onChange={(e) => updatePlan(i, { narration: e.target.value })}
                 />
               </div>
@@ -668,7 +704,7 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
                     <textarea
                       rows={3}
                       value={p.frame_text || ""}
-                      placeholder="توصیف صحنه به فارسی..."
+                      placeholder=""
                       onChange={(e) => updatePlan(i, { frame_text: e.target.value })}
                     />
                   </div>
@@ -683,7 +719,7 @@ export function DecoupageEditor({ episode, imagesPerPlan, forcedStage, freeStage
                       className="en-prompt-box"
                       rows={3}
                       value={p.prompt_en || ""}
-                      placeholder="English scene description for (موضوع)..."
+                      placeholder=""
                       onChange={(e) => updatePlan(i, { prompt_en: e.target.value })}
                     />
                   </div>

@@ -691,5 +691,110 @@ class NewStudioFeaturesTests(unittest.TestCase):
         self.assertGreaterEqual(prem_block.count('width: "auto"'), 2)
 
 
+    def test_episode_characters_crud_and_tag_prompt_injection(self):
+        import base64
+
+        client = TestClient(app_mod.app)
+        ep = client.post(
+            "/api/episodes",
+            json={"name": "تست کاراکتر", "mode": "direct", "text": "پلان ۱: حضور @hero در اتاق", "project_id": 1},
+        ).json()
+        eid = ep["id"]
+
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+        r_up = client.post(
+            f"/api/episodes/{eid}/characters",
+            data={"name": "قهرمان اصلی", "tag": "@Hero", "description": "کت آبی دارد"},
+            files={"file": ("hero.png", png_bytes, "image/png")},
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        ep_after = r_up.json()
+        self.assertEqual(len(ep_after.get("characters", [])), 1)
+        ch = ep_after["characters"][0]
+        self.assertEqual(ch["tag"], "Hero")
+        self.assertEqual(ch["english_tag"], "hero")
+        cid = ch["id"]
+
+        # Verify file serving
+        self.assertEqual(client.get(f"/api/episode_characters/{cid}/file").status_code, 200)
+
+        # Verify tag update
+        r_upd = client.put(f"/api/episode_characters/{cid}", json={"tag": "BlueHero", "description": "کت سرمه‌ای"})
+        self.assertEqual(r_upd.status_code, 200)
+        ch_upd = r_upd.json()["characters"][0]
+        self.assertEqual(ch_upd["tag"], "BlueHero")
+        self.assertEqual(ch_upd["english_tag"], "bluehero")
+
+        # Verify prompt builder injects episode character tags
+        sys_p, _ = decoupage.build_prompt_gen_prompt(ep_after["plans"], limit=10, project_id=1, characters=[ch_upd])
+        self.assertIn("@BlueHero", sys_p)
+
+        # Verify delete removes character cleanly
+        r_del = client.delete(f"/api/episode_characters/{cid}")
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(len(r_del.json().get("characters", [])), 0)
+
+    def test_single_plan_edit_on_completed_episode_preserves_images(self):
+        client = TestClient(app_mod.app)
+        ep = client.post(
+            "/api/episodes",
+            json={"name": "تست ویرایش تک پلان", "mode": "direct", "text": "پلان ۱: متن اولیه", "project_id": 1},
+        ).json()
+        eid = ep["id"]
+        pid = ep["plans"][0]["id"]
+        img_id = db.ex(
+            "INSERT INTO images(plan_id,idx,status,review,version,updated_at) VALUES(?,1,'done','approved',1,?)",
+            (pid, db.now()),
+        )
+        db.ex("UPDATE episodes SET status='done' WHERE id=?", (eid,))
+
+        r = client.put(
+            f"/api/plans/{pid}",
+            json={"narration": "متن ویرایش‌شده", "frame_text": "صحنه جدید", "prompt_en": "new scene", "mood": "آرام"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        updated = r.json()
+        p0 = updated["plans"][0]
+        self.assertEqual(p0["narration"], "متن ویرایش‌شده")
+        self.assertEqual(p0["frame_text"], "صحنه جدید")
+        self.assertEqual(p0["prompt_en"], "new scene")
+        self.assertEqual(len(p0["images"]), 1)
+        self.assertEqual(p0["images"][0]["id"], img_id)
+        self.assertEqual(p0["images"][0]["review"], "approved")
+
+    def test_image_approval_syncs_mcp_memory_and_history_context(self):
+        from backend import mcp_server
+
+        client = TestClient(app_mod.app)
+        ep = client.post(
+            "/api/episodes",
+            json={"name": "تست یادگیری MCP", "mode": "direct", "text": "پلان ۱: یک کتابخانه قدیمی", "project_id": 1},
+        ).json()
+        pid = ep["plans"][0]["id"]
+        client.put(f"/api/plans/{pid}", json={"frame_text": "کتابخانه پر از نور گرم", "prompt_en": "warm sunlit library"})
+        iid = db.ex(
+            "INSERT INTO images(plan_id,idx,status,review,version,updated_at) VALUES(?,1,'done','pending',1,?)",
+            (pid, db.now()),
+        )
+
+        # Approve WITHOUT comment — should still feed both LLM history context and MCP memory
+        r = client.post(f"/api/images/{iid}/review", json={"review": "approved", "comment": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body.get("mcp_synced"))
+        self.assertTrue(body.get("learned"))
+
+        mem_res = client.get("/api/projects/1/agent_memory")
+        self.assertEqual(mem_res.status_code, 200)
+        mem = mem_res.json()
+        self.assertTrue(any(ex.get("prompt_en") == "warm sunlit library" for ex in mem.get("approved_examples", [])))
+        self.assertTrue(mcp_server.memory_file_path(1).is_file())
+
+        hist = decoupage._collect_project_history_context(1)
+        self.assertIn("warm sunlit library", hist)
+
+
 if __name__ == "__main__":
     unittest.main()

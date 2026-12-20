@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, imaging, skill_loader
+from . import db, imaging, mcp_server, skill_loader
 from .config import COVERS_DIR, DATA_DIR, DB_PATH, FONTS_DIR, FRONTEND_DIST, PLACEHOLDER, PROFILES_DIR, PROMPT_FILE, REFS_DIR, ROOT, SAMPLE_IMAGES_DIR, SAMPLES_DIR
 from .pipeline import decoupage, excel_io, premiere, storage, video_gen
 from .pipeline.prompt import add_feedback_rule, build_image_prompt
@@ -442,7 +442,17 @@ def put_project_style(pid: int, body: StyleUpdateIn):
         db.ex("UPDATE projects SET style_playbook_enabled=? WHERE id=?", (1 if body.style_playbook_enabled else 0, pid))
     if body.style_auto_grow is not None:
         db.ex("UPDATE projects SET style_auto_grow=? WHERE id=?", (1 if body.style_auto_grow else 0, pid))
+    try:
+        mcp_server.export_project_agent_memory(pid)
+    except Exception:
+        pass
     return _project_style_payload(pid)
+
+
+@app.get("/api/projects/{pid}/agent_memory")
+def get_project_agent_memory(pid: int):
+    _require_project(pid)
+    return mcp_server.export_project_agent_memory(pid)
 
 
 @app.post("/api/projects/{pid}/learn_style")
@@ -469,6 +479,10 @@ async def learn_project_style_route(pid: int, body: Optional[LearnStyleIn] = Non
             res, _ = await _run()
         except ProviderError:
             res, _ = await _run()
+        try:
+            mcp_server.export_project_agent_memory(pid)
+        except Exception:
+            pass
         return {**res, **_project_style_payload(pid)}
     except (QueuePaused, NoAccount) as e:
         err(str(e) or runner.message or "صف متوقف است")
@@ -1429,7 +1443,30 @@ def episode_full(eid: int) -> dict:
     ep["smart_analysis"] = ep.get("smart_analysis") or ""
     px = premiere.premiere_xml_path(folder, ep["name"]) if folder else None
     ep["premiere_xml_exists"] = bool(px and px.is_file())
+    ep["characters"] = _load_episode_characters(eid)
     return ep
+
+
+def _load_episode_characters(eid: int) -> list[dict]:
+    rows = db.q(
+        "SELECT id, episode_id, name, tag, english_tag, description, path, created_at "
+        "FROM episode_characters WHERE episode_id=? ORDER BY id",
+        (eid,),
+    )
+    out = []
+    for r in rows:
+        p = Path(r.get("path") or "")
+        out.append({
+            "id": r["id"],
+            "episode_id": r["episode_id"],
+            "name": r["name"],
+            "tag": r.get("tag") or "",
+            "english_tag": r.get("english_tag") or "",
+            "description": r.get("description") or "",
+            "url": f"/api/episode_characters/{r['id']}/file" if p.is_file() else "",
+            "created_at": r.get("created_at") or "",
+        })
+    return out
 
 
 async def _maybe_auto_grow_playbook(pid: int, eid: int, trigger: str = "decoupage") -> None:
@@ -1449,6 +1486,10 @@ async def _maybe_auto_grow_playbook(pid: int, eid: int, trigger: str = "decoupag
             allowed=allowed,
             provider_override=eff_text_prov,
         )
+        try:
+            mcp_server.export_project_agent_memory(pid)
+        except Exception:
+            pass
     except Exception:
         # Auto-growth must never fail the primary user action.
         return
@@ -1662,7 +1703,7 @@ def create_quick_test_episode(body: Optional[QuickTestEpisodeIn] = None):
     pid = int((body.project_id if body and body.project_id else 1))
     proj = _require_project(pid)
     target_stage = int(body.target_stage if body and body.target_stage else 1)
-    ep_name = ((body.name if body else "") or "").strip() or f"تست سریع مرحله {target_stage}"
+    ep_name = ((body.name if body else "") or "").strip() or "قسمت آزمایشی"
     out_base = proj.get("output_dir") or s["output_dir"]
     label = storage.date_label(s["date_calendar"])
     folder = storage.episode_folder(out_base, label, ep_name)
@@ -1912,11 +1953,13 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
         if runner.paused and (eff_text_prov == "mock" or pool.pick(pname, allowed=allowed)):
             runner.resume()
 
+        ep_chars = _load_episode_characters(eid)
+
         async def _run_gen():
             return await runner.run_with_failover(
                 lambda p: decoupage.generate_prompts_for_plans(
                     p, plans, limit, project_id=pid, directing_style=style, feedback=feedback,
-                    exclude_episode_id=eid, return_analysis=True,
+                    exclude_episode_id=eid, return_analysis=True, characters=ep_chars,
                 ),
                 allowed=allowed,
                 provider_override=eff_text_prov,
@@ -3041,6 +3084,153 @@ def reveal_image_file(iid: int):
     return _reveal_file_in_explorer(im["path"])
 
 
+# ---- episode special characters (tagged refs) ----------------------------
+@app.get("/api/episodes/{eid}/characters")
+def list_episode_characters(eid: int):
+    if not db.one("SELECT id FROM episodes WHERE id=?", (eid,)):
+        err("قسمت یافت نشد", 404)
+    return _load_episode_characters(eid)
+
+
+@app.post("/api/episodes/{eid}/characters")
+async def upload_episode_character(
+    eid: int,
+    file: UploadFile = File(...),
+    name: str = Form(...),
+    tag: str = Form(""),
+    description: str = Form(""),
+):
+    if not db.one("SELECT id FROM episodes WHERE id=?", (eid,)):
+        err("قسمت یافت نشد", 404)
+    clean_name = (name or "").strip()
+    if not clean_name:
+        err("نام کاراکتر الزامی است")
+    clean_tag = (tag or clean_name).strip().lstrip("@#")
+    eng_tag = storage.slugify_english(clean_tag, fallback=f"char_{eid}")
+    ext = Path(file.filename or "char.png").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    cdir = REFS_DIR / f"episode_{eid}"
+    cdir.mkdir(parents=True, exist_ok=True)
+    out = cdir / f"char_{uuid.uuid4().hex[:8]}{ext}"
+    data = await file.read()
+    if not data:
+        err("فایل تصویر خالی است")
+    out.write_bytes(data)
+    db.ex(
+        "INSERT INTO episode_characters(episode_id,name,tag,english_tag,description,path,created_at) VALUES(?,?,?,?,?,?,?)",
+        (eid, clean_name, clean_tag, eng_tag, (description or "").strip(), str(out), db.now()),
+    )
+    return episode_full(eid)
+
+
+class EpisodeCharacterUpdateIn(BaseModel):
+    name: Optional[str] = None
+    tag: Optional[str] = None
+    description: Optional[str] = None
+
+
+@app.put("/api/episode_characters/{cid}")
+def update_episode_character(cid: int, body: EpisodeCharacterUpdateIn):
+    row = db.one("SELECT * FROM episode_characters WHERE id=?", (cid,))
+    if not row:
+        err("کاراکتر یافت نشد", 404)
+    new_name = (body.name if body.name is not None else row["name"]).strip() or row["name"]
+    new_tag = (body.tag if body.tag is not None else row["tag"]).strip().lstrip("@#") or new_name
+    eng_tag = storage.slugify_english(new_tag, fallback=f"char_{row['episode_id']}")
+    new_desc = (body.description if body.description is not None else (row.get("description") or "")).strip()
+    db.ex(
+        "UPDATE episode_characters SET name=?, tag=?, english_tag=?, description=? WHERE id=?",
+        (new_name, new_tag, eng_tag, new_desc, cid),
+    )
+    return episode_full(int(row["episode_id"]))
+
+
+@app.delete("/api/episode_characters/{cid}")
+def delete_episode_character(cid: int):
+    row = db.one("SELECT * FROM episode_characters WHERE id=?", (cid,))
+    if not row:
+        err("کاراکتر یافت نشد", 404)
+    p = Path(row.get("path") or "")
+    if p.is_file():
+        p.unlink(missing_ok=True)
+    eid = int(row["episode_id"])
+    db.ex("DELETE FROM episode_characters WHERE id=?", (cid,))
+    return episode_full(eid)
+
+
+@app.get("/api/episode_characters/{cid}/file")
+def get_episode_character_file(cid: int):
+    row = db.one("SELECT path FROM episode_characters WHERE id=?", (cid,))
+    if not row or not row.get("path") or not Path(row["path"]).is_file():
+        err("فایل کاراکتر یافت نشد", 404)
+    return FileResponse(row["path"], headers={"Cache-Control": "no-cache"})
+
+
+# ---- single-plan in-place edit (safe for completed episodes) --------------
+class PlanSingleUpdateIn(BaseModel):
+    narration: Optional[str] = None
+    frame_text: Optional[str] = None
+    prompt_en: Optional[str] = None
+    mood: Optional[str] = None
+    regenerate: bool = False
+
+
+@app.put("/api/plans/{plan_id}")
+async def update_single_plan(plan_id: int, body: PlanSingleUpdateIn):
+    plan = db.one("SELECT * FROM plans WHERE id=?", (plan_id,))
+    if not plan:
+        err("پلان یافت نشد", 404)
+    eid = int(plan["episode_id"])
+    ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+    if not ep:
+        err("قسمت یافت نشد", 404)
+    running = db.one(
+        "SELECT 1 FROM jobs j JOIN images i ON i.id=j.image_id WHERE i.plan_id=? AND j.state='running' LIMIT 1",
+        (plan_id,),
+    )
+    if running:
+        err("این پلان در حال ساخت تصویر است؛ ابتدا آن را متوقف کنید.")
+
+    new_nar = (body.narration if body.narration is not None else (plan.get("narration") or "")).strip()
+    new_frm = (body.frame_text if body.frame_text is not None else (plan.get("frame_text") or "")).strip()
+    new_en = (body.prompt_en if body.prompt_en is not None else (plan.get("prompt_en") or "")).strip()
+    new_mood = (body.mood if body.mood is not None else (plan.get("mood") or "")).strip()
+    db.ex(
+        "UPDATE plans SET narration=?, frame_text=?, prompt_en=?, mood=? WHERE id=?",
+        (new_nar, new_frm, new_en, new_mood, plan_id),
+    )
+
+    saved_plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    if ep.get("folder") and Path(ep["folder"]).exists():
+        storage.write_decoupage_txt(ep["folder"], ep, saved_plans)
+    _, lock_warn = _sync_excel_files_for_episode(ep, saved_plans)
+    if lock_warn:
+        db.ex("UPDATE episodes SET warning=? WHERE id=?", (lock_warn, eid))
+
+    pid = int(ep.get("project_id") or 1)
+    proj = db.get_project(pid)
+    if body.regenerate:
+        existing_imgs = db.q("SELECT id FROM images WHERE plan_id=? ORDER BY idx", (plan_id,))
+        if existing_imgs:
+            for im in existing_imgs:
+                enqueue_regenerate(int(im["id"]))
+        else:
+            ipp = int((proj or {}).get("images_per_plan") or db.get_setting("images_per_plan") or 2)
+            if ep.get("folder"):
+                storage.plan_dir(ep["folder"], plan["number"]).mkdir(parents=True, exist_ok=True)
+            for idx in range(1, max(1, ipp) + 1):
+                iid = db.ex("INSERT INTO images(plan_id,idx,updated_at) VALUES(?,?,?)", (plan_id, idx, db.now()))
+                db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (iid, db.now()))
+            db.ex("UPDATE plans SET status='pending' WHERE id=?", (plan_id,))
+            db.ex("UPDATE episodes SET status='running' WHERE id=?", (eid,))
+        runner.kick()
+
+    if proj and proj.get("style_auto_grow", True):
+        _schedule_background_playbook_grow(pid, eid, trigger="user_edit")
+    return episode_full(eid)
+
+
 # ---- images & review -------------------------------------------------------
 @app.get("/api/images/{iid}/file")
 def image_file(iid: int):
@@ -3056,14 +3246,21 @@ class ReviewIn(BaseModel):
 
 
 @app.post("/api/images/{iid}/review")
-def review_image(iid: int, body: ReviewIn):
+async def review_image(iid: int, body: ReviewIn):
     if body.review not in ("approved", "rejected", "pending"):
         err("وضعیت نامعتبر")
-    db.ex("UPDATE images SET review=?, comment=? WHERE id=?", (body.review, body.comment or "", iid))
-    row = db.one("SELECT e.project_id FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id WHERE i.id=?", (iid,))
+    db.ex("UPDATE images SET review=?, comment=?, updated_at=? WHERE id=?", (body.review, body.comment or "", db.now(), iid))
+    row = db.one("SELECT e.project_id, e.id AS episode_id FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id WHERE i.id=?", (iid,))
     pid = int(row["project_id"]) if row else 1
+    eid = int(row["episode_id"]) if row else 0
     rid = add_feedback_rule(body.review, body.comment or "", iid, project_id=pid)
-    return {"ok": True, "rule_id": rid}
+    try:
+        mcp_server.export_project_agent_memory(pid)
+    except Exception:
+        pass
+    if eid and body.review in ("approved", "rejected"):
+        _schedule_background_playbook_grow(pid, eid, trigger=f"image_{body.review}")
+    return {"ok": True, "rule_id": rid, "learned": body.review == "approved", "mcp_synced": True}
 
 
 @app.post("/api/images/{iid}/regenerate")

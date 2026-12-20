@@ -517,6 +517,31 @@ def _collect_project_history_context(project_id: int, exclude_episode_id: int | 
             rev_lines.append(f"- [{tag}] بازخورد کاربر: {r['comment'].strip()[:180]}")
         parts.append("بازخوردهای واقعی کاربر روی تصاویر قبلی این پروژه:\n" + "\n".join(rev_lines))
 
+    approved_imgs = db.q(
+        "SELECT i.comment, p.narration, p.mood, p.frame_text, p.prompt_en "
+        "FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id "
+        "WHERE e.project_id=? AND i.review='approved' "
+        "ORDER BY i.id DESC LIMIT 8",
+        (project_id,),
+    )
+    if approved_imgs:
+        ap_lines = []
+        for a in approved_imgs:
+            frm = (a.get("frame_text") or "").strip()[:140]
+            pen = (a.get("prompt_en") or "").strip()[:160]
+            mood = (a.get("mood") or "").strip()
+            cmt = (a.get("comment") or "").strip()[:100]
+            line = f"- پلان تاییدشده" + (f" ({mood})" if mood else "") + f": «{frm}»"
+            if pen:
+                line += f" | EN: {pen}"
+            if cmt:
+                line += f" | نکته کاربر: {cmt}"
+            ap_lines.append(line)
+        parts.append(
+            "نمونه پلان‌ها و پرامپت‌های تاییدشده توسط کاربر (الگوی بصری موفق برای رشد کیفیت):\n"
+            + "\n".join(ap_lines)
+        )
+
     return "\n\n".join(parts)
 
 
@@ -742,6 +767,7 @@ def build_prompt_gen_prompt(
     directing_style: str = "balanced",
     feedback: str = "",
     exclude_episode_id: int | None = None,
+    characters: list[dict] | None = None,
 ) -> tuple[str, str]:
     style_key = directing_style or "balanced"
     style_guidance = DIRECTING_STYLES.get(style_key, DIRECTING_STYLES["balanced"])
@@ -773,6 +799,21 @@ def build_prompt_gen_prompt(
     if rules_parts:
         system += "\n\nقوانین پروژه:\n" + "\n".join(rules_parts)
 
+    if characters:
+        char_lines = []
+        for ch in characters:
+            nm = (ch.get("name") or "").strip()
+            tg = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
+            ds = (ch.get("description") or "").strip()
+            if not nm and not tg:
+                continue
+            char_lines.append(f"- {nm} (@{tg})" + (f": {ds}" if ds else ""))
+        if char_lines:
+            system += (
+                "\n\nکاراکترهای خاص این قسمت (در صورت حضور هر کاراکتر در دکوپاژ پلان، تگ @ آن را داخل پرامپت فارسی و انگلیسی حفظ کن):\n"
+                + "\n".join(char_lines)
+            )
+
     lines = []
     for i, p in enumerate(plans, 1):
         num = int(p.get("number") or i)
@@ -793,6 +834,7 @@ async def generate_prompts_for_plans(
     feedback: str = "",
     exclude_episode_id: int | None = None,
     return_analysis: bool = False,
+    characters: list[dict] | None = None,
 ):
     """Generate prompt_fa (frame_text) and prompt_en for Stage-1 decoupage plans."""
     if not plans:
@@ -801,6 +843,7 @@ async def generate_prompts_for_plans(
     system, user = build_prompt_gen_prompt(
         plans, limit, project_id=project_id, directing_style=directing_style,
         feedback=feedback, exclude_episode_id=exclude_episode_id,
+        characters=characters,
     )
     text = await provider.generate_text(system, user)
     parsed: list[dict] = []
@@ -893,7 +936,15 @@ async def evolve_project_playbook(provider, project_id: int, episode_id: int, tr
     if (ep.get("smart_analysis") or "").strip():
         parts.append(f"تحلیل هوشمند کارگردانی این قسمت:\n{ep['smart_analysis'][:1500]}")
 
-    trigger_label = "ویرایش دستی کاربر روی دکوپاژ (سلیقه نهایی کاربر را با دقت یاد بگیر)" if trigger == "user_edit" else "دکوپاژ هوشمند جدید"
+    trigger_label = (
+        "ویرایش دستی کاربر روی دکوپاژ (سلیقه نهایی کاربر را با دقت یاد بگیر)"
+        if trigger == "user_edit"
+        else "تایید تصویر توسط کاربر (الگوی بصری و پرامپت موفق را در کتابچه سبک تقویت کن)"
+        if trigger == "image_approved"
+        else "رد تصویر توسط کاربر (نکات اصلاحی را به شکل اصول جلوگیری از خطا ثبت کن)"
+        if trigger == "image_rejected"
+        else "دکوپاژ هوشمند جدید"
+    )
     plan_lines = [f"منبع رشد: {trigger_label} — قسمت «{ep['name']}»:"]
     for p in plans:
         nar = (p.get("narration") or "").strip()[:140]
@@ -901,6 +952,25 @@ async def evolve_project_playbook(provider, project_id: int, episode_id: int, tr
         note = (p.get("director_note") or "").strip()[:100]
         plan_lines.append(f"- پلان {p['number']}: «{nar}» → «{frm}»" + (f" ({note})" if note else ""))
     parts.append("\n".join(plan_lines))
+
+    if trigger in ("image_approved", "image_rejected"):
+        review_kind = "approved" if trigger == "image_approved" else "rejected"
+        rev_rows = db.q(
+            "SELECT i.comment, p.number, p.mood, p.frame_text, p.prompt_en "
+            "FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id "
+            "WHERE e.project_id=? AND i.review=? ORDER BY i.id DESC LIMIT 6",
+            (project_id, review_kind),
+        )
+        if rev_rows:
+            label_fa = "تاییدشده" if review_kind == "approved" else "ردشده"
+            r_lines = [f"تصاویر {label_fa} اخیر کاربر در این پروژه:"]
+            for rr in rev_rows:
+                r_lines.append(
+                    f"- پلان {rr['number']}: «{(rr.get('frame_text') or '')[:140]}»"
+                    + (f" | EN: {(rr.get('prompt_en') or '')[:140]}" if rr.get("prompt_en") else "")
+                    + (f" | نظر کاربر: {(rr.get('comment') or '').strip()[:120]}" if (rr.get("comment") or "").strip() else "")
+                )
+            parts.append("\n".join(r_lines))
 
     updated_pb = (await provider.generate_text(EVOLVE_PLAYBOOK_SYSTEM, "\n\n".join(parts))).strip()
     if not updated_pb:

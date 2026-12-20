@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, Clapperboard, ExternalLink, FolderOpen, Globe, ImagePlus, Key, Loader2, Mail, Plus, RotateCcw, Search, Sparkles, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Clapperboard, ExternalLink, FolderOpen, Globe, ImagePlus, Key, Loader2, Mail, Plus, RotateCcw, Sparkles, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { Account, api, Assets, ChromeProfile, DirectingStyle, EpisodeSummary, Project, ProjectStyle, Rule, Sample, Settings, VideoAccount, VideoSitePreset } from "../api";
 import { AspectRatioPicker, ChromeIcon, GeminiIcon, OpenAIIcon, VideoProviderLogo, VideoSiteLogo } from "./ProviderIcons";
 
@@ -51,10 +51,10 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
   const [showApiKind, setShowApiKind] = useState<null | "api" | "gemini">(null);
   const [acctName, setAcctName] = useState("");
   const [acctKey, setAcctKey] = useState("");
-  const [acctFilter, setAcctFilter] = useState<"all" | "web" | "api">("all");
+  const [accountsOpen, setAccountsOpen] = useState(true);
+  const [confirmDelAcctId, setConfirmDelAcctId] = useState<number | null>(null);
   const [chromeProfiles, setChromeProfiles] = useState<ChromeProfile[]>([]);
   const [chromeOpen, setChromeOpen] = useState(true);
-  const [chromeSearch, setChromeSearch] = useState("");
   const [testingAll, setTestingAll] = useState(false);
   const [busyLoginId, setBusyLoginId] = useState<number | null>(null);
   const [busyTestId, setBusyTestId] = useState<number | null>(null);
@@ -1309,262 +1309,331 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 )}
               </div>
 
-              {/* Section B: Redesigned Connected & Saved Accounts */}
+              {/* Section B: Redesigned Account Image Generation Report + Collapsible Accounts */}
               {(() => {
-                const webCount = accounts.filter((a) => a.kind === "web").length;
-                const apiCount = accounts.filter((a) => a.kind !== "web").length;
-                const filteredAccounts = accounts
-                  .filter((a) => (acctFilter === "all" ? true : acctFilter === "web" ? a.kind === "web" : a.kind !== "web"))
-                  .sort((a, b) => {
-                    const score = (x: Account) =>
-                      (x.watching_login ? 40 : 0) +
-                      (x.kind !== "web" || x.logged_in === 1 ? 20 : 0) +
-                      (x.status === "ok" ? 10 : 0);
-                    const diff = score(b) - score(a);
-                    return diff !== 0 ? diff : b.id - a.id;
-                  });
+                const sortedAccounts = [...accounts].sort((a, b) => {
+                  const score = (x: Account) =>
+                    (x.watching_login ? 40 : 0) +
+                    (x.kind !== "web" || x.logged_in === 1 ? 20 : 0) +
+                    (x.status === "ok" ? 10 : 0);
+                  const diff = score(b) - score(a);
+                  return diff !== 0 ? diff : b.id - a.id;
+                });
+                const totalImagesAll = accounts.reduce((sum, x) => sum + (x.images_done ?? 0), 0);
+                const totalSessionAll = accounts.reduce((sum, x) => sum + (x.session_images ?? 0), 0);
+                const maxImages = Math.max(1, ...accounts.map((x) => x.images_done ?? 0));
+                const connectedCount = accounts.filter(
+                  (x) => Boolean(x.enabled) && (x.kind !== "web" || x.logged_in === 1)
+                ).length;
                 const fmtTime = (iso?: string | null) => (iso ? iso.slice(11, 16) : "");
 
                 return (
                   <>
-                    <div className="accounts-toolbar">
-                      <div className="row" style={{ gap: 10 }}>
-                        <strong style={{ fontSize: 14 }}>اکانت‌های متصل و ذخیره‌شده ({accounts.length})</strong>
-                        {accounts.length > 0 && (
-                          <div className="segmented">
-                            <button className={acctFilter === "all" ? "active" : ""} onClick={() => setAcctFilter("all")}>
-                              همه ({accounts.length})
-                            </button>
-                            <button className={acctFilter === "web" ? "active" : ""} onClick={() => setAcctFilter("web")}>
-                              وب ({webCount})
-                            </button>
-                            {apiCount > 0 && (
-                              <button className={acctFilter === "api" ? "active" : ""} onClick={() => setAcctFilter("api")}>
-                                API ({apiCount})
-                              </button>
-                            )}
+                    {/* Image Generation Report Card */}
+                    {accounts.length > 0 && (
+                      <div className="acct-report-card">
+                        <div className="spread" style={{ gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13.5 }}>گزارش تولید تصویر اکانت‌ها</strong>
+                          <div className="row" style={{ gap: 6 }}>
+                            <span className="pill ok" style={{ fontSize: 11.5 }}>{connectedCount} متصل</span>
+                            <span className="pill" style={{ fontSize: 11.5 }}>این دوره: {totalSessionAll}</span>
+                            <span className="pill" style={{ fontSize: 11.5, fontWeight: 700 }}>کل: {totalImagesAll}</span>
                           </div>
-                        )}
-                      </div>
-
-                      <div className="row" style={{ gap: 8 }}>
-                        <select
-                          style={{ width: "auto", minWidth: 195, maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
-                          value={draft.parallel_workers ?? 0}
-                          onChange={(e) => savePatch({ parallel_workers: Number(e.target.value) })}
-                          title="تعداد اکانت‌های هم‌زمان (خودکار = همه اکانت‌های فعال بدون محدودیت)"
-                        >
-                          <option value={0}>هم‌زمانی: خودکار (نامحدود)</option>
-                          <option value={1}>هم‌زمانی: ۱ اکانت (تک‌تک)</option>
-                          <option value={2}>هم‌زمانی: ۲ اکانت</option>
-                          <option value={3}>هم‌زمانی: ۳ اکانت</option>
-                          <option value={4}>هم‌زمانی: ۴ اکانت</option>
-                          <option value={6}>هم‌زمانی: ۶ اکانت</option>
-                          <option value={8}>هم‌زمانی: ۸ اکانت</option>
-                          <option value={12}>هم‌زمانی: ۱۲ اکانت</option>
-                        </select>
-                        <button
-                          className="sm"
-                          disabled={testingAll || accounts.length === 0}
-                          onClick={() => {
-                            setTestingAll(true);
-                            api
-                              .testAllAccounts()
-                              .then((r) => {
-                                onChanged();
-                                notifyModal(`نتیجه تست: ${r.ok_count} از ${r.total} اکانت متصل است.`, {
-                                  error: r.ok_count === 0 && r.total > 0,
-                                  ok: r.ok_count > 0,
-                                });
-                              })
-                              .catch((e) => notifyModal(e.message, { error: true }))
-                              .finally(() => setTestingAll(false));
-                          }}
-                        >
-                          {testingAll ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-                          تست همه
-                        </button>
-                      </div>
-                    </div>
-
-                    {filteredAccounts.length === 0 ? (
-                      <div className="muted" style={{ textAlign: "center", padding: 20, marginBottom: 14 }}>
-                        اکانتی در این بخش ثبت نشده است.
-                      </div>
-                    ) : (
-                      <div className="accounts-list">
-                        {filteredAccounts.map((a) => {
-                          const isActive = activeAccounts[a.kind] === a.id;
-                          const showEmailSub = Boolean(a.email && a.email.toLowerCase() !== a.name.toLowerCase());
-                          const statusBadge = a.busy ? (
-                            <span className="pill running">در حال تولید</span>
-                          ) : a.kind === "web" && a.watching_login ? (
-                            <span className="pill running">
-                              <Loader2 size={11} className="spin" /> در انتظار ورود...
-                            </span>
-                          ) : a.status === "limited" ? (
-                            <span className="pill waiting">محدود تا {fmtTime(a.cooldown_until)}</span>
-                          ) : a.status === "auth_error" ? (
-                            <span className="pill bad">خطای ورود</span>
-                          ) : a.status === "bot_check" ? (
-                            <span className="pill bad">CAPTCHA</span>
-                          ) : a.kind === "web" && !a.logged_in ? (
-                            <span className="pill warn">نیاز به ورود</span>
-                          ) : (
-                            <span className="pill ok">متصل ✓</span>
-                          );
-
-                          return (
-                            <div
-                              key={a.id}
-                              className={`account-card ${isActive ? "is-active" : ""} ${!a.enabled ? "is-disabled" : ""}`}
-                            >
-                              <div className="account-main">
-                                <div
-                                  className="account-avatar"
-                                  title={
-                                    a.from_chrome
-                                      ? "اضافه‌شده از کروم سیستم"
-                                      : a.kind === "gemini"
-                                      ? "Gemini API"
-                                      : a.kind === "api"
-                                      ? "OpenAI API"
-                                      : "وب ChatGPT"
-                                  }
-                                >
-                                  {a.kind === "gemini" ? <GeminiIcon size={18} /> : <OpenAIIcon size={18} />}
-                                  {a.from_chrome && (
-                                    <span className="account-chrome-badge" title="اضافه‌شده از کروم سیستم">
-                                      <ChromeIcon size={12} />
-                                    </span>
-                                  )}
+                        </div>
+                        <div className="acct-report-bars">
+                          {sortedAccounts.map((a) => {
+                            const done = a.images_done ?? 0;
+                            const sess = a.session_images ?? 0;
+                            const pct = totalImagesAll > 0 ? Math.max(done > 0 ? 4 : 0, Math.round((done / maxImages) * 100)) : 0;
+                            const share = totalImagesAll > 0 ? Math.round((done / totalImagesAll) * 100) : 0;
+                            return (
+                              <div key={`rep-${a.id}`} className="acct-report-row">
+                                <div className="acct-report-label" title={a.email || a.name}>
+                                  {a.kind === "gemini" ? <GeminiIcon size={13} /> : <OpenAIIcon size={13} />}
+                                  <span>{a.name}</span>
                                 </div>
-
-                                <div className="account-info">
-                                  <div className="account-title-row">
-                                    <span className="account-name" title={a.name}>{a.name}</span>
-                                    {statusBadge}
-                                    {isActive && (
-                                      <span className="pill ok" style={{ fontSize: 11, padding: "2px 8px" }}>
-                                        <Star size={10} /> اصلی
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="account-sub-row">
-                                    {showEmailSub && <span className="mono">{a.email}</span>}
-                                    <span>
-                                      {a.kind === "gemini"
-                                        ? `Gemini API ${a.api_key_hint || ""}`
-                                        : a.kind === "api"
-                                        ? `OpenAI API ${a.api_key_hint || ""}`
-                                        : a.from_chrome
-                                        ? "وب ChatGPT · کروم"
-                                        : "وب ChatGPT"}
-                                    </span>
-                                    <span>·</span>
-                                    <span>{a.session_images ?? 0} این دوره / {a.images_done ?? 0} کل</span>
-                                  </div>
-                                  {a.last_error && (
-                                    <div style={{ fontSize: 11.5, color: "var(--bad)", marginTop: 2 }}>{a.last_error}</div>
-                                  )}
+                                <div className="acct-report-track">
+                                  <div className="acct-report-fill" style={{ width: `${pct}%` }} />
+                                </div>
+                                <div className="acct-report-nums">
+                                  <span className="muted" style={{ fontSize: 11.5 }}>{sess} دوره</span>
+                                  <span className="acct-report-total">{done}</span>
+                                  <span className="muted" style={{ fontSize: 11, minWidth: 30, textAlign: "left" }} dir="ltr">{share}%</span>
                                 </div>
                               </div>
-
-                              <div className="account-actions">
-                                <label className="switch" title={a.enabled ? "غیرفعال کردن اکانت" : "فعال کردن اکانت"}>
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(a.enabled)}
-                                    onChange={(e) =>
-                                      api
-                                        .editAccount(a.id, { enabled: e.target.checked ? 1 : 0 })
-                                        .then(onChanged)
-                                        .catch((err) => notifyModal(err.message, { error: true }))
-                                    }
-                                  />
-                                  <span className="slider" />
-                                </label>
-                                {a.kind === "web" && (
-                                  <button
-                                    className={`sm ${!a.logged_in ? "primary" : ""}`}
-                                    disabled={busyLoginId === a.id}
-                                    onClick={() => {
-                                      setBusyLoginId(a.id);
-                                      api
-                                        .loginAccount(a.id)
-                                        .then((r) => {
-                                          notifyModal(r.message);
-                                          onChanged();
-                                        })
-                                        .catch((e) => notifyModal(e.message, { error: true }))
-                                        .finally(() => setBusyLoginId(null));
-                                    }}
-                                    title={a.logged_in ? "باز کردن پنجره مرورگر این اکانت" : "ورود دستی با مرورگر"}
-                                  >
-                                    {busyLoginId === a.id ? <Loader2 size={13} className="spin" /> : <ExternalLink size={13} />}
-                                    {a.logged_in ? "مرورگر" : "ورود"}
-                                  </button>
-                                )}
-                                <button
-                                  className="sm"
-                                  disabled={busyTestId === a.id}
-                                  onClick={() => {
-                                    setBusyTestId(a.id);
-                                    api
-                                      .testAccount(a.id)
-                                      .then((r) => {
-                                        notifyModal(r.message, { ok: true });
-                                        onChanged();
-                                      })
-                                      .catch((e) => {
-                                        notifyModal(e.message, { error: true });
-                                        onChanged();
-                                      })
-                                      .finally(() => setBusyTestId(null));
-                                  }}
-                                  title="تست اتصال این اکانت"
-                                >
-                                  {busyTestId === a.id ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-                                  تست
-                                </button>
-                                {!isActive && (
-                                  <button
-                                    className="sm ghost"
-                                    onClick={() => api.activateAccount(a.id).then(onChanged)}
-                                    title="تنظیم به‌عنوان اکانت اصلی"
-                                  >
-                                    <Star size={13} />
-                                  </button>
-                                )}
-                                {a.status !== "ok" && (
-                                  <button
-                                    className="sm ghost"
-                                    onClick={() => api.editAccount(a.id, { reset: true }).then(onChanged)}
-                                    title="رفع محدودیت دستی"
-                                  >
-                                    <RotateCcw size={13} />
-                                  </button>
-                                )}
-                                <button
-                                  className="sm ghost"
-                                  style={{ color: "var(--bad)" }}
-                                  disabled={Boolean(a.busy)}
-                                  onClick={() => api.delAccount(a.id).then(onChanged).catch((e) => notifyModal(e.message, { error: true }))}
-                                  title="حذف اکانت"
-                                >
-                                  <Trash2 size={14} />
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
+
+                    {/* Collapsible Accounts Section */}
+                    <div className="collapsible-card" style={{ marginBottom: 14 }}>
+                      <div className="collapsible-head" style={{ cursor: "pointer" }} onClick={() => setAccountsOpen((v) => !v)}>
+                        <span className="row" style={{ gap: 8 }}>
+                          <Users size={16} color="var(--accent)" />
+                          <strong style={{ fontSize: 13.5 }}>اکانت‌ها ({accounts.length})</strong>
+                        </span>
+                        <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                          <select
+                            style={{ width: "auto", minWidth: 165, maxWidth: "100%", minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                            value={draft.parallel_workers ?? 0}
+                            onChange={(e) => savePatch({ parallel_workers: Number(e.target.value) })}
+                            title="تعداد اکانت‌های هم‌زمان"
+                          >
+                            <option value={0}>هم‌زمانی: خودکار (نامحدود)</option>
+                            <option value={1}>هم‌زمانی: ۱</option>
+                            <option value={2}>هم‌زمانی: ۲</option>
+                            <option value={3}>هم‌زمانی: ۳</option>
+                            <option value={4}>هم‌زمانی: ۴</option>
+                            <option value={6}>هم‌زمانی: ۶</option>
+                            <option value={8}>هم‌زمانی: ۸</option>
+                            <option value={12}>هم‌زمانی: ۱۲</option>
+                          </select>
+                          <button
+                            className="sm"
+                            style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                            disabled={testingAll || accounts.length === 0}
+                            onClick={() => {
+                              setTestingAll(true);
+                              api
+                                .testAllAccounts()
+                                .then((r) => {
+                                  onChanged();
+                                  notifyModal(`نتیجه تست: ${r.ok_count} از ${r.total} اکانت متصل است.`, {
+                                    error: r.ok_count === 0 && r.total > 0,
+                                    ok: r.ok_count > 0,
+                                  });
+                                })
+                                .catch((e) => notifyModal(e.message, { error: true }))
+                                .finally(() => setTestingAll(false));
+                            }}
+                          >
+                            {testingAll ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
+                            تست همه
+                          </button>
+                          <button
+                            type="button"
+                            className="sm ghost"
+                            style={{ minHeight: 28, padding: "0 4px" }}
+                            onClick={() => setAccountsOpen((v) => !v)}
+                            aria-expanded={accountsOpen}
+                          >
+                            {accountsOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                          </button>
+                        </div>
+                      </div>
+
+                      {accountsOpen && (
+                        <div className="collapsible-body">
+                          {sortedAccounts.length === 0 ? (
+                            <div className="muted" style={{ textAlign: "center", padding: 20 }}>
+                              هنوز اکانتی ثبت نشده است.
+                            </div>
+                          ) : (
+                            <div className="accounts-list" style={{ marginBottom: 0 }}>
+                              {sortedAccounts.map((a) => {
+                                const isActive = activeAccounts[a.kind] === a.id;
+                                const showEmailSub = Boolean(a.email && a.email.toLowerCase() !== a.name.toLowerCase());
+                                const isConfirmingDel = confirmDelAcctId === a.id;
+                                const statusBadge = a.busy ? (
+                                  <span className="pill running">در حال تولید</span>
+                                ) : a.kind === "web" && a.watching_login ? (
+                                  <span className="pill running">
+                                    <Loader2 size={11} className="spin" /> در انتظار ورود...
+                                  </span>
+                                ) : a.status === "limited" ? (
+                                  <span className="pill waiting">محدود تا {fmtTime(a.cooldown_until)}</span>
+                                ) : a.status === "auth_error" ? (
+                                  <span className="pill bad">خطای ورود</span>
+                                ) : a.status === "bot_check" ? (
+                                  <span className="pill bad">CAPTCHA</span>
+                                ) : a.kind === "web" && !a.logged_in ? (
+                                  <span className="pill warn">نیاز به ورود</span>
+                                ) : (
+                                  <span className="pill ok">متصل ✓</span>
+                                );
+
+                                return (
+                                  <div
+                                    key={a.id}
+                                    className={`account-card ${isActive ? "is-active" : ""} ${!a.enabled ? "is-disabled" : ""}`}
+                                  >
+                                    <div className="account-main">
+                                      <div
+                                        className="account-avatar"
+                                        title={
+                                          a.from_chrome
+                                            ? "اضافه‌شده از کروم"
+                                            : a.kind === "gemini"
+                                            ? "Gemini API"
+                                            : a.kind === "api"
+                                            ? "OpenAI API"
+                                            : "وب ChatGPT"
+                                        }
+                                      >
+                                        {a.kind === "gemini" ? <GeminiIcon size={18} /> : <OpenAIIcon size={18} />}
+                                        {a.from_chrome && (
+                                          <span className="account-chrome-badge" title="کروم">
+                                            <ChromeIcon size={12} />
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="account-info">
+                                        <div className="account-title-row">
+                                          <span className="account-name" title={a.name}>{a.name}</span>
+                                          {statusBadge}
+                                          {isActive && (
+                                            <span className="pill ok" style={{ fontSize: 11, padding: "2px 8px" }}>
+                                              <Star size={10} /> اصلی
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="account-sub-row">
+                                          {showEmailSub && <span className="mono" dir="ltr">{a.email}</span>}
+                                          <span className="acct-kind-tag">
+                                            {a.kind === "gemini"
+                                              ? `Gemini ${a.api_key_hint || ""}`
+                                              : a.kind === "api"
+                                              ? `API ${a.api_key_hint || ""}`
+                                              : a.from_chrome
+                                              ? "وب · کروم"
+                                              : "وب ChatGPT"}
+                                          </span>
+                                          <span className="acct-metric-pill">دوره: {a.session_images ?? 0}</span>
+                                          <span className="acct-metric-pill is-total">کل: {a.images_done ?? 0}</span>
+                                        </div>
+                                        {a.last_error && (
+                                          <div style={{ fontSize: 11.5, color: "var(--bad)", marginTop: 2 }}>{a.last_error}</div>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="account-actions">
+                                      {isConfirmingDel ? (
+                                        <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+                                          <button
+                                            className="sm bad-btn active"
+                                            disabled={Boolean(a.busy)}
+                                            onClick={() => {
+                                              setConfirmDelAcctId(null);
+                                              api
+                                                .delAccount(a.id)
+                                                .then(() => {
+                                                  onChanged();
+                                                  notifyModal(`اکانت «${a.name}» حذف شد.`, { ok: true });
+                                                })
+                                                .catch((e) => notifyModal(e.message, { error: true }));
+                                            }}
+                                          >
+                                            تایید حذف
+                                          </button>
+                                          <button className="sm ghost" onClick={() => setConfirmDelAcctId(null)}>
+                                            لغو
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <label className="switch" title={a.enabled ? "غیرفعال کردن اکانت" : "فعال کردن اکانت"}>
+                                            <input
+                                              type="checkbox"
+                                              checked={Boolean(a.enabled)}
+                                              onChange={(e) =>
+                                                api
+                                                  .editAccount(a.id, { enabled: e.target.checked ? 1 : 0 })
+                                                  .then(onChanged)
+                                                  .catch((err) => notifyModal(err.message, { error: true }))
+                                              }
+                                            />
+                                            <span className="slider" />
+                                          </label>
+                                          {a.kind === "web" && (
+                                            <button
+                                              className={`sm ${!a.logged_in ? "primary" : ""}`}
+                                              disabled={busyLoginId === a.id}
+                                              onClick={() => {
+                                                setBusyLoginId(a.id);
+                                                api
+                                                  .loginAccount(a.id)
+                                                  .then((r) => {
+                                                    notifyModal(r.message);
+                                                    onChanged();
+                                                  })
+                                                  .catch((e) => notifyModal(e.message, { error: true }))
+                                                  .finally(() => setBusyLoginId(null));
+                                              }}
+                                              title={a.logged_in ? "باز کردن پنجره مرورگر این اکانت" : "ورود دستی با مرورگر"}
+                                            >
+                                              {busyLoginId === a.id ? <Loader2 size={13} className="spin" /> : <ExternalLink size={13} />}
+                                              {a.logged_in ? "مرورگر" : "ورود"}
+                                            </button>
+                                          )}
+                                          <button
+                                            className="sm"
+                                            disabled={busyTestId === a.id}
+                                            onClick={() => {
+                                              setBusyTestId(a.id);
+                                              api
+                                                .testAccount(a.id)
+                                                .then((r) => {
+                                                  notifyModal(r.message, { ok: true });
+                                                  onChanged();
+                                                })
+                                                .catch((e) => {
+                                                  notifyModal(e.message, { error: true });
+                                                  onChanged();
+                                                })
+                                                .finally(() => setBusyTestId(null));
+                                            }}
+                                            title="تست اتصال این اکانت"
+                                          >
+                                            {busyTestId === a.id ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+                                            تست
+                                          </button>
+                                          {!isActive && (
+                                            <button
+                                              className="sm ghost"
+                                              onClick={() => api.activateAccount(a.id).then(onChanged)}
+                                              title="تنظیم به‌عنوان اکانت اصلی"
+                                            >
+                                              <Star size={13} />
+                                            </button>
+                                          )}
+                                          {a.status !== "ok" && (
+                                            <button
+                                              className="sm ghost"
+                                              onClick={() => api.editAccount(a.id, { reset: true }).then(onChanged)}
+                                              title="رفع محدودیت دستی"
+                                            >
+                                              <RotateCcw size={13} />
+                                            </button>
+                                          )}
+                                          <button
+                                            className="sm ghost"
+                                            style={{ color: "var(--bad)" }}
+                                            disabled={Boolean(a.busy)}
+                                            onClick={() => setConfirmDelAcctId(a.id)}
+                                            title="حذف اکانت"
+                                          >
+                                            <Trash2 size={14} />
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </>
                 );
               })()}
 
-              {/* Section C: Redesigned Collapsible Detected Chrome Profiles */}
+              {/* Section C: Compact Collapsible Detected Chrome Profiles (no search) */}
               {chromeProfiles.length > 0 && (() => {
                 const matchChrome = (cp: ChromeProfile) =>
                   accounts.find((a) => {
@@ -1576,14 +1645,6 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     return !(a.email || "").trim() && a.name.toLowerCase() === cp.name.toLowerCase();
                   });
                 const connectedChromeCount = chromeProfiles.filter((cp) => matchChrome(cp)?.logged_in === 1).length;
-                const q = chromeSearch.trim().toLowerCase();
-                const visibleProfiles = q
-                  ? chromeProfiles.filter(
-                      (cp) =>
-                        cp.name.toLowerCase().includes(q) ||
-                        (cp.email || "").toLowerCase().includes(q)
-                    )
-                  : chromeProfiles;
 
                 return (
                   <div className="collapsible-card">
@@ -1596,7 +1657,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                       <span className="row" style={{ gap: 8 }}>
                         <ChromeIcon size={17} />
                         <strong style={{ fontSize: 13.5 }}>
-                          پروفایل‌های کروم سیستم ({chromeProfiles.length})
+                          پروفایل‌های کروم ({chromeProfiles.length})
                         </strong>
                         {connectedChromeCount > 0 && (
                           <span className="pill ok" style={{ fontSize: 11, padding: "1px 8px" }}>
@@ -1609,32 +1670,8 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
 
                     {chromeOpen && (
                       <div className="collapsible-body">
-                        {chromeProfiles.length > 4 && (
-                          <div className="row" style={{ gap: 8 }}>
-                            <div style={{ position: "relative", flex: 1 }}>
-                              <Search
-                                size={14}
-                                style={{
-                                  position: "absolute",
-                                  right: 10,
-                                  top: "50%",
-                                  transform: "translateY(-50%)",
-                                  color: "var(--text-muted)",
-                                  pointerEvents: "none",
-                                }}
-                              />
-                              <input
-                                type="text"
-                                style={{ paddingRight: 32, minHeight: 34, fontSize: 12.5 }}
-                                placeholder="جستجو بر اساس نام یا ایمیل پروفایل کروم..."
-                                value={chromeSearch}
-                                onChange={(e) => setChromeSearch(e.target.value)}
-                              />
-                            </div>
-                          </div>
-                        )}
                         <div className="chrome-profiles-grid">
-                          {visibleProfiles.map((cp) => {
+                          {chromeProfiles.map((cp) => {
                             const key = cp.email || cp.name;
                             const matched = matchChrome(cp);
                             const isConnected = matched?.logged_in === 1;

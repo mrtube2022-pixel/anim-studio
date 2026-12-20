@@ -135,6 +135,16 @@ CREATE TABLE IF NOT EXISTS chatgpt_project_sync (
   last_error TEXT,
   UNIQUE(account_id, project_id)
 );
+CREATE TABLE IF NOT EXISTS episode_characters (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  tag TEXT NOT NULL DEFAULT '',
+  english_tag TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 MIGRATIONS = [

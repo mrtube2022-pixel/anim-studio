@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api, Episode, EpisodeSummary } from "../api";
+import { ConfirmDeleteModal } from "./ConfirmDeleteModal";
 
 interface Props {
   episodes: EpisodeSummary[];
@@ -50,7 +51,7 @@ export function EpisodesManager({
   const [deleteFiles, setDeleteFiles] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editName, setEditName] = useState("");
-  const [confirmDelId, setConfirmDelId] = useState<number | null>(null);
+  const [confirmDelEp, setConfirmDelEp] = useState<EpisodeSummary | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
 
   const filtered = episodes.filter((ep) => {
@@ -342,37 +343,14 @@ export function EpisodesManager({
                               <FolderOpen size={13} />
                             </button>
 
-                            {confirmDelId === ep.id ? (
-                              <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
-                                <button
-                                  className="sm bad-btn active"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    runAction(ep.id, async () => {
-                                      await api.delEpisode(ep.id, deleteFiles);
-                                      setConfirmDelId(null);
-                                      onDeleted(ep.id);
-                                      onRefresh();
-                                      onNotify(deleteFiles ? "قسمت و پوشه فایل‌ها حذف شدند." : "قسمت از فهرست حذف شد.");
-                                    })
-                                  }
-                                >
-                                  تایید حذف
-                                </button>
-                                <button className="sm ghost" onClick={() => setConfirmDelId(null)}>
-                                  لغو
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                className="sm ghost"
-                                disabled={isBusy || ep.status === "running"}
-                                title="حذف قسمت"
-                                onClick={() => setConfirmDelId(ep.id)}
-                              >
-                                <Trash2 size={13} />
-                              </button>
-                            )}
+                            <button
+                              className="sm ghost"
+                              disabled={isBusy || ep.status === "running"}
+                              title="حذف قسمت"
+                              onClick={() => setConfirmDelEp(ep)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -384,6 +362,27 @@ export function EpisodesManager({
           )}
         </div>
       </div>
+
+      {confirmDelEp && (
+        <ConfirmDeleteModal
+          title={confirmDelEp.name}
+          itemLabel="قسمت"
+          extraWarning={deleteFiles ? "پوشه و تصاویر این قسمت روی دیسک نیز حذف می‌شوند." : undefined}
+          steps={2}
+          busy={busyId === confirmDelEp.id}
+          onCancel={() => setConfirmDelEp(null)}
+          onConfirm={() =>
+            runAction(confirmDelEp.id, async () => {
+              const target = confirmDelEp;
+              await api.delEpisode(target.id, deleteFiles);
+              setConfirmDelEp(null);
+              onDeleted(target.id);
+              onRefresh();
+              onNotify(deleteFiles ? "قسمت و پوشه فایل‌ها حذف شدند." : "قسمت از فهرست حذف شد.");
+            })
+          }
+        />
+      )}
     </div>
   );
 }

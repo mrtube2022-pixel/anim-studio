@@ -47,19 +47,23 @@ import {
 } from "../api";
 import { readAudioFileDuration } from "../audioMeta";
 import { textRange } from "../textRange";
+import { EpisodeCharactersPanel } from "./EpisodeCharactersPanel";
 import { VideoProviderLogo, VideoSiteLogo } from "./ProviderIcons";
 import type { SettingsTab } from "./SettingsModal";
 
 interface Props {
   episode: Episode;
   project?: Project | null;
+  projectRefs?: { slot: number; url: string }[];
   queue: QueueStatus | null;
   countdown: string | null;
   imagesPerPlan?: number;
   settings?: Settings | null;
   accounts?: Account[];
   freeStageTesting?: boolean;
+  activeStage?: 3 | 4 | 5;
   focusStage?: 3 | 4 | 5 | null;
+  onChangeStage?: (stage: 1 | 2 | 3 | 4 | 5) => void;
   onSettingsChange?: (s: Settings) => void;
   onOpenSettings?: (tab: SettingsTab) => void;
   onEpisodeChange: (ep: Episode) => void;
@@ -114,8 +118,14 @@ function ImageCard({
       const next = img.review === review && comment === (img.comment || "") ? "pending" : review;
       await api.reviewImage(img.id, next, comment);
       onRefresh();
-      if (comment.trim() && next !== "pending") {
-        onNotify(next === "approved" ? "تایید شد و به فهرست بایدها اضافه گردید." : "رد شد و به فهرست نبایدها اضافه گردید.");
+      if (next === "approved") {
+        onNotify(
+          comment.trim()
+            ? "تصویر تایید شد و به قوانین و حافظه یادگیری ایجنت (LLM و MCP) اضافه گردید ✓"
+            : "تصویر تایید شد و به حافظه یادگیری ایجنت (LLM و MCP) اضافه گردید ✓"
+        );
+      } else if (comment.trim() && next === "rejected") {
+        onNotify("رد شد و به فهرست نبایدها و حافظه ایجنت اضافه گردید.");
       }
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
@@ -228,20 +238,66 @@ function ImageCard({
 export function Gallery({
   episode,
   project,
+  projectRefs = [],
   queue,
   countdown,
   imagesPerPlan,
   settings,
   freeStageTesting,
+  activeStage,
   focusStage,
+  onChangeStage,
   onSettingsChange,
   onOpenSettings,
   onEpisodeChange,
   onRefresh,
   onNotify,
 }: Props) {
+  const currentStage: 3 | 4 | 5 = activeStage ?? (focusStage === 4 || focusStage === 5 ? focusStage : 3);
   const [zoom, setZoom] = useState<{ url: string; caption: string } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+
+  // Per-plan inline edit state (works safely on completed episodes without deleting images)
+  const [editingPlanId, setEditingPlanId] = useState<number | null>(null);
+  const [editPlanNarration, setEditPlanNarration] = useState("");
+  const [editPlanFrame, setEditPlanFrame] = useState("");
+  const [editPlanPromptEn, setEditPlanPromptEn] = useState("");
+  const [editPlanMood, setEditPlanMood] = useState("");
+  const [savingPlanId, setSavingPlanId] = useState<number | null>(null);
+
+  function startEditPlan(p: Plan) {
+    if (!p.id) return;
+    setEditingPlanId(p.id);
+    setEditPlanNarration(p.narration || "");
+    setEditPlanFrame(p.frame_text || "");
+    setEditPlanPromptEn(p.prompt_en || "");
+    setEditPlanMood(p.mood || "");
+  }
+
+  async function saveEditPlan(p: Plan, regenerate = false) {
+    if (!p.id) return;
+    setSavingPlanId(p.id);
+    try {
+      const updated = await api.updatePlan(p.id, {
+        narration: editPlanNarration,
+        frame_text: editPlanFrame,
+        prompt_en: editPlanPromptEn,
+        mood: editPlanMood,
+        regenerate,
+      });
+      onEpisodeChange(updated);
+      setEditingPlanId(null);
+      onNotify(
+        regenerate
+          ? `پلان ${String(p.number).padStart(2, "0")} ویرایش و در صف تولید مجدد قرار گرفت.`
+          : `تغییرات پلان ${String(p.number).padStart(2, "0")} بدون حذف تصاویر ذخیره شد.`
+      );
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setSavingPlanId(null);
+    }
+  }
 
   const projWidth = project?.width || 1920;
   const projHeight = project?.height || 1080;
@@ -290,13 +346,10 @@ export function Gallery({
   const stage5Ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (focusStage === 4) {
-      stage4Ref.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    } else if (focusStage === 5) {
+    if (currentStage === 5) {
       setStage5Open(true);
-      setTimeout(() => stage5Ref.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
     }
-  }, [focusStage]);
+  }, [currentStage]);
 
   useEffect(() => {
     let active = true;
@@ -779,48 +832,68 @@ export function Gallery({
           </div>
 
           <div className="row">
-            <button className="sm" disabled={actionBusy} onClick={handleEditDecoupage}>
-              <Edit3 size={14} /> ویرایش دکوپاژ
-            </button>
-
-            {episode.status === "running" && (
+            {currentStage === 3 && (
               <>
-                <button className="sm" onClick={togglePause}>
-                  {queue?.state === "paused" ? (
-                    <>
-                      <Play size={14} /> ادامه صف
-                    </>
-                  ) : (
-                    <>
-                      <Pause size={14} /> توقف موقت
-                    </>
-                  )}
+                <button className="sm" disabled={actionBusy} onClick={handleEditDecoupage}>
+                  <Edit3 size={14} /> ویرایش دکوپاژ
                 </button>
-                <button className="sm" disabled={actionBusy} onClick={handleStopEpisode}>
-                  <Square size={13} /> توقف تولید
-                </button>
+
+                {episode.status === "running" && (
+                  <>
+                    <button className="sm" onClick={togglePause}>
+                      {queue?.state === "paused" ? (
+                        <>
+                          <Play size={14} /> ادامه صف
+                        </>
+                      ) : (
+                        <>
+                          <Pause size={14} /> توقف موقت
+                        </>
+                      )}
+                    </button>
+                    <button className="sm" disabled={actionBusy} onClick={handleStopEpisode}>
+                      <Square size={13} /> توقف تولید
+                    </button>
+                  </>
+                )}
+
+                {(episode.status === "stopped" || (freeStageTesting && episode.status === "draft")) && (
+                  <button className="sm primary" disabled={actionBusy} onClick={handleResumeEpisode}>
+                    <Play size={14} /> {episode.status === "draft" ? "شروع ساخت تصاویر" : "ادامه تولید"}
+                  </button>
+                )}
+
+                {failedCount > 0 && (
+                  <button className="sm" onClick={handleRetryFailed}>
+                    <RotateCcw size={14} /> تلاش مجدد ناموفق‌ها ({failedCount})
+                  </button>
+                )}
+
+                <a className="btn-link sm" href={api.decoupageTxtUrl(episode.id)} download>
+                  <Download size={14} /> دانلود دکوپاژ (.txt)
+                </a>
               </>
             )}
-
-            {(episode.status === "stopped" || (freeStageTesting && episode.status === "draft")) && (
-              <button className="sm primary" disabled={actionBusy} onClick={handleResumeEpisode}>
-                <Play size={14} /> {episode.status === "draft" ? "شروع ساخت تصاویر" : "ادامه تولید"}
-              </button>
-            )}
-
-            {failedCount > 0 && (
-              <button className="sm" onClick={handleRetryFailed}>
-                <RotateCcw size={14} /> تلاش مجدد ناموفق‌ها ({failedCount})
-              </button>
-            )}
-
-            <a className="btn-link sm" href={api.decoupageTxtUrl(episode.id)} download>
-              <Download size={14} /> دانلود دکوپاژ (.txt)
-            </a>
 
             <button className="sm" onClick={handleOpenFolder}>
               <FolderOpen size={14} /> پوشه خروجی
             </button>
+
+            {currentStage === 3 && onChangeStage && (
+              <button className="sm primary" onClick={() => onChangeStage(4)}>
+                <Film size={14} /> تایم‌لاین پریمیر ←
+              </button>
+            )}
+            {currentStage === 4 && onChangeStage && (
+              <button className="sm" onClick={() => onChangeStage(5)}>
+                <Clapperboard size={14} /> مرحله ۵: ویدیو ←
+              </button>
+            )}
+            {currentStage === 5 && onChangeStage && (
+              <button className="sm" onClick={() => onChangeStage(4)}>
+                <Film size={14} /> بازگشت به پریمیر
+              </button>
+            )}
           </div>
         </div>
 
@@ -853,18 +926,23 @@ export function Gallery({
         )}
       </div>
 
+      {/* Stage 3: Special Episode Characters Panel */}
+      {currentStage === 3 && (
+        <EpisodeCharactersPanel
+          episode={episode}
+          projectRefs={projectRefs}
+          onEpisodeChange={onEpisodeChange}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* Stage 4: Adobe Premiere Pro Auto-Timeline Card */}
+      {currentStage === 4 && (
       <div ref={stage4Ref} className="premiere-stage-card">
         <div className="spread" style={{ gap: 10 }}>
           <div className="row" style={{ gap: 8 }}>
             <span className="pill premiere-pill" style={{ fontWeight: 700 }}>
               <Film size={13} /> مرحله ۴ — چیدمان در Adobe Premiere Pro
-            </span>
-            <span className="muted" style={{ fontSize: 12.5 }}>
-              ترک V1: تصویر تاییدشده (یا اول) هر پلان به ترتیب · ترک V2+: گزینه‌های جایگزین · ابعاد{" "}
-              <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
-                {projWidth}×{projHeight}
-              </span>
             </span>
           </div>
 
@@ -1044,8 +1122,48 @@ export function Gallery({
           </div>
         </div>
       </div>
+      )}
+
+      {/* Stage 4: Compact Timeline Preview Strip */}
+      {currentStage === 4 && (
+        <div className="card" style={{ padding: 16 }}>
+          <div className="spread" style={{ marginBottom: 12 }}>
+            <strong style={{ fontSize: 14 }}>پیش‌نمایش پلان‌های آماده ریل ({episode.plans.length} پلان)</strong>
+            <span className="pill" dir="ltr" style={{ unicodeBidi: "isolate" }}>
+              {projWidth}×{projHeight} · {premFps} fps
+            </span>
+          </div>
+          <div className="premiere-preview-strip">
+            {episode.plans.map((p) => {
+              const thumb = getBestRefImage(p);
+              const dur =
+                premTimingMode === "decoupage" && p.start_sec != null && p.end_sec != null && p.end_sec > p.start_sec
+                  ? Math.max(1.5, Number((p.end_sec - p.start_sec).toFixed(1)))
+                  : premDefaultSec;
+              const hasVid = (p.videos || []).some((v) => v.status === "done");
+              return (
+                <div key={p.id || p.number} className="premiere-thumb-item">
+                  <div className="premiere-thumb-img" style={{ aspectRatio: aspectStyle }}>
+                    {thumb?.url ? (
+                      <img src={thumb.url} alt={`پلان ${p.number}`} loading="lazy" />
+                    ) : (
+                      <span className="muted" style={{ fontSize: 11 }}>بدون تصویر</span>
+                    )}
+                    {hasVid && <span className="premiere-thumb-vid-badge"><Video size={10} /></span>}
+                  </div>
+                  <div className="spread" style={{ fontSize: 11.5, padding: "4px 6px" }}>
+                    <strong>#{String(p.number).padStart(2, "0")}</strong>
+                    <span className="muted">{dur}ث</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Stage 5 (Optional): AI Video Generation & Reel Integration */}
+      {currentStage === 5 && (
       <div ref={stage5Ref} className="video-stage-card">
         <div className="spread" style={{ gap: 10 }}>
           <div className="row" style={{ gap: 8 }}>
@@ -1057,13 +1175,9 @@ export function Gallery({
             <span className="pill video-pill" style={{ fontWeight: 700 }}>
               <Clapperboard size={13} /> مرحله ۵ (اختیاری) — تولید ویدیو و افزودن به ریل
             </span>
-            {doneVideosCount > 0 ? (
+            {doneVideosCount > 0 && (
               <span className="pill ok" style={{ fontSize: 12 }}>
                 {doneVideosCount} ویدیو در {plansWithVideoCount} پلان ذخیره شد
-              </span>
-            ) : (
-              <span className="muted" style={{ fontSize: 12.5 }}>
-                ساخت کلیپ از روی تصاویر با Video API یا سایت‌های مرورگر (Flow / Seedance / سایت دلخواه)
               </span>
             )}
           </div>
@@ -1190,14 +1304,12 @@ export function Gallery({
           </div>
         )}
       </div>
+      )}
 
-      {episode.plans.map((p) => {
+      {currentStage === 3 && episode.plans.map((p) => {
         const range = textRange(p.narration);
-        const bestRefImg = getBestRefImage(p);
-        const planVideos = p.videos || [];
-        const planPromptVal = getPlanPromptText(p);
-        const isGeneratingVideo = Boolean(p.id && generatingPlanId === p.id);
-        const isUploadingVideo = Boolean(p.id && uploadingVideoPlanId === p.id);
+        const isEditingThis = Boolean(p.id && editingPlanId === p.id);
+        const isSavingThis = Boolean(p.id && savingPlanId === p.id);
 
         return (
           <div key={p.id || p.number} className="plan-section">
@@ -1210,13 +1322,75 @@ export function Gallery({
                   </span>
                 )}
                 {p.mood && <span className="pill">{p.mood}</span>}
-                {planVideos.some((v) => v.status === "done") && (
-                  <span className="pill ok">
-                    <Video size={11} /> {planVideos.filter((v) => v.status === "done").length} ویدیو
-                  </span>
-                )}
               </div>
+              {p.id && (
+                <button
+                  type="button"
+                  className="sm ghost"
+                  onClick={() => (isEditingThis ? setEditingPlanId(null) : startEditPlan(p))}
+                  title="ویرایش متن و پرامپت این پلان بدون حذف سایر پلان‌ها"
+                >
+                  {isEditingThis ? <X size={13} /> : <Edit3 size={13} />}
+                  {isEditingThis ? "انصراف" : "ویرایش پلان"}
+                </button>
+              )}
             </div>
+
+            {isEditingThis && (
+              <div className="inline-plan-editor">
+                <div className="grid-2" style={{ gap: 10 }}>
+                  <div className="field">
+                    <label>دکوپاژ / نریشن</label>
+                    <textarea
+                      rows={2}
+                      value={editPlanNarration}
+                      onChange={(e) => setEditPlanNarration(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>پرامپت فارسی</label>
+                    <textarea
+                      rows={2}
+                      value={editPlanFrame}
+                      onChange={(e) => setEditPlanFrame(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="grid-2" style={{ gap: 10, marginTop: 8 }}>
+                  <div className="field">
+                    <label>پرامپت انگلیسی</label>
+                    <textarea
+                      dir="ltr"
+                      className="en-prompt-box"
+                      rows={2}
+                      value={editPlanPromptEn}
+                      onChange={(e) => setEditPlanPromptEn(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>مود / حس (اختیاری)</label>
+                    <input
+                      type="text"
+                      value={editPlanMood}
+                      onChange={(e) => setEditPlanMood(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 8, marginTop: 10, justifyContent: "flex-end" }}>
+                  <button type="button" className="sm" disabled={isSavingThis} onClick={() => setEditingPlanId(null)}>
+                    انصراف
+                  </button>
+                  <button type="button" className="sm" disabled={isSavingThis} onClick={() => saveEditPlan(p, false)}>
+                    {isSavingThis ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+                    ذخیره متن
+                  </button>
+                  <button type="button" className="sm primary" disabled={isSavingThis} onClick={() => saveEditPlan(p, true)}>
+                    {isSavingThis ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                    ذخیره و تولید مجدد تصاویر
+                  </button>
+                </div>
+              </div>
+            )}
 
             {p.narration && (
               <div className="narration-box">
@@ -1270,6 +1444,41 @@ export function Gallery({
                 </label>
               </div>
             )}
+          </div>
+        );
+      })}
+
+      {/* Stage 5: Dedicated Per-Plan Video Cards */}
+      {currentStage === 5 && episode.plans.map((p) => {
+        const bestRefImg = getBestRefImage(p);
+        const planVideos = p.videos || [];
+        const planPromptVal = getPlanPromptText(p);
+        const isGeneratingVideo = Boolean(p.id && generatingPlanId === p.id);
+        const isUploadingVideo = Boolean(p.id && uploadingVideoPlanId === p.id);
+
+        return (
+          <div key={`v-${p.id || p.number}`} className="plan-section">
+            <div className="plan-header">
+              <div className="row" style={{ gap: 8 }}>
+                <strong>پلان {String(p.number).padStart(2, "0")}</strong>
+                {planVideos.some((v) => v.status === "done") && (
+                  <span className="pill ok">
+                    <Video size={11} /> {planVideos.filter((v) => v.status === "done").length} ویدیو
+                  </span>
+                )}
+                {p.frame_text && (
+                  <span className="muted" style={{ fontSize: 12.5 }}>{p.frame_text.slice(0, 90)}</span>
+                )}
+              </div>
+              {bestRefImg?.url && (
+                <img
+                  src={bestRefImg.url}
+                  alt={`مرجع پلان ${p.number}`}
+                  style={{ width: 64, aspectRatio: aspectStyle, objectFit: "cover", borderRadius: 6, border: "1px solid var(--border)", cursor: "zoom-in" }}
+                  onClick={() => setZoom({ url: bestRefImg.url!, caption: `تصویر مرجع پلان ${p.number}` })}
+                />
+              )}
+            </div>
 
             {/* Stage 5: Saved Plan Videos */}
             {planVideos.length > 0 && (

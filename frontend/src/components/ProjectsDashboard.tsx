@@ -348,12 +348,12 @@ export function ProjectsDashboard({
                 <div className="poster-bottom">
                   <div className="poster-title">{p.name}</div>
                   <div className="poster-meta">
-                    <div className="row" style={{ gap: 6 }}>
+                    <div className="poster-chips">
                       <span className="poster-chip">
-                        <Layers size={12} /> {p.episode_count} قسمت{p.done_count > 0 ? ` · ${p.done_count} تکمیل` : ""}
+                        <Layers size={11.5} /> {p.episode_count} قسمت{p.done_count > 0 ? ` · ${p.done_count} تکمیل` : ""}
                       </span>
                       <span className="poster-chip" dir="ltr">
-                        <ProviderMark provider={effProv} size={13} />
+                        <ProviderMark provider={effProv} size={12.5} />
                       </span>
                       <span
                         className="poster-chip"
@@ -361,7 +361,7 @@ export function ProjectsDashboard({
                         style={{ unicodeBidi: "isolate" }}
                         title={`ابعاد خروجی: \u2066${p.width || 1920}×${p.height || 1080}\u2069`}
                       >
-                        <AspectRatioIcon aspectRatio={p.aspect_ratio || "16:9"} width={p.width} height={p.height} size={13} />
+                        <AspectRatioIcon aspectRatio={p.aspect_ratio || "16:9"} width={p.width} height={p.height} size={12.5} />
                         <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
                           {p.aspect_ratio === "custom" ? `${p.width || 1920}×${p.height || 1080}` : p.aspect_ratio || "16:9"}
                         </span>

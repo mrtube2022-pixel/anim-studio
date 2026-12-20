@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, AlertTriangle, CheckCircle2, ExternalLink, Play, RefreshCw, Trash2, X, ZoomIn } from "lucide-react";
-import { api, DebugScreenshot, HealthInfo, QueueStatus } from "../api";
+import { Account, api, DebugScreenshot, HealthInfo, QueueStatus } from "../api";
+import { GeminiIcon, OpenAIIcon } from "./ProviderIcons";
 
 interface Props {
   queue: QueueStatus | null;
@@ -11,6 +12,7 @@ interface Props {
 
 export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [accounts, setAccounts] = useState<Account[]>([]);
   const [shots, setShots] = useState<DebugScreenshot[]>([]);
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [zoomUrl, setZoomUrl] = useState<string | null>(null);
@@ -19,9 +21,10 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const [h, s] = await Promise.all([api.getHealth(), api.listDebugScreenshots()]);
+      const [h, s, ac] = await Promise.all([api.getHealth(), api.listDebugScreenshots(), api.getAccounts()]);
       setHealth(h);
       setShots(s.screenshots || []);
+      setAccounts(ac.accounts || []);
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -154,6 +157,48 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
               </div>
             </div>
           )}
+
+          {accounts.length > 0 && (() => {
+            const totalAll = accounts.reduce((s, a) => s + (a.images_done ?? 0), 0);
+            const sessAll = accounts.reduce((s, a) => s + (a.session_images ?? 0), 0);
+            const maxVal = Math.max(1, ...accounts.map((a) => a.images_done ?? 0));
+            const sorted = [...accounts].sort((a, b) => (b.images_done ?? 0) - (a.images_done ?? 0));
+            return (
+              <div className="acct-report-card" style={{ marginBottom: 18 }}>
+                <div className="spread" style={{ gap: 8, marginBottom: 10 }}>
+                  <strong style={{ fontSize: 13.5 }}>گزارش تولید تصویر هر اکانت</strong>
+                  <div className="row" style={{ gap: 6 }}>
+                    <span className="pill" style={{ fontSize: 11.5 }}>این دوره: {sessAll}</span>
+                    <span className="pill ok" style={{ fontSize: 11.5, fontWeight: 700 }}>مجموع کل: {totalAll}</span>
+                  </div>
+                </div>
+                <div className="acct-report-bars">
+                  {sorted.map((a) => {
+                    const done = a.images_done ?? 0;
+                    const sess = a.session_images ?? 0;
+                    const pct = totalAll > 0 ? Math.max(done > 0 ? 4 : 0, Math.round((done / maxVal) * 100)) : 0;
+                    const share = totalAll > 0 ? Math.round((done / totalAll) * 100) : 0;
+                    return (
+                      <div key={a.id} className="acct-report-row">
+                        <div className="acct-report-label" title={a.email || a.name}>
+                          {a.kind === "gemini" ? <GeminiIcon size={13} /> : <OpenAIIcon size={13} />}
+                          <span>{a.name}</span>
+                        </div>
+                        <div className="acct-report-track">
+                          <div className="acct-report-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="acct-report-nums">
+                          <span className="muted" style={{ fontSize: 11.5 }}>{sess} دوره</span>
+                          <span className="acct-report-total">{done}</span>
+                          <span className="muted" style={{ fontSize: 11, minWidth: 30, textAlign: "left" }} dir="ltr">{share}%</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="spread" style={{ marginBottom: 8 }}>
             <strong>لاگ زنده صف ({logs.length})</strong>
