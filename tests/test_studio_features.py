@@ -268,6 +268,96 @@ class NewStudioFeaturesTests(unittest.TestCase):
             self.assertEqual(mock_direct_send.await_count, 1)
             self.assertTrue(any("بازگشت خودکار به آپلود مستقیم" in m for m in logs))
 
+    def test_regular_chat_ref_upload_once_and_at_mention_reuse(self):
+        client = TestClient(app_mod.app)
+        p = client.post("/api/projects", json={"name": "داستان شب"}).json()
+        pid = p["id"]
+        client.put(f"/api/projects/{pid}", json={"english_slug": "night_story"})
+        r1 = client.post(
+            f"/api/assets/ref/1?project_id={pid}",
+            files={"file": ("hero.png", _png_bytes(64, 64, (15, 30, 45)), "image/png")},
+        )
+        self.assertEqual(r1.status_code, 200)
+
+        aid = db.ex("INSERT INTO accounts(kind,name,enabled,status,logged_in) VALUES('web','ChatAcct',1,'ok',1)")
+        acct = db.one("SELECT * FROM accounts WHERE id=?", (aid,))
+        logs: list[str] = []
+        prov = WebProvider(acct, {
+            "web_use_chatgpt_projects": False,
+            "web_reuse_refs_in_chat": True,
+            "project_id": pid,
+            "project_name": "داستان شب",
+            "english_slug": "night_story",
+            "crop_16_9": True,
+            "_log_fn": logs.append,
+        })
+
+        fake_page = MagicMock()
+        fake_page.locator.return_value.count = AsyncMock(return_value=0)
+        fake_page.wait_for_timeout = AsyncMock()
+        valid_png = _png_bytes(160, 90)
+        import itertools
+        fake_clock = itertools.count(100, 5)
+
+        with patch.object(prov, "_new_chat", new=AsyncMock(return_value=fake_page)) as mock_new_chat, \
+             patch.object(prov, "_safe_close_page", new=AsyncMock()), \
+             patch.object(prov, "_check_blockers", new=AsyncMock()), \
+             patch.object(prov, "_open_or_create_chatgpt_project", new=AsyncMock()) as mock_open_proj, \
+             patch.object(prov, "_send_with_mentions", new=AsyncMock()) as mock_mentions, \
+             patch.object(prov, "_send", new=AsyncMock()) as mock_direct_send, \
+             patch.object(prov, "_find_generated_image", new=AsyncMock(return_value={"src": "blob:img1", "width": 160, "height": 90})), \
+             patch.object(prov, "_fetch", new=AsyncMock(return_value=valid_png)), \
+             patch("backend.providers.web_provider.time.time", side_effect=lambda: next(fake_clock)):
+            # 1) First image: uploads English-named staged refs in regular chat, no Project creation, no @ yet
+            asyncio.run(prov.generate_image("scene 1", skill_loader.get_refs(pid), self._root / "rc1.png"))
+            self.assertEqual(mock_new_chat.await_count, 1)
+            self.assertEqual(mock_open_proj.await_count, 0)
+            self.assertEqual(mock_direct_send.await_count, 1)
+            self.assertEqual(mock_mentions.await_count, 0)
+            uploaded = mock_direct_send.call_args.args[2]
+            self.assertTrue(uploaded[0].endswith("night_story.png"))
+            row1 = db.one("SELECT * FROM chatgpt_project_sync WHERE account_id=? AND project_id=?", (aid, pid))
+            self.assertIsNotNone(row1)
+            self.assertEqual(row1["supported"], 1)
+            self.assertTrue(bool(row1["refs_hash"]))
+
+            # 2) Second image with unchanged refs: fresh chat + @ mentions without re-uploading
+            asyncio.run(prov.generate_image("scene 2", skill_loader.get_refs(pid), self._root / "rc2.png"))
+            self.assertEqual(mock_new_chat.await_count, 2)
+            self.assertEqual(mock_open_proj.await_count, 0)
+            self.assertEqual(mock_direct_send.await_count, 1)
+            self.assertEqual(mock_mentions.await_count, 1)
+            self.assertEqual(mock_mentions.call_args.args[2], ["night_story.png"])
+            self.assertTrue(any("چت معمولی بدون آپلود مجدد" in m for m in logs))
+
+            # 3) Third image after ref change: hash changes -> uploads once and resets supported=1
+            client.post(
+                f"/api/assets/ref/1?project_id={pid}",
+                files={"file": ("hero_v2.png", _png_bytes(64, 64, (200, 30, 30)), "image/png")},
+            )
+            asyncio.run(prov.generate_image("scene 3", skill_loader.get_refs(pid), self._root / "rc3.png"))
+            self.assertEqual(mock_new_chat.await_count, 3)
+            self.assertEqual(mock_direct_send.await_count, 2)
+            self.assertEqual(mock_mentions.await_count, 1)
+            row3 = db.one("SELECT * FROM chatgpt_project_sync WHERE account_id=? AND project_id=?", (aid, pid))
+            self.assertEqual(row3["supported"], 1)
+            self.assertNotEqual(row3["refs_hash"], row1["refs_hash"])
+
+            # 4) Fourth image: @ mentions fail -> falls back to direct _send, logs, marks supported=0 with timestamp
+            mock_mentions.side_effect = _ProjectMentionFallback("menu empty")
+            asyncio.run(prov.generate_image("scene 4", skill_loader.get_refs(pid), self._root / "rc4.png"))
+            self.assertEqual(mock_mentions.await_count, 2)
+            self.assertEqual(mock_direct_send.await_count, 3)
+            self.assertTrue(any("فراخوانی @ در چت معمولی" in m and "بازگشت خودکار" in m for m in logs))
+            row4 = db.one("SELECT * FROM chatgpt_project_sync WHERE account_id=? AND project_id=?", (aid, pid))
+            self.assertEqual(row4["supported"], 0)
+            self.assertTrue(bool(row4["last_synced_at"]))
+
+            # 5) Fifth image immediately after fallback: cooldown skips @ and uploads directly
+            asyncio.run(prov.generate_image("scene 5", skill_loader.get_refs(pid), self._root / "rc5.png"))
+            self.assertEqual(mock_mentions.await_count, 2)  # skipped due to cooldown
+            self.assertEqual(mock_direct_send.await_count, 4)
+
     def test_mention_menu_item_selection(self):
         from backend.providers.web_provider import pick_mention_index as pick
 

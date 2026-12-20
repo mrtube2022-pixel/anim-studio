@@ -1167,7 +1167,14 @@ class WebProvider(ChatGPTProvider):
         project_id = self.settings.get("project_id")
         project_name = (self.settings.get("project_name") or "").strip()
         english_slug = (self.settings.get("english_slug") or "").strip()
-        use_projects = bool(self.settings.get("web_use_chatgpt_projects", True)) and bool(project_id) and bool(ref_paths)
+        want_projects = bool(self.settings.get("web_use_chatgpt_projects", True))
+        use_projects = want_projects and bool(project_id) and bool(ref_paths)
+        use_chat_mentions = (
+            (not want_projects)
+            and bool(self.settings.get("web_reuse_refs_in_chat", True))
+            and bool(project_id)
+            and bool(ref_paths)
+        )
         if use_projects and self._project_recently_failed(int(project_id)):
             use_projects = False  # skip a flow that just failed; retry after the cooldown
 
@@ -1210,6 +1217,70 @@ class WebProvider(ChatGPTProvider):
                                 pass
                             await self._safe_close_page(page)
                             page = await self._new_chat(temporary=False)
+                elif use_chat_mentions:
+                    staged_paths, filenames, refs_hash = skill_loader.prepare_named_refs(
+                        int(project_id), ref_paths=ref_paths, english_slug=english_slug
+                    )
+                    if staged_paths and filenames:
+                        aid = int(self.account["id"])
+                        pid = int(project_id)
+                        sync_row = _db.one(
+                            "SELECT * FROM chatgpt_project_sync WHERE account_id=? AND project_id=?",
+                            (aid, pid),
+                        )
+                        saved_hash = (sync_row or {}).get("refs_hash") or ""
+                        if saved_hash == refs_hash and refs_hash:
+                            if not self._project_recently_failed(pid):
+                                try:
+                                    await self._send_with_mentions(page, full_prompt, filenames)
+                                    sent_via_project = True
+                                    self._log_project_note(
+                                        f"استفاده مجدد از رفرنس‌ها در چت معمولی بدون آپلود مجدد ({', '.join(filenames)})"
+                                    )
+                                except (AuthError, BotCheckError, RateLimitError):
+                                    raise
+                                except Exception as mention_err:
+                                    reason = str(mention_err)[:260]
+                                    self._log_project_note(
+                                        f"فراخوانی @ در چت معمولی اکانت «{self.account['name']}» ممکن نشد ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
+                                    )
+                                    try:
+                                        _db.ex(
+                                            "UPDATE chatgpt_project_sync SET supported=0, last_error=?, last_synced_at=? "
+                                            "WHERE account_id=? AND project_id=?",
+                                            (reason, _db.now(), aid, pid),
+                                        )
+                                    except Exception:
+                                        pass
+                                    await self._safe_close_page(page)
+                                    page = await self._new_chat(temporary=False)
+                        else:
+                            await self._send(page, full_prompt, [str(p) for p in staged_paths])
+                            try:
+                                _db.ex(
+                                    "INSERT INTO chatgpt_project_sync("
+                                    "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error"
+                                    ") VALUES(?,?,'',?,?,?,1,?,NULL) "
+                                    "ON CONFLICT(account_id, project_id) DO UPDATE SET "
+                                    "chatgpt_project_name=excluded.chatgpt_project_name, "
+                                    "refs_hash=excluded.refs_hash, "
+                                    "ref_filenames=excluded.ref_filenames, "
+                                    "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL",
+                                    (
+                                        aid,
+                                        pid,
+                                        project_name or english_slug or f"Project {pid}",
+                                        refs_hash,
+                                        json.dumps(filenames, ensure_ascii=False),
+                                        _db.now(),
+                                    ),
+                                )
+                            except Exception:
+                                pass
+                            self._log_project_note(
+                                f"رفرنس‌های پروژه با نام انگلیسی ({', '.join(filenames)}) در چت معمولی اکانت «{self.account['name']}» آپلود شد؛ تصاویر بعدی با @ فراخوانی می‌شوند."
+                            )
+                            sent_via_project = True
 
                 if not sent_via_project:
                     upload_list = [str(p) for p in staged_paths] if staged_paths else ref_paths

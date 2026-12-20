@@ -4,9 +4,14 @@
 
 ## وضعیت فعلی (2026-12-20)
 - **مخزن گیتهاب (خصوصی):** `https://github.com/mrtube2022-pixel/anim-studio` (شاخه `main`)
-- **وضعیت تست‌ها و بیلد:** ۴۹ از ۴۹ تست بک‌اند پاس (`unittest discover -s tests -v`).
+- **وضعیت تست‌ها و بیلد:** ۵۰ از ۵۰ تست بک‌اند پاس (`unittest discover -s tests -v`).
+- **تغییر جدید (2026-12-20) — پشتیبانی از فراخوانی رفرنس‌ها با `@` در چت معمولی (بدون ساخت Project):**
+  - در `backend/config.py`: افزودن تنظیم پیش‌فرض `web_reuse_refs_in_chat: True`.
+  - در `backend/providers/web_provider.py` (`generate_image`): وقتی `web_use_chatgpt_projects=False` و `web_reuse_refs_in_chat=True` باشد، برای اولین تصویر فایل‌های رفرنس با نام انگلیسی در یک چت جدید معمولی آپلود و هش `SHA-256` آن در `chatgpt_project_sync` ذخیره می‌شود؛ در تصاویر بعدی (هرکدام در چت کاملاً جدید و مستقل) ابتدا با `@` از حافظه ChatGPT فراخوانی می‌شوند و در صورت نبود گزینه در منوی `@`، به‌طور خودکار به آپلود مستقیم برمی‌گردد و با cooldown ده دقیقه‌ای از تکرار خطا جلوگیری می‌کند.
+  - در `tests/test_studio_features.py`: افزودن تست `test_regular_chat_ref_upload_once_and_at_mention_reuse` (پوشش ۵ سناریو: آپلود اول، استفاده مجدد با `@`، تغییر رفرنس، fallback و cooldown).
+  - گام بعدی: تست عملی روی اکانت وب ChatGPT واقعی (با `web_use_chatgpt_projects=False`).
+- **تغییر قبلی (2026-12-20) — بهینه‌سازی انتخاب فایل‌های رفرنس از منوی `@` در ChatGPT Projects:**
   - جداسازی منطق انتخاب گزینه منوی `@` در تابع خالص `pick_mention_index` (`web_provider.py`) + تست `test_mention_menu_item_selection`.
-- **تغییر جدید (2026-12-20) — بهینه‌سازی انتخاب فایل‌های رفرنس از منوی `@` در ChatGPT Projects:**
   - در `backend/providers/web_provider.py` (`_send_with_mentions`): اضافه کردن بررسی `is_visible()` برای گزینه‌های منوی `@` تا المان‌های مخفی باعث خطا یا تایم‌اوت نشوند، افزایش دامنه بررسی از ۱۰ به ۱۵ آیتم، و اولویت‌بندی سه‌مرحله‌ای تطبیق (`exact filename` → `exact stem token` → `substring`) برای جلوگیری از انتخاب اشتباه در نام‌های مشابه.
   - گام بعدی: تست عملی روی یک اکانت واقعی وب ChatGPT هنگام اجرای پروژه.
 - **تغییر قبلی (2026-12-19) — اصلاح راه‌اندازی خودکار سرویس پس‌زمینه CEP پریمیر (v1.2.0):**
