@@ -327,6 +327,8 @@ export interface Episode extends EpisodeSummary {
   audio_path?: string | null;
   audio_name?: string | null;
   audio_url?: string | null;
+  audio_align_status?: "" | "running" | "done" | "error";
+  audio_align_error?: string;
   smart_analysis?: string;
   visual_bible?: string;
   premiere_xml_exists?: boolean;
@@ -677,6 +679,8 @@ export const api = {
   },
   deleteEpisodeAudio: (eid: number) =>
     req<Episode>(`/api/episodes/${eid}/audio`, { method: "DELETE" }),
+  alignEpisodeAudio: (eid: number) =>
+    req<Episode>(`/api/episodes/${eid}/align_audio`, { method: "POST" }),
   premiereXmlUrl: (
     eid: number,
     fps?: number,

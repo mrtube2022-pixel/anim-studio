@@ -418,13 +418,16 @@ export function Gallery({
     if (settings?.premiere_version) setPremVersion(settings.premiere_version);
     if (settings?.premiere_fps) setPremFps(settings.premiere_fps);
     if (settings?.premiere_default_sec) setPremDefaultSec(settings.premiere_default_sec);
-    if (settings?.premiere_timing_mode === "fixed" || settings?.premiere_timing_mode === "decoupage") {
+    if (episode.audio_align_status === "done") {
+      setPremTimingMode("decoupage");
+    } else if (settings?.premiere_timing_mode === "fixed" || settings?.premiere_timing_mode === "decoupage") {
       setPremTimingMode(settings.premiere_timing_mode);
     }
     if (settings?.video_active_site_id) {
       setSelectedSiteId(settings.video_active_site_id);
     }
   }, [
+    episode.audio_align_status,
     settings?.premiere_version,
     settings?.premiere_fps,
     settings?.premiere_default_sec,
@@ -1079,19 +1082,45 @@ export function Gallery({
             </div>
 
             {episode.audio_name ? (
-              <span className="pill ok" style={{ gap: 5 }}>
-                <Music size={12} /> {episode.audio_name}
-                <button
-                  type="button"
-                  className="sm ghost"
-                  style={{ minHeight: 18, padding: 0, color: "inherit" }}
-                  disabled={uploadingAudio}
-                  onClick={handleDeleteAudio}
-                  title="حذف فایل صوتی"
-                >
-                  <X size={12} />
-                </button>
-              </span>
+              <div className="row" style={{ gap: 6 }}>
+                <span className="pill ok" style={{ gap: 5 }}>
+                  <Music size={12} /> {episode.audio_name}
+                  <button
+                    type="button"
+                    className="sm ghost"
+                    style={{ minHeight: 18, padding: 0, color: "inherit" }}
+                    disabled={uploadingAudio}
+                    onClick={handleDeleteAudio}
+                    title="حذف فایل صوتی"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+                {episode.audio_align_status === "running" ? (
+                  <span className="pill running" style={{ fontSize: 11.5 }}>
+                    <Loader2 size={11} className="spin" /> هم‌ترازی با صدا...
+                  </span>
+                ) : episode.audio_align_status === "done" ? (
+                  <span className="pill ok" style={{ fontSize: 11.5 }}>زمان‌بندی دقیق ✓</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="sm"
+                    style={{ minHeight: 30, padding: "0 9px", fontSize: 12 }}
+                    onClick={() =>
+                      api
+                        .alignEpisodeAudio(episode.id)
+                        .then((ep) => {
+                          onEpisodeChange(ep);
+                          onNotify("هم‌ترازی دقیق صدا با متن پلان‌ها شروع شد.");
+                        })
+                        .catch((e) => onNotify(e.message, true))
+                    }
+                  >
+                    <RefreshCw size={12} /> هم‌ترازی با صدا
+                  </button>
+                )}
+              </div>
             ) : (
               <label className="btn-link sm" style={{ cursor: uploadingAudio ? "wait" : "pointer" }} title="افزودن فایل صدای نریشن به ترک A1 تایم‌لاین">
                 {uploadingAudio ? <Loader2 size={13} className="spin" /> : <Music size={13} />}

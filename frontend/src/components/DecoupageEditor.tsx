@@ -316,6 +316,16 @@ export function DecoupageEditor({
     }
   }
 
+  async function handleAlignAudio() {
+    try {
+      const updated = await api.alignEpisodeAudio(episode.id);
+      onUpdated(updated);
+      onNotify("هم‌ترازی دقیق صدا با متن پلان‌ها شروع شد (آفلاین — مدل medium).");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    }
+  }
+
   async function handleStartImages() {
     const valid = validPlans();
     if (!valid.length) {
@@ -499,11 +509,34 @@ export function DecoupageEditor({
               {episode.audio_sec ? (
                 <span className="pill ok" style={{ fontSize: 11.5 }}>{episode.audio_sec} ثانیه</span>
               ) : null}
+              {episode.audio_align_status === "running" && (
+                <span className="pill running" style={{ fontSize: 11.5 }}>
+                  <Loader2 size={11} className="spin" /> هم‌ترازی با صدا...
+                </span>
+              )}
+              {episode.audio_align_status === "done" && (
+                <span className="pill ok" style={{ fontSize: 11.5 }}>زمان‌بندی دقیق ✓</span>
+              )}
+              {episode.audio_align_status === "error" && (
+                <span className="pill warn" style={{ fontSize: 11.5 }} title={episode.audio_align_error || ""}>
+                  خطا در هم‌ترازی
+                </span>
+              )}
               <audio className="audio-narration-player" controls preload="metadata" src={episode.audio_url} />
             </>
           )}
         </div>
         <div className="row" style={{ gap: 6 }}>
+          {episode.audio_name && episode.audio_align_status !== "running" && (
+            <button
+              type="button"
+              className="sm"
+              onClick={handleAlignAudio}
+              title="استخراج آفلاین زمان دقیق هر پلان از روی صدا (مدل medium)"
+            >
+              <RefreshCw size={12.5} /> هم‌ترازی با صدا
+            </button>
+          )}
           <label
             className="btn-link sm"
             style={{ cursor: uploadingAudio ? "wait" : "pointer", whiteSpace: "nowrap" }}

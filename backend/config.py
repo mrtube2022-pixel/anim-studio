@@ -12,6 +12,7 @@ FONTS_DIR = ASSETS / "fonts"
 SAMPLES_DIR = ASSETS / "samples"
 SAMPLE_IMAGES_DIR = SAMPLES_DIR / "images"
 DATA_DIR = ROOT / "data"
+WHISPER_MODELS_DIR = DATA_DIR / "whisper_models"
 PROFILES_DIR = ROOT / "profiles"
 DB_PATH = DATA_DIR / "app.db"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -66,6 +67,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "premiere_default_sec": 4.0,  # fallback duration per plan when timing is missing
     "premiere_timing_mode": "fixed",  # fixed | decoupage
     "premiere_auto_open": False,  # auto-launch Premiere when episode finishes generating
+    "audio_align_model": "medium",    # offline faster-whisper Persian model size (one-time download)
+    "audio_align_auto": True,         # automatically align plan timestamps when narration audio is uploaded
     # Stage 5: Optional AI Video Generation & Guided Manual Web Workflow
     "video_api_provider": "gemini",            # gemini | custom_http | mock
     "video_api_key": "",                     # optional dedicated key; falls back to active gemini account if empty
@@ -89,5 +92,5 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "ui_show_history": True,
 }
 
-for d in (ASSETS, REFS_DIR, COVERS_DIR, FONTS_DIR, SAMPLES_DIR, SAMPLE_IMAGES_DIR, DATA_DIR, PROFILES_DIR):
+for d in (ASSETS, REFS_DIR, COVERS_DIR, FONTS_DIR, SAMPLES_DIR, SAMPLE_IMAGES_DIR, DATA_DIR, WHISPER_MODELS_DIR, PROFILES_DIR):
     d.mkdir(parents=True, exist_ok=True)

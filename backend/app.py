@@ -25,7 +25,7 @@ from pydantic import BaseModel
 
 from . import db, imaging, mcp_server, skill_loader
 from .config import COVERS_DIR, DATA_DIR, DB_PATH, FONTS_DIR, FRONTEND_DIST, PLACEHOLDER, PROFILES_DIR, PROMPT_FILE, REFS_DIR, ROOT, SAMPLE_IMAGES_DIR, SAMPLES_DIR
-from .pipeline import decoupage, excel_io, premiere, storage, video_gen
+from .pipeline import audio_align, decoupage, excel_io, premiere, storage, video_gen
 from .pipeline.prompt import add_feedback_rule, build_image_prompt
 from .pipeline.queue import NoAccount, QueuePaused, enqueue_episode, enqueue_regenerate, runner
 from .providers import account_pool as pool
@@ -1453,6 +1453,8 @@ def episode_full(eid: int) -> dict:
     ap = Path(ap_str) if ap_str else None
     ep["audio_name"] = ap.name if (ap and ap.is_file()) else None
     ep["audio_url"] = f"/api/episodes/{eid}/audio?v={int(ap.stat().st_mtime)}" if (ap and ap.is_file()) else None
+    ep["audio_align_status"] = ep.get("audio_align_status") or ""
+    ep["audio_align_error"] = ep.get("audio_align_error") or ""
     ep["smart_analysis"] = ep.get("smart_analysis") or ""
     ep["visual_bible"] = ep.get("visual_bible") or ""
     px = premiere.premiere_xml_path(folder, ep["name"]) if folder else None
@@ -2481,6 +2483,12 @@ async def upload_episode_audio(
             ep_updated = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
             storage.write_decoupage_txt(ep_updated["folder"], ep_updated, plans)
             _sync_excel_files_for_episode(ep_updated, plans)
+    if (
+        db.get_setting("audio_align_auto")
+        and not os.environ.get("DECOUPAGE_TEST_MODE")
+        and db.one("SELECT id FROM plans WHERE episode_id=? LIMIT 1", (eid,))
+    ):
+        _schedule_audio_alignment(eid)
     return episode_full(eid)
 
 
@@ -2498,7 +2506,43 @@ def delete_episode_audio(eid: int):
                 op.unlink(missing_ok=True)
         except Exception:
             pass
-    db.ex("UPDATE episodes SET audio_path=NULL WHERE id=?", (eid,))
+    db.ex("UPDATE episodes SET audio_path=NULL, audio_align_status='', audio_align_error='' WHERE id=?", (eid,))
+    return episode_full(eid)
+
+
+_bg_align_tasks: dict[int, asyncio.Task] = {}
+
+
+def _schedule_audio_alignment(eid: int) -> None:
+    prev = _bg_align_tasks.get(eid)
+    if prev and not prev.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    db.ex("UPDATE episodes SET audio_align_status='running', audio_align_error='' WHERE id=?", (eid,))
+
+    async def _run():
+        try:
+            await asyncio.to_thread(audio_align.align_episode_audio_sync, eid)
+        except Exception:
+            return
+
+    _bg_align_tasks[eid] = loop.create_task(_run())
+
+
+@app.post("/api/episodes/{eid}/align_audio")
+async def align_episode_audio_route(eid: int):
+    ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+    if not ep:
+        err("قسمت یافت نشد", 404)
+    ap_str = (ep.get("audio_path") or "").strip()
+    if not ap_str or not Path(ap_str).is_file():
+        err("ابتدا فایل صوتی نریشن را آپلود کنید.")
+    if not db.one("SELECT id FROM plans WHERE episode_id=? LIMIT 1", (eid,)):
+        err("هیچ پلانی برای هم‌ترازی وجود ندارد.")
+    _schedule_audio_alignment(eid)
     return episode_full(eid)
 
 
@@ -2510,7 +2554,8 @@ def download_premiere_xml(eid: int, fps: int = 0, default_sec: float = 0.0, timi
     s = db.get_settings()
     fps_val = int(fps or s.get("premiere_fps") or 25)
     def_sec = float(default_sec or s.get("premiere_default_sec") or 4.0)
-    t_mode = (timing_mode or s.get("premiere_timing_mode") or "fixed").strip().lower()
+    default_t_mode = "decoupage" if ep.get("audio_align_status") == "done" else str(s.get("premiere_timing_mode") or "fixed")
+    t_mode = (timing_mode or default_t_mode).strip().lower()
     if t_mode not in ("fixed", "decoupage"):
         t_mode = "fixed"
     v_mode = _clean_video_mode(video_mode)
@@ -2574,7 +2619,12 @@ def open_episode_in_premiere(eid: int, body: Optional[PremiereOpenIn] = None):
 
     fps_val = int(s.get("premiere_fps") or 25)
     def_sec = float(s.get("premiere_default_sec") or 4.0)
-    t_mode = str(s.get("premiere_timing_mode") or "fixed")
+    if body and body.timing_mode in ("fixed", "decoupage"):
+        t_mode = body.timing_mode
+    elif ep.get("audio_align_status") == "done":
+        t_mode = "decoupage"
+    else:
+        t_mode = str(s.get("premiere_timing_mode") or "fixed")
     pref_ver = str(s.get("premiere_version") or "auto")
     v_mode = _clean_video_mode(body.video_mode if body else None)
     plans = _load_plans_with_images(eid)
@@ -2616,7 +2666,12 @@ def reveal_episode_premiere_xml(eid: int, body: Optional[PremiereOpenIn] = None)
     s = db.get_settings()
     fps_val = int((body.fps if body and body.fps else s.get("premiere_fps")) or 25)
     def_sec = float((body.default_sec if body and body.default_sec else s.get("premiere_default_sec")) or 4.0)
-    t_mode = str((body.timing_mode if body and body.timing_mode in ("fixed", "decoupage") else s.get("premiere_timing_mode")) or "fixed")
+    if body and body.timing_mode in ("fixed", "decoupage"):
+        t_mode = body.timing_mode
+    elif ep.get("audio_align_status") == "done":
+        t_mode = "decoupage"
+    else:
+        t_mode = str(s.get("premiere_timing_mode") or "fixed")
     v_mode = _clean_video_mode(body.video_mode if body else None)
     plans = _load_plans_with_images(eid)
     v_clips = _selected_video_clips_for_plans(plans) if v_mode != "images_only" else None
@@ -3030,7 +3085,12 @@ def send_video_to_premiere(vid: int, body: Optional[VideoPremiereIn] = None):
     s = db.get_settings()
     fps_val = int((body.fps if body and body.fps else s.get("premiere_fps")) or 25)
     def_sec = float((body.default_sec if body and body.default_sec else s.get("premiere_default_sec")) or 4.0)
-    t_mode = str((body.timing_mode if body and body.timing_mode in ("fixed", "decoupage") else s.get("premiere_timing_mode")) or "fixed")
+    if body and body.timing_mode in ("fixed", "decoupage"):
+        t_mode = body.timing_mode
+    elif ep.get("audio_align_status") == "done":
+        t_mode = "decoupage"
+    else:
+        t_mode = str(s.get("premiere_timing_mode") or "fixed")
     pref_ver = str((body.version if body and body.version is not None else s.get("premiere_version")) or "auto")
     action = "add" if (body and str(body.action or "").strip().lower() == "add") else "replace"
     xml_video_mode = "video_overlay" if action == "add" else "replace_with_videos"

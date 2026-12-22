@@ -247,12 +247,17 @@ export default function App() {
   // Polling while running/waiting or waiting for Chrome login completion
   const isWatchingLogin = accounts.some((a) => Boolean(a.watching_login));
   useEffect(() => {
-    const active = queue?.state === "running" || queue?.state === "waiting" || activeEp?.status === "running" || isWatchingLogin;
+    const active =
+      queue?.state === "running" ||
+      queue?.state === "waiting" ||
+      activeEp?.status === "running" ||
+      activeEp?.audio_align_status === "running" ||
+      isWatchingLogin;
     const id = setInterval(() => {
       refreshActive().catch(() => {});
     }, active ? 1500 : 6000);
     return () => clearInterval(id);
-  }, [queue?.state, activeEp?.status, isWatchingLogin, refreshActive]);
+  }, [queue?.state, activeEp?.status, activeEp?.audio_align_status, isWatchingLogin, refreshActive]);
 
   // Subtle chime once when queue pauses with an error/CAPTCHA
   const [lastAlertMsg, setLastAlertMsg] = useState<string>("");

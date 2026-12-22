@@ -558,8 +558,11 @@ def build_premiere_xml(
         return None
 
     # Pre-collect plan entries with done images (and/or done videos in video modes) on disk
+    is_audio_aligned = str(episode.get("audio_align_status") or "").strip().lower() == "done"
+    effective_min_sec = 0.25 if (mode == "decoupage" and is_audio_aligned) else min_plan_sec
     timeline_entries: list[dict] = []
     max_variants = 0
+    frame_cursor = 0
     for p in sorted_plans:
         imgs = [
             im for im in (p.get("images") or [])
@@ -578,10 +581,18 @@ def build_premiere_xml(
         s_sec = p.get("start_sec")
         e_sec = p.get("end_sec")
         if mode == "decoupage" and s_sec is not None and e_sec is not None and float(e_sec) > float(s_sec):
-            dur_sec = max(min_plan_sec, float(e_sec) - float(s_sec))
+            if is_audio_aligned:
+                # Use cumulative end-frame delta so rounding never drifts over long episodes
+                target_end_frame = round(float(e_sec) * fps_val)
+                min_frames = max(1, round(effective_min_sec * fps_val))
+                dur_frames = max(min_frames, target_end_frame - frame_cursor)
+            else:
+                dur_sec = max(effective_min_sec, float(e_sec) - float(s_sec))
+                dur_frames = max(1, round(dur_sec * fps_val))
         else:
             dur_sec = fallback_sec
-        dur_frames = max(1, round(dur_sec * fps_val))
+            dur_frames = max(1, round(dur_sec * fps_val))
+        frame_cursor += dur_frames
         timeline_entries.append({
             "plan": p,
             "images": imgs,

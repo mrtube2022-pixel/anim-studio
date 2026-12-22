@@ -187,6 +187,8 @@ MIGRATIONS = [
     ("accounts", "fail_count", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "success_streak", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "avg_gen_sec", "REAL NOT NULL DEFAULT 0"),
+    ("episodes", "audio_align_status", "TEXT NOT NULL DEFAULT ''"),
+    ("episodes", "audio_align_error", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
