@@ -998,41 +998,19 @@ export function Gallery({
           </label>
         </div>
 
-        <div className="spread" style={{ gap: 8, marginTop: 8 }}>
-          <div className="row" style={{ gap: 8 }}>
-            {bridge?.connected ? (
-              <span className="pill ok" style={{ fontSize: 12, fontWeight: 600 }}>
-                پلاگین پریمیر متصل ✓{bridge.project_name ? ` (${bridge.project_name})` : ""}
-              </span>
-            ) : bridge?.installed ? (
-              <>
-                <span className="pill" style={{ fontSize: 12 }}>
-                  پلاگین نصب است (Window → Extensions → ARA AGENT)
-                </span>
-                <button
-                  type="button"
-                  className="sm"
-                  disabled={installingPlugin}
-                  onClick={handleInstallPremierePlugin}
-                  title="نصب مجدد پلاگین داخل پوشه Adobe CEP"
-                >
-                  {installingPlugin ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                  نصب مجدد
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="sm primary"
-                disabled={installingPlugin}
-                onClick={handleInstallPremierePlugin}
-              >
-                {installingPlugin ? <Loader2 size={13} className="spin" /> : <Film size={13} />}
-                نصب پلاگین پریمیر (۱ کلیک)
-              </button>
-            )}
+        {bridge && !bridge.installed && (
+          <div className="spread" style={{ gap: 8, marginTop: 8 }}>
+            <button
+              type="button"
+              className="sm primary"
+              disabled={installingPlugin}
+              onClick={handleInstallPremierePlugin}
+            >
+              {installingPlugin ? <Loader2 size={13} className="spin" /> : <Film size={13} />}
+              نصب پلاگین پریمیر (۱ کلیک)
+            </button>
           </div>
-        </div>
+        )}
 
         <div className="premiere-controls-bar">
           <div className="row" style={{ gap: 8 }}>
