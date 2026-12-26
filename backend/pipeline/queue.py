@@ -431,13 +431,29 @@ class QueueRunner:
             if (not template or PLACEHOLDER not in template) and settings.get("free_stage_testing"):
                 template = PLACEHOLDER
             refs = list(skill_loader.get_refs(pid))
+            combined_refs: list[dict] = []
+            seen_tags: set[str] = set()
             ep_chars = db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (ep["id"],))
-            if ep_chars:
+            for ch in ep_chars:
+                tg_k = ((ch.get("english_tag") or ch.get("tag") or ch.get("name") or "").strip().lstrip("@#").lower())
+                if tg_k:
+                    seen_tags.add(tg_k)
+                combined_refs.append({**ch, "kind": "character", "scope": "episode"})
+            if ep.get("series_id"):
+                s_assets = db.q("SELECT * FROM series_assets WHERE series_id=? ORDER BY id", (int(ep["series_id"]),))
+                for sa in s_assets:
+                    tg_k = ((sa.get("english_tag") or sa.get("tag") or sa.get("name") or "").strip().lstrip("@#").lower())
+                    if tg_k and tg_k in seen_tags:
+                        continue
+                    if tg_k:
+                        seen_tags.add(tg_k)
+                    combined_refs.append({**sa, "scope": "series"})
+            if combined_refs:
                 all_plans = db.q(
                     "SELECT narration, decoupage_text, frame_text, prompt_en FROM plans WHERE episode_id=?",
                     (ep["id"],),
                 )
-                chosen_chars = select_plan_characters(ep_chars, plan, all_plans)
+                chosen_chars = select_plan_characters(combined_refs, plan, all_plans)
                 char_notes = []
                 for ch in chosen_chars:
                     if ch["path"] not in refs:
@@ -445,7 +461,8 @@ class QueueRunner:
                     c_name = (ch.get("name") or "").strip()
                     c_tag = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
                     c_desc = (ch.get("description") or "").strip()
-                    note = f"[Character ref: {c_name} (@{c_tag})"
+                    ref_label = "Object ref" if ch.get("kind") == "object" else "Character ref"
+                    note = f"[{ref_label}: {c_name} (@{c_tag})"
                     if c_desc:
                         note += f" - {c_desc}"
                     note += "]"

@@ -1,59 +1,101 @@
 import { useState } from "react";
 import { Check, ChevronDown, ChevronUp, Loader2, Pencil, Plus, Tag, Trash2, Upload, UserPlus, X } from "lucide-react";
-import { api, Episode, EpisodeCharacter } from "../api";
+import { api, Episode, EpisodeCharacter, SeriesAsset } from "../api";
 
 interface Props {
   episode: Episode;
   projectRefs?: { slot: number; url: string }[];
   defaultOpen?: boolean;
   onEpisodeChange: (ep: Episode) => void;
+  onSeriesRefresh?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
   onInsertTag?: (tag: string) => void;
 }
+
+type UnifiedItem = (EpisodeCharacter | SeriesAsset) & {
+  itemScope: "series" | "episode";
+  itemKind: "character" | "object";
+  keyStr: string;
+};
 
 export function EpisodeCharactersPanel({
   episode,
   projectRefs = [],
   defaultOpen = false,
   onEpisodeChange,
+  onSeriesRefresh,
   onNotify,
   onInsertTag,
 }: Props) {
-  const chars = episode.characters || [];
-  const [open, setOpen] = useState(defaultOpen || chars.length > 0);
+  const seriesAssets = episode.series_assets || [];
+  const epChars = episode.characters || [];
+  const hasSeries = Boolean(episode.series_id);
+  const unified: UnifiedItem[] = [
+    ...seriesAssets.map((a) => ({
+      ...a,
+      itemScope: "series" as const,
+      itemKind: (a.kind === "object" ? "object" : "character") as "character" | "object",
+      keyStr: `s-${a.id}`,
+    })),
+    ...epChars.map((c) => ({
+      ...c,
+      itemScope: "episode" as const,
+      itemKind: "character" as const,
+      keyStr: `e-${c.id}`,
+    })),
+  ];
+
+  const [open, setOpen] = useState(defaultOpen || unified.length > 0);
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
   const [tag, setTag] = useState("");
   const [desc, setDesc] = useState("");
+  const [kind, setKind] = useState<"character" | "object">("character");
+  const [addScope, setAddScope] = useState<"series" | "episode">(hasSeries ? "series" : "episode");
   const [busy, setBusy] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editTag, setEditTag] = useState("");
   const [editDesc, setEditDesc] = useState("");
+  const [editKind, setEditKind] = useState<"character" | "object">("character");
 
   async function handleAdd() {
     if (!file) {
-      onNotify("ابتدا تصویر کاراکتر را انتخاب کنید.", true);
+      onNotify("ابتدا تصویر را انتخاب کنید.", true);
       return;
     }
     const cleanName = name.trim();
     if (!cleanName) {
-      onNotify("نام کاراکتر را وارد کنید.", true);
+      onNotify("نام را وارد کنید.", true);
       return;
     }
     setBusy(true);
     try {
-      const updated = await api.uploadEpisodeCharacter(episode.id, file, {
-        name: cleanName,
-        tag: tag.trim() || cleanName,
-        description: desc.trim(),
-      });
-      onEpisodeChange(updated);
+      const effectiveScope = hasSeries && addScope === "series" ? "series" : "episode";
+      if (effectiveScope === "series" && episode.series_id) {
+        await api.uploadSeriesAsset(episode.series_id, file, {
+          name: cleanName,
+          tag: tag.trim() || cleanName,
+          kind,
+          description: desc.trim(),
+        });
+        const refreshed = await api.getEpisode(episode.id);
+        onEpisodeChange(refreshed);
+        onSeriesRefresh?.();
+        onNotify(`«${cleanName}» به مجموعه «${episode.series_name || ""}» اضافه شد.`);
+      } else {
+        const updated = await api.uploadEpisodeCharacter(episode.id, file, {
+          name: cleanName,
+          tag: tag.trim() || cleanName,
+          description: desc.trim(),
+        });
+        onEpisodeChange(updated);
+        onNotify(`کاراکتر «${cleanName}» به این قسمت اضافه شد.`);
+      }
       setFile(null);
       setName("");
       setTag("");
       setDesc("");
-      onNotify(`کاراکتر «${cleanName}» به این قسمت اضافه شد.`);
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -61,17 +103,29 @@ export function EpisodeCharactersPanel({
     }
   }
 
-  async function handleSaveEdit(c: EpisodeCharacter) {
+  async function handleSaveEdit(item: UnifiedItem) {
     setBusy(true);
     try {
-      const updated = await api.updateEpisodeCharacter(c.id, {
-        name: editName.trim() || c.name,
-        tag: editTag.trim() || editName.trim() || c.tag,
-        description: editDesc.trim(),
-      });
-      onEpisodeChange(updated);
-      setEditingId(null);
-      onNotify("اطلاعات کاراکتر به‌روزرسانی شد.");
+      if (item.itemScope === "series") {
+        await api.updateSeriesAsset(item.id, {
+          name: editName.trim() || item.name,
+          tag: editTag.trim() || editName.trim() || item.tag,
+          kind: editKind,
+          description: editDesc.trim(),
+        });
+        const refreshed = await api.getEpisode(episode.id);
+        onEpisodeChange(refreshed);
+        onSeriesRefresh?.();
+      } else {
+        const updated = await api.updateEpisodeCharacter(item.id, {
+          name: editName.trim() || item.name,
+          tag: editTag.trim() || editName.trim() || item.tag,
+          description: editDesc.trim(),
+        });
+        onEpisodeChange(updated);
+      }
+      setEditingKey(null);
+      onNotify("اطلاعات به‌روزرسانی شد.");
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -79,12 +133,19 @@ export function EpisodeCharactersPanel({
     }
   }
 
-  async function handleDelete(c: EpisodeCharacter) {
+  async function handleDelete(item: UnifiedItem) {
     setBusy(true);
     try {
-      const updated = await api.deleteEpisodeCharacter(c.id);
-      onEpisodeChange(updated);
-      onNotify(`کاراکتر «${c.name}» حذف شد.`);
+      if (item.itemScope === "series") {
+        await api.deleteSeriesAsset(item.id);
+        const refreshed = await api.getEpisode(episode.id);
+        onEpisodeChange(refreshed);
+        onSeriesRefresh?.();
+      } else {
+        const updated = await api.deleteEpisodeCharacter(item.id);
+        onEpisodeChange(updated);
+      }
+      onNotify(`«${item.name}» حذف شد.`);
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -113,7 +174,12 @@ export function EpisodeCharactersPanel({
       >
         <span className="row" style={{ gap: 8 }}>
           <UserPlus size={15} color="var(--accent)" />
-          <strong style={{ fontSize: 13.5 }}>کاراکترهای خاص این قسمت ({chars.length})</strong>
+          <strong style={{ fontSize: 13.5 }}>کاراکترها و آبجکت‌ها ({unified.length})</strong>
+          {seriesAssets.length > 0 && (
+            <span className="pill ok" style={{ fontSize: 11 }}>
+              {seriesAssets.length} مشترک مجموعه
+            </span>
+          )}
           {projectRefs.length > 0 && (
             <span className="pill" style={{ fontSize: 11 }}>
               {projectRefs.length} رفرنس ثابت پروژه
@@ -143,12 +209,33 @@ export function EpisodeCharactersPanel({
                 }}
               />
             </label>
+            {hasSeries && (
+              <select
+                value={addScope}
+                onChange={(e) => setAddScope(e.target.value as "series" | "episode")}
+                style={{ width: "auto", minWidth: 120, minHeight: 34, padding: "4px 8px", fontSize: 12 }}
+                title="محدوده استفاده"
+              >
+                <option value="series">مشترک مجموعه</option>
+                <option value="episode">فقط این قسمت</option>
+              </select>
+            )}
+            {hasSeries && addScope === "series" && (
+              <select
+                value={kind}
+                onChange={(e) => setKind(e.target.value as "character" | "object")}
+                style={{ width: "auto", minWidth: 88, minHeight: 34, padding: "4px 8px", fontSize: 12 }}
+              >
+                <option value="character">کاراکتر</option>
+                <option value="object">آبجکت</option>
+              </select>
+            )}
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="نام کاراکتر"
-              style={{ minWidth: 130, flex: 1, minHeight: 34, padding: "5px 10px", fontSize: 12.5 }}
+              placeholder={kind === "object" && addScope === "series" && hasSeries ? "نام آبجکت" : "نام کاراکتر"}
+              style={{ minWidth: 120, flex: 1, minHeight: 34, padding: "5px 10px", fontSize: 12.5 }}
             />
             <input
               type="text"
@@ -156,14 +243,14 @@ export function EpisodeCharactersPanel({
               value={tag}
               onChange={(e) => setTag(e.target.value)}
               placeholder="تگ (@tag)"
-              style={{ minWidth: 110, width: 130, minHeight: 34, padding: "5px 10px", fontSize: 12.5 }}
+              style={{ minWidth: 100, width: 120, minHeight: 34, padding: "5px 10px", fontSize: 12.5 }}
             />
             <input
               type="text"
               value={desc}
               onChange={(e) => setDesc(e.target.value)}
               placeholder="توضیح کوتاه (اختیاری)"
-              style={{ minWidth: 140, flex: 1.2, minHeight: 34, padding: "5px 10px", fontSize: 12.5 }}
+              style={{ minWidth: 130, flex: 1.1, minHeight: 34, padding: "5px 10px", fontSize: 12.5 }}
             />
             <button type="button" className="sm primary" disabled={busy || !file || !name.trim()} onClick={handleAdd}>
               {busy ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
@@ -186,13 +273,13 @@ export function EpisodeCharactersPanel({
             </div>
           )}
 
-          {chars.length > 0 && (
+          {unified.length > 0 && (
             <div className="char-cards-grid">
-              {chars.map((c) => {
-                const isEditing = editingId === c.id;
+              {unified.map((c) => {
+                const isEditing = editingKey === c.keyStr;
                 const displayTag = c.tag || c.english_tag || c.name;
                 return (
-                  <div key={c.id} className="char-card">
+                  <div key={c.keyStr} className="char-card">
                     <div className="char-thumb">
                       {c.url ? <img src={c.url} alt={c.name} /> : <span className="muted">—</span>}
                     </div>
@@ -205,6 +292,16 @@ export function EpisodeCharactersPanel({
                             onChange={(e) => setEditName(e.target.value)}
                             style={{ minHeight: 28, padding: "3px 7px", fontSize: 12 }}
                           />
+                          {c.itemScope === "series" && (
+                            <select
+                              value={editKind}
+                              onChange={(e) => setEditKind(e.target.value as "character" | "object")}
+                              style={{ minHeight: 28, padding: "2px 6px", fontSize: 12 }}
+                            >
+                              <option value="character">کاراکتر</option>
+                              <option value="object">آبجکت</option>
+                            </select>
+                          )}
                           <input
                             type="text"
                             dir="ltr"
@@ -223,7 +320,7 @@ export function EpisodeCharactersPanel({
                             <button type="button" className="sm primary" style={{ minHeight: 26, padding: "0 8px" }} disabled={busy} onClick={() => handleSaveEdit(c)}>
                               <Check size={12} /> ذخیره
                             </button>
-                            <button type="button" className="sm ghost" style={{ minHeight: 26, padding: "0 6px" }} onClick={() => setEditingId(null)}>
+                            <button type="button" className="sm ghost" style={{ minHeight: 26, padding: "0 6px" }} onClick={() => setEditingKey(null)}>
                               <X size={12} />
                             </button>
                           </div>
@@ -239,10 +336,11 @@ export function EpisodeCharactersPanel({
                                 style={{ minHeight: 24, padding: "0 5px" }}
                                 title="ویرایش تگ"
                                 onClick={() => {
-                                  setEditingId(c.id);
+                                  setEditingKey(c.keyStr);
                                   setEditName(c.name);
                                   setEditTag(c.tag || c.english_tag);
                                   setEditDesc(c.description || "");
+                                  setEditKind(c.itemKind);
                                 }}
                               >
                                 <Pencil size={12} />
@@ -251,7 +349,7 @@ export function EpisodeCharactersPanel({
                                 type="button"
                                 className="sm ghost"
                                 style={{ minHeight: 24, padding: "0 5px", color: "var(--bad)" }}
-                                title="حذف کاراکتر"
+                                title="حذف"
                                 disabled={busy}
                                 onClick={() => handleDelete(c)}
                               >
@@ -259,15 +357,22 @@ export function EpisodeCharactersPanel({
                               </button>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            className="char-tag-pill"
-                            dir="ltr"
-                            onClick={() => handleTagClick(displayTag)}
-                            title="کلیک برای کپی تگ"
-                          >
-                            <Tag size={10} /> @{displayTag}
-                          </button>
+                          <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="char-tag-pill"
+                              dir="ltr"
+                              onClick={() => handleTagClick(displayTag)}
+                              title="کلیک برای کپی تگ"
+                            >
+                              <Tag size={10} /> @{displayTag}
+                            </button>
+                            {c.itemScope === "series" && (
+                              <span className={`series-asset-badge ${c.itemKind === "object" ? "is-object" : ""}`}>
+                                {c.itemKind === "object" ? "آبجکت مشترک" : "مشترک مجموعه"}
+                              </span>
+                            )}
+                          </div>
                           {c.description && (
                             <span className="muted" style={{ fontSize: 11.5 }}>{c.description}</span>
                           )}

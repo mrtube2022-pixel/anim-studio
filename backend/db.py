@@ -151,6 +151,24 @@ CREATE TABLE IF NOT EXISTS account_daily_stats (
   images_count INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, day)
 );
+CREATE TABLE IF NOT EXISTS series (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL DEFAULT 1,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS series_assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'character' CHECK(kind IN ('character','object')),
+  name TEXT NOT NULL,
+  tag TEXT NOT NULL DEFAULT '',
+  english_tag TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 MIGRATIONS = [
@@ -203,6 +221,9 @@ MIGRATIONS = [
     ("plans", "decoupage_text", "TEXT NOT NULL DEFAULT ''"),
     ("plans", "video_note", "TEXT NOT NULL DEFAULT ''"),
     ("plans", "selected_decoupages", "TEXT NOT NULL DEFAULT ''"),
+    ("episodes", "series_id", "INTEGER"),
+    ("episodes", "episode_number", "INTEGER"),
+    ("series", "directing_style", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

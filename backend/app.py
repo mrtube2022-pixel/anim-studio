@@ -1384,11 +1384,15 @@ class EpisodeIn(BaseModel):
     audio_sec: Optional[float] = None
     project_id: Optional[int] = 1
     directing_style: Optional[str] = None
+    series_id: Optional[int] = None
+    episode_number: Optional[int] = None
 
 
 class EpisodeUpdateIn(BaseModel):
     name: Optional[str] = None
     audio_sec: Optional[float] = None
+    series_id: Optional[int] = None
+    episode_number: Optional[int] = None
 
 
 def _has_running_job(eid: int) -> bool:
@@ -1482,8 +1486,80 @@ def episode_full(eid: int) -> dict:
     ep["visual_bible"] = ep.get("visual_bible") or ""
     px = premiere.premiere_xml_path(folder, ep["name"]) if folder else None
     ep["premiere_xml_exists"] = bool(px and px.is_file())
+    sid = ep.get("series_id")
+    if sid:
+        srow = db.one("SELECT name FROM series WHERE id=?", (int(sid),))
+        ep["series_name"] = (srow["name"] if srow else "") or ""
+        ep["series_assets"] = _load_series_assets(int(sid)) if srow else []
+    else:
+        ep["series_name"] = ""
+        ep["series_assets"] = []
     ep["characters"] = _load_episode_characters(eid)
     return ep
+
+
+def _load_series_assets(sid: int) -> list[dict]:
+    rows = db.q(
+        "SELECT id, series_id, kind, name, tag, english_tag, description, path, created_at "
+        "FROM series_assets WHERE series_id=? ORDER BY kind, id",
+        (sid,),
+    )
+    out = []
+    for r in rows:
+        p = Path(r.get("path") or "")
+        out.append({
+            "id": r["id"],
+            "series_id": r["series_id"],
+            "kind": r.get("kind") or "character",
+            "scope": "series",
+            "name": r["name"],
+            "tag": r.get("tag") or "",
+            "english_tag": r.get("english_tag") or "",
+            "description": r.get("description") or "",
+            "path": r.get("path") or "",
+            "url": f"/api/series_assets/{r['id']}/file" if p.is_file() else "",
+            "created_at": r.get("created_at") or "",
+        })
+    return out
+
+
+def _clean_optional_style(val: Optional[str]) -> str:
+    s = (val or "").strip().lower()
+    if not s or s == "inherit":
+        return ""
+    return _clean_style(s)
+
+
+def _series_context_for_episode(ep: dict) -> str:
+    sid = ep.get("series_id")
+    if not sid:
+        return ""
+    srow = db.one("SELECT name, description FROM series WHERE id=?", (int(sid),))
+    if not srow:
+        return ""
+    desc = (srow.get("description") or "").strip()
+    if not desc:
+        return ""
+    return f"{srow['name']}: {desc}"
+
+
+def _series_full(sid: int) -> dict:
+    s = db.one("SELECT * FROM series WHERE id=?", (sid,))
+    if not s:
+        err("مجموعه یافت نشد", 404)
+    ep_stats = db.one(
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(episode_number), COUNT(*)) AS max_num FROM episodes WHERE series_id=?",
+        (sid,),
+    ) or {"cnt": 0, "max_num": 0}
+    assets_out = _load_series_assets(sid)
+    for a in assets_out:
+        a.pop("path", None)
+    return {
+        **s,
+        "episode_count": int(ep_stats["cnt"] or 0),
+        "next_episode_number": int(ep_stats["max_num"] or 0) + 1,
+        "assets": assets_out,
+    }
 
 
 def _load_episode_characters(eid: int) -> list[dict]:
@@ -1498,6 +1574,8 @@ def _load_episode_characters(eid: int) -> list[dict]:
         out.append({
             "id": r["id"],
             "episode_id": r["episode_id"],
+            "kind": "character",
+            "scope": "episode",
             "name": r["name"],
             "tag": r.get("tag") or "",
             "english_tag": r.get("english_tag") or "",
@@ -1506,6 +1584,27 @@ def _load_episode_characters(eid: int) -> list[dict]:
             "created_at": r.get("created_at") or "",
         })
     return out
+
+
+def _load_effective_episode_characters(eid: int) -> list[dict]:
+    """Return episode-specific characters plus inherited series characters/objects (deduped by tag)."""
+    ep = db.one("SELECT series_id FROM episodes WHERE id=?", (eid,))
+    combined: list[dict] = []
+    seen_tags: set[str] = set()
+    for r in db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (eid,)):
+        tk = (r.get("english_tag") or r.get("tag") or r.get("name") or "").strip().lstrip("@#").lower()
+        if tk:
+            seen_tags.add(tk)
+        combined.append({**r, "kind": "character", "scope": "episode"})
+    if ep and ep.get("series_id"):
+        for sa in db.q("SELECT * FROM series_assets WHERE series_id=? ORDER BY kind, id", (int(ep["series_id"]),)):
+            tk = (sa.get("english_tag") or sa.get("tag") or sa.get("name") or "").strip().lstrip("@#").lower()
+            if tk and tk in seen_tags:
+                continue
+            if tk:
+                seen_tags.add(tk)
+            combined.append({**sa, "scope": "series"})
+    return combined
 
 
 async def _maybe_auto_grow_playbook(pid: int, eid: int, trigger: str = "decoupage") -> None:
@@ -1554,13 +1653,17 @@ def _schedule_background_playbook_grow(pid: int, eid: int, trigger: str = "user_
 @app.get("/api/episodes")
 def list_episodes(project_id: int = 1):
     return db.q(
-        "SELECT id,project_id,name,date_label,status,mode,workflow_stage,directing_style,created_at,folder,audio_sec,warning,error,"
+        "SELECT episodes.id,episodes.project_id,episodes.series_id,episodes.episode_number,"
+        "COALESCE(s.name, '') AS series_name,"
+        "episodes.name,episodes.date_label,episodes.status,episodes.mode,episodes.workflow_stage,"
+        "episodes.directing_style,episodes.created_at,episodes.folder,episodes.audio_sec,episodes.warning,episodes.error,"
         "(SELECT COUNT(*) FROM plans p WHERE p.episode_id=episodes.id) AS plan_count,"
         "(SELECT COUNT(*) FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=episodes.id) AS image_count,"
         "(SELECT COUNT(*) FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=episodes.id AND i.status='done') AS done_count,"
         "(SELECT COUNT(*) FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=episodes.id AND i.review='approved') AS approved_count,"
         "(SELECT COUNT(*) FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=episodes.id AND i.status='failed') AS failed_count "
-        "FROM episodes WHERE project_id=? ORDER BY id DESC",
+        "FROM episodes LEFT JOIN series s ON s.id=episodes.series_id "
+        "WHERE episodes.project_id=? ORDER BY episodes.id DESC",
         (project_id,),
     )
 
@@ -1664,24 +1767,41 @@ def _save_plans(eid: int, plans: list[dict]):
 
 @app.post("/api/episodes")
 async def create_episode(body: EpisodeIn):
-    name = body.name.strip()
-    if not name:
-        err("نام قسمت را وارد کنید")
     if not body.text.strip():
         err("متن خالی است")
     pid = int(body.project_id or 1)
     proj = _require_project(pid)
+    sid_val: int | None = int(body.series_id) if (body.series_id and int(body.series_id) > 0) else None
+    ep_num_val: int | None = int(body.episode_number) if (body.episode_number and int(body.episode_number) > 0) else None
+    series_row = None
+    if sid_val is not None:
+        series_row = db.one("SELECT * FROM series WHERE id=? AND project_id=?", (sid_val, pid))
+        if not series_row:
+            err("مجموعه انتخاب‌شده یافت نشد", 404)
+        if ep_num_val is None:
+            st = db.one("SELECT COALESCE(MAX(episode_number), COUNT(*)) AS m FROM episodes WHERE series_id=?", (sid_val,))
+            ep_num_val = int((st or {}).get("m") or 0) + 1
+    name = body.name.strip()
+    if not name and series_row and ep_num_val:
+        name = f"{series_row['name']} - قسمت {ep_num_val}"
+    if not name:
+        err("نام قسمت را وارد کنید")
     s = db.get_settings()
     audio_sec = float(body.audio_sec) if body.audio_sec and body.audio_sec > 0 else None
     wps = float(proj.get("words_per_sec") or s.get("words_per_sec") or 2.5)
-    style = _clean_style(body.directing_style, fallback=_clean_style(proj.get("directing_style")))
+    style_fallback = (
+        _clean_style(series_row["directing_style"])
+        if (series_row and (series_row.get("directing_style") or "").strip())
+        else _clean_style(proj.get("directing_style"))
+    )
+    style = _clean_style(body.directing_style, fallback=style_fallback)
     out_base = proj.get("output_dir") or s["output_dir"]
     label = storage.date_label(s["date_calendar"])
     folder = storage.episode_folder(out_base, label, name)
     eid = db.ex(
-        "INSERT INTO episodes(project_id,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,status) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (pid, name, db.now(), label, str(folder), body.mode, "decoupage" if body.mode == "direct" else "prompts", style, body.text, audio_sec, "draft"),
+        "INSERT INTO episodes(project_id,series_id,episode_number,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,status) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pid, sid_val, ep_num_val, name, db.now(), label, str(folder), body.mode, "decoupage" if body.mode == "direct" else "prompts", style, body.text, audio_sec, "draft"),
     )
     if body.mode == "direct":
         plans, wf_stage = decoupage.parse_decoupage_items(body.text)
@@ -1794,6 +1914,8 @@ async def create_episode_from_excel(
     file: UploadFile = File(...),
     project_id: int = Form(1),
     name: str = Form(""),
+    series_id: Optional[int] = Form(None),
+    episode_number: Optional[int] = Form(None),
 ):
     raw = await file.read()
     if not raw:
@@ -1804,8 +1926,18 @@ async def create_episode_from_excel(
         err(f"خواندن فایل اکسل ناموفق بود: {e}")
     pid = int(project_id or 1)
     proj = _require_project(pid)
+    sid_val: int | None = int(series_id) if (series_id and int(series_id) > 0) else None
+    ep_num_val: int | None = int(episode_number) if (episode_number and int(episode_number) > 0) else None
+    series_row = None
+    if sid_val is not None:
+        series_row = db.one("SELECT * FROM series WHERE id=? AND project_id=?", (sid_val, pid))
+        if not series_row:
+            err("مجموعه انتخاب‌شده یافت نشد", 404)
+        if ep_num_val is None:
+            st = db.one("SELECT COALESCE(MAX(episode_number), COUNT(*)) AS m FROM episodes WHERE series_id=?", (sid_val,))
+            ep_num_val = int((st or {}).get("m") or 0) + 1
     s = db.get_settings()
-    ep_name = (name or "").strip() or Path(file.filename or "قسمت جدید").stem or "قسمت جدید"
+    ep_name = (name or "").strip() or (f"{series_row['name']} - قسمت {ep_num_val}" if series_row and ep_num_val else "") or Path(file.filename or "قسمت جدید").stem or "قسمت جدید"
     style = _clean_style(proj.get("directing_style"))
     out_base = proj.get("output_dir") or s["output_dir"]
     label = storage.date_label(s["date_calendar"])
@@ -1822,9 +1954,9 @@ async def create_episode_from_excel(
             src_lines.append(f"پلان {p['number']}: {nar_p}")
     src_txt = "\n".join(src_lines)
     eid = db.ex(
-        "INSERT INTO episodes(project_id,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,status) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (pid, ep_name, db.now(), label, str(folder), "direct", detected_stage, style, src_txt, None, "draft"),
+        "INSERT INTO episodes(project_id,series_id,episode_number,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,status) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pid, sid_val, ep_num_val, ep_name, db.now(), label, str(folder), "direct", detected_stage, style, src_txt, None, "draft"),
     )
     _insert_plans(eid, plans)
     ep_row = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
@@ -1986,6 +2118,39 @@ def set_episode_stage(eid: int, body: StageSwitchIn):
     return episode_full(eid)
 
 
+@app.post("/api/episodes/{eid}/expand_decoupages")
+def expand_episode_decoupages_route(eid: int):
+    ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+    if not ep:
+        err("قسمت یافت نشد", 404)
+    free_test = bool(db.get_setting("free_stage_testing"))
+    if ep["status"] not in ("draft",):
+        if not free_test:
+            err("پس از شروع تولید تصاویر، تفکیک شات‌ها ممکن نیست؛ ابتدا حالت ویرایش را بزنید.")
+        if _has_running_job(eid):
+            err("هنگام ساخت تصویر امکان تفکیک شات‌ها نیست؛ ابتدا متوقف کنید.")
+    plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    if not plans:
+        err("هیچ پلانی برای تفکیک وجود ندارد.")
+    expanded = decoupage.expand_selected_decoupages(plans)
+    pid = int(ep.get("project_id") or 1)
+    proj = db.get_project(pid)
+    s = db.get_settings()
+    wps = float((proj or {}).get("words_per_sec") or s.get("words_per_sec") or 2.5)
+    if len(expanded) != len(plans) and ep.get("audio_sec"):
+        decoupage.retime(expanded, total_sec=ep.get("audio_sec"), wps=wps, force=True)
+    _save_plans(eid, expanded)
+    db.ex("UPDATE episodes SET workflow_stage='prompts' WHERE id=?", (eid,))
+    ep_updated = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+    saved_plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    if ep_updated.get("folder") and Path(ep_updated["folder"]).exists():
+        storage.write_decoupage_txt(ep_updated["folder"], ep_updated, saved_plans)
+    _, lock_warn = _sync_excel_files_for_episode(ep_updated, saved_plans, stages=("decoupage", "prompts"))
+    if lock_warn:
+        db.ex("UPDATE episodes SET warning=? WHERE id=?", (lock_warn, eid))
+    return episode_full(eid)
+
+
 @app.post("/api/episodes/{eid}/generate_prompts")
 async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] = None):
     ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
@@ -2021,8 +2186,9 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
         if runner.paused and (eff_text_prov == "mock" or pool.pick(pname, allowed=allowed)):
             runner.resume()
 
-        ep_chars = _load_episode_characters(eid)
+        ep_chars = _load_effective_episode_characters(eid)
         ep_vb = (ep.get("visual_bible") or "").strip()
+        ep_series_ctx = _series_context_for_episode(ep)
         run_critic = bool(s.get("director_critic_pass", False)) and style == "smart"
 
         async def _run_gen():
@@ -2030,7 +2196,7 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
                 lambda p: decoupage.generate_prompts_for_plans(
                     p, effective_plans, limit, project_id=pid, directing_style=style, feedback=feedback,
                     exclude_episode_id=eid, return_analysis=True, characters=ep_chars,
-                    visual_bible=ep_vb, run_critic=run_critic,
+                    visual_bible=ep_vb, run_critic=run_critic, series_context=ep_series_ctx,
                 ),
                 allowed=allowed,
                 provider_override=eff_text_prov,
@@ -2292,6 +2458,25 @@ def update_episode(eid: int, body: EpisodeUpdateIn):
     if body.audio_sec is not None:
         val = float(body.audio_sec) if body.audio_sec > 0 else None
         db.ex("UPDATE episodes SET audio_sec=? WHERE id=?", (val, eid))
+    if body.series_id is not None:
+        sid_raw = int(body.series_id)
+        if sid_raw <= 0:
+            db.ex("UPDATE episodes SET series_id=NULL, episode_number=NULL WHERE id=?", (eid,))
+        else:
+            srow = db.one("SELECT id FROM series WHERE id=? AND project_id=?", (sid_raw, int(ep.get("project_id") or 1)))
+            if not srow:
+                err("مجموعه یافت نشد", 404)
+            next_num = body.episode_number if (body.episode_number and body.episode_number > 0) else None
+            if next_num is None and ep.get("series_id") != sid_raw:
+                st = db.one("SELECT COALESCE(MAX(episode_number), COUNT(*)) AS m FROM episodes WHERE series_id=?", (sid_raw,))
+                next_num = int((st or {}).get("m") or 0) + 1
+            if next_num is not None:
+                db.ex("UPDATE episodes SET series_id=?, episode_number=? WHERE id=?", (sid_raw, int(next_num), eid))
+            else:
+                db.ex("UPDATE episodes SET series_id=? WHERE id=?", (sid_raw, eid))
+    elif body.episode_number is not None:
+        ep_n = int(body.episode_number) if body.episode_number > 0 else None
+        db.ex("UPDATE episodes SET episode_number=? WHERE id=?", (ep_n, eid))
     return episode_full(eid)
 
 
@@ -2307,10 +2492,15 @@ def duplicate_episode(eid: int):
     label = storage.date_label(s["date_calendar"])
     new_name = f"{ep['name']} (کپی)"
     folder = storage.episode_folder(out_base, label, new_name)
+    sid_val = ep.get("series_id")
+    ep_num_val = None
+    if sid_val:
+        st = db.one("SELECT COALESCE(MAX(episode_number), COUNT(*)) AS m FROM episodes WHERE series_id=?", (int(sid_val),))
+        ep_num_val = int((st or {}).get("m") or 0) + 1
     new_id = db.ex(
-        "INSERT INTO episodes(project_id,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,warning,status) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (pid, new_name, db.now(), label, str(folder), ep["mode"],
+        "INSERT INTO episodes(project_id,series_id,episode_number,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,warning,status) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pid, sid_val, ep_num_val, new_name, db.now(), label, str(folder), ep["mode"],
          "decoupage" if ep.get("workflow_stage") == "decoupage" else "prompts",
          ep.get("directing_style") or "balanced", ep.get("source_text") or "",
          ep.get("audio_sec"), ep.get("warning"), "draft"),
@@ -3238,6 +3428,153 @@ def reveal_image_file(iid: int):
     return _reveal_file_in_explorer(im["path"])
 
 
+# ---- series & shared recurring characters/objects -------------------------
+class SeriesIn(BaseModel):
+    project_id: Optional[int] = 1
+    name: str
+    description: Optional[str] = ""
+    directing_style: Optional[str] = ""
+
+
+class SeriesUpdateIn(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    directing_style: Optional[str] = None
+
+
+@app.get("/api/series")
+def list_series(project_id: int = 1):
+    rows = db.q("SELECT id FROM series WHERE project_id=? ORDER BY id DESC", (project_id,))
+    return [_series_full(int(r["id"])) for r in rows]
+
+
+@app.post("/api/series")
+def create_series(body: SeriesIn):
+    clean_name = (body.name or "").strip()
+    if not clean_name:
+        err("نام مجموعه الزامی است")
+    pid = int(body.project_id or 1)
+    _require_project(pid)
+    sid = db.ex(
+        "INSERT INTO series(project_id,name,description,directing_style,created_at) VALUES(?,?,?,?,?)",
+        (pid, clean_name, (body.description or "").strip(), _clean_optional_style(body.directing_style), db.now()),
+    )
+    return _series_full(sid)
+
+
+@app.put("/api/series/{sid}")
+def update_series(sid: int, body: SeriesUpdateIn):
+    row = db.one("SELECT * FROM series WHERE id=?", (sid,))
+    if not row:
+        err("مجموعه یافت نشد", 404)
+    new_name = (body.name if body.name is not None else row["name"]).strip() or row["name"]
+    new_desc = (body.description if body.description is not None else (row.get("description") or "")).strip()
+    new_style = (
+        _clean_optional_style(body.directing_style)
+        if body.directing_style is not None
+        else (row.get("directing_style") or "")
+    )
+    db.ex("UPDATE series SET name=?, description=?, directing_style=? WHERE id=?", (new_name, new_desc, new_style, sid))
+    return _series_full(sid)
+
+
+@app.delete("/api/series/{sid}")
+def delete_series(sid: int):
+    row = db.one("SELECT * FROM series WHERE id=?", (sid,))
+    if not row:
+        err("مجموعه یافت نشد", 404)
+    for sa in db.q("SELECT path FROM series_assets WHERE series_id=?", (sid,)):
+        p = Path(sa.get("path") or "")
+        if p.is_file():
+            p.unlink(missing_ok=True)
+    db.ex("UPDATE episodes SET series_id=NULL, episode_number=NULL WHERE series_id=?", (sid,))
+    db.ex("DELETE FROM series WHERE id=?", (sid,))
+    return {"ok": True}
+
+
+@app.post("/api/series/{sid}/assets")
+async def upload_series_asset(
+    sid: int,
+    file: UploadFile = File(...),
+    name: str = Form(...),
+    tag: str = Form(""),
+    kind: str = Form("character"),
+    description: str = Form(""),
+):
+    if not db.one("SELECT id FROM series WHERE id=?", (sid,)):
+        err("مجموعه یافت نشد", 404)
+    clean_name = (name or "").strip()
+    if not clean_name:
+        err("نام کاراکتر یا آبجکت الزامی است")
+    clean_kind = "object" if str(kind or "").strip().lower() == "object" else "character"
+    clean_tag = (tag or clean_name).strip().lstrip("@#")
+    eng_tag = storage.slugify_english(clean_tag, fallback=f"{clean_kind}_{sid}")
+    ext = Path(file.filename or "asset.png").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    adir = REFS_DIR / f"series_{sid}"
+    adir.mkdir(parents=True, exist_ok=True)
+    out = adir / f"{clean_kind}_{uuid.uuid4().hex[:8]}{ext}"
+    data = await file.read()
+    if not data:
+        err("فایل تصویر خالی است")
+    out.write_bytes(data)
+    db.ex(
+        "INSERT INTO series_assets(series_id,kind,name,tag,english_tag,description,path,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (sid, clean_kind, clean_name, clean_tag, eng_tag, (description or "").strip(), str(out), db.now()),
+    )
+    return _series_full(sid)
+
+
+class SeriesAssetUpdateIn(BaseModel):
+    name: Optional[str] = None
+    tag: Optional[str] = None
+    kind: Optional[str] = None
+    description: Optional[str] = None
+
+
+@app.put("/api/series_assets/{aid}")
+def update_series_asset(aid: int, body: SeriesAssetUpdateIn):
+    row = db.one("SELECT * FROM series_assets WHERE id=?", (aid,))
+    if not row:
+        err("فایل مشترک مجموعه یافت نشد", 404)
+    new_name = (body.name if body.name is not None else row["name"]).strip() or row["name"]
+    new_tag = (body.tag if body.tag is not None else row["tag"]).strip().lstrip("@#") or new_name
+    new_kind = (
+        "object" if (body.kind is not None and body.kind.strip().lower() == "object")
+        else "character" if (body.kind is not None)
+        else (row.get("kind") or "character")
+    )
+    eng_tag = storage.slugify_english(new_tag, fallback=f"{new_kind}_{row['series_id']}")
+    new_desc = (body.description if body.description is not None else (row.get("description") or "")).strip()
+    db.ex(
+        "UPDATE series_assets SET kind=?, name=?, tag=?, english_tag=?, description=? WHERE id=?",
+        (new_kind, new_name, new_tag, eng_tag, new_desc, aid),
+    )
+    return _series_full(int(row["series_id"]))
+
+
+@app.delete("/api/series_assets/{aid}")
+def delete_series_asset(aid: int):
+    row = db.one("SELECT * FROM series_assets WHERE id=?", (aid,))
+    if not row:
+        err("فایل مشترک مجموعه یافت نشد", 404)
+    p = Path(row.get("path") or "")
+    if p.is_file():
+        p.unlink(missing_ok=True)
+    sid = int(row["series_id"])
+    db.ex("DELETE FROM series_assets WHERE id=?", (aid,))
+    return _series_full(sid)
+
+
+@app.get("/api/series_assets/{aid}/file")
+def get_series_asset_file(aid: int):
+    row = db.one("SELECT path FROM series_assets WHERE id=?", (aid,))
+    if not row or not row.get("path") or not Path(row["path"]).is_file():
+        err("فایل مشترک مجموعه یافت نشد", 404)
+    return FileResponse(row["path"], headers={"Cache-Control": "no-cache"})
+
+
 # ---- episode special characters (tagged refs) ----------------------------
 @app.get("/api/episodes/{eid}/characters")
 def list_episode_characters(eid: int):
@@ -3477,10 +3814,11 @@ async def build_episode_visual_bible_route(eid: int):
     s = db.get_settings()
     allowed = set(proj["allowed_accounts"]) if proj.get("allowed_accounts") else None
     eff_text_prov = proj.get("text_provider") or s.get("provider", "web")
-    chars = _load_episode_characters(eid)
+    chars = _load_effective_episode_characters(eid)
+    s_ctx = _series_context_for_episode(ep)
     try:
         vb, _ = await runner.run_with_failover(
-            lambda p: decoupage.extract_episode_visual_bible(p, plans, characters=chars, project_id=pid),
+            lambda p: decoupage.extract_episode_visual_bible(p, plans, characters=chars, project_id=pid, series_context=s_ctx),
             allowed=allowed,
             provider_override=eff_text_prov,
         )

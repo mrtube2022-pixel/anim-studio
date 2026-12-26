@@ -1199,6 +1199,148 @@ class NewStudioFeaturesTests(unittest.TestCase):
         self.assertEqual(ep_after["plans"][1]["decoupage_text"], "کلوزآپ کورتز")
         self.assertTrue(any("(شات 1 از 2 برای همین نریشن)" in cp for cp in captured_prompts))
 
+    def test_series_crud_shared_assets_and_expand_decoupages_endpoint(self):
+        from backend.pipeline.queue import select_plan_characters
+
+        client = TestClient(app_mod.app)
+
+        # 1) Create series
+        r_s = client.post("/api/series", json={"project_id": 1, "name": "تمدن آمریکا", "description": "مجموعه تاریخی"})
+        self.assertEqual(r_s.status_code, 200, r_s.text)
+        sid = r_s.json()["id"]
+        self.assertEqual(r_s.json()["next_episode_number"], 1)
+
+        # 2) Upload shared character & recurring object
+        r_ch = client.post(
+            f"/api/series/{sid}/assets",
+            data={"name": "کورتز", "tag": "cortez", "kind": "character", "description": "کلاه قدیمی"},
+            files={"file": ("cortez.png", _png_bytes(32, 32, (20, 40, 80)), "image/png")},
+        )
+        self.assertEqual(r_ch.status_code, 200, r_ch.text)
+        r_obj = client.post(
+            f"/api/series/{sid}/assets",
+            data={"name": "کشتی", "tag": "ship", "kind": "object", "description": "کشتی بادبانی چوبی"},
+            files={"file": ("ship.png", _png_bytes(32, 32, (90, 60, 30)), "image/png")},
+        )
+        self.assertEqual(r_obj.status_code, 200, r_obj.text)
+        assets = r_obj.json()["assets"]
+        self.assertEqual(len(assets), 2)
+        obj_id = next(a["id"] for a in assets if a["kind"] == "object")
+        self.assertEqual(client.get(f"/api/series_assets/{obj_id}/file").status_code, 200)
+
+        # 3) Create two episodes in the series (blank name auto-fills with episode number)
+        ep1 = client.post(
+            "/api/episodes",
+            json={
+                "name": "",
+                "mode": "direct",
+                "text": "پلان 1\n\nنریشن\nورود به ساحل\n\nتصویر\n1- @cortez کنار @ship\n2- نمای دور جنگل\n3- کلوزآپ ساحل",
+                "project_id": 1,
+                "series_id": sid,
+            },
+        ).json()
+        self.assertEqual(ep1["name"], "تمدن آمریکا - قسمت 1")
+        self.assertEqual(ep1["episode_number"], 1)
+        self.assertEqual(ep1["series_id"], sid)
+        self.assertEqual(len(ep1["series_assets"]), 2)
+
+        ep2 = client.post(
+            "/api/episodes",
+            json={"name": "شروع فصل جدید", "mode": "direct", "text": "پلان ۱: نمای خالی دشت", "project_id": 1},
+        ).json()
+        # Move existing standalone episode into series
+        ep2_moved = client.put(f"/api/episodes/{ep2['id']}", json={"series_id": sid}).json()
+        self.assertEqual(ep2_moved["series_id"], sid)
+        self.assertEqual(ep2_moved["episode_number"], 2)
+        self.assertEqual(len(ep2_moved["series_assets"]), 2)
+
+        # Verify list_series reflects count & next_episode_number
+        s_list = client.get("/api/series?project_id=1").json()
+        self.assertEqual(s_list[0]["episode_count"], 2)
+        self.assertEqual(s_list[0]["next_episode_number"], 3)
+
+        # Verify prompt builder labels [آبجکت] & @tag for shared assets
+        effective_chars = app_mod._load_effective_episode_characters(ep1["id"])
+        sys_p, _ = decoupage.build_prompt_gen_prompt(ep1["plans"], limit=10, project_id=1, characters=effective_chars)
+        self.assertIn("[آبجکت] کشتی (@ship)", sys_p)
+        self.assertIn("کورتز (@cortez)", sys_p)
+
+        # Verify expand_decoupages endpoint expands [0, 2] to 2 separate rows in Stage 2
+        p0 = {**ep1["plans"][0], "selected_decoupages": "[0, 2]"}
+        client.put(f"/api/episodes/{ep1['id']}/plans", json=[p0])
+        r_exp = client.post(f"/api/episodes/{ep1['id']}/expand_decoupages")
+        self.assertEqual(r_exp.status_code, 200, r_exp.text)
+        ep1_exp = r_exp.json()
+        self.assertEqual(ep1_exp["workflow_stage"], "prompts")
+        self.assertEqual(len(ep1_exp["plans"]), 2)
+        self.assertEqual(ep1_exp["plans"][0]["decoupage_text"], "@cortez کنار @ship")
+        self.assertEqual(ep1_exp["plans"][1]["decoupage_text"], "کلوزآپ ساحل")
+
+        # Verify scoping: @cortez and @ship only match plan 1, not plan 2
+        chosen_p1 = select_plan_characters(effective_chars, ep1_exp["plans"][0], ep1_exp["plans"])
+        chosen_p2 = select_plan_characters(effective_chars, ep1_exp["plans"][1], ep1_exp["plans"])
+        self.assertEqual(sorted(c["tag"] for c in chosen_p1), ["cortez", "ship"])
+        self.assertEqual(chosen_p2, [])
+
+        # Verify deleting series detaches episodes without deleting them
+        r_del = client.delete(f"/api/series/{sid}")
+        self.assertEqual(r_del.status_code, 200)
+        ep1_after = client.get(f"/api/episodes/{ep1['id']}").json()
+        self.assertIsNone(ep1_after["series_id"])
+        self.assertEqual(ep1_after["series_assets"], [])
+
+    def test_renumber_fixes_rtl_reversed_word_plan_numbers(self):
+        lines = []
+        raw_nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 41, 51, 16]
+        for idx, rn in enumerate(raw_nums, 1):
+            lines.append(f"پلان {rn}\n\nنریشن\nمتن پلان شماره {idx}\n\nتصویر\nصحنه {idx}")
+        plans, _ = decoupage.parse_decoupage_items("\n\n".join(lines))
+        self.assertEqual([p["number"] for p in plans], list(range(1, 17)))
+        self.assertEqual(plans[13]["narration"], "متن پلان شماره 14")
+        self.assertEqual(plans[14]["narration"], "متن پلان شماره 15")
+        self.assertEqual(plans[15]["narration"], "متن پلان شماره 16")
+
+    def test_series_directing_style_inheritance_and_story_context(self):
+        client = TestClient(app_mod.app)
+        s = client.post(
+            "/api/series",
+            json={
+                "project_id": 1,
+                "name": "کاکا",
+                "description": "طنز تاریخی با لحن کنایه‌آمیز و پالت گرم",
+                "directing_style": "ironic",
+            },
+        ).json()
+        self.assertEqual(s["directing_style"], "ironic")
+
+        # Episode without explicit directing_style inherits 'ironic' from series
+        ep = client.post(
+            "/api/episodes",
+            json={
+                "name": "",
+                "mode": "direct",
+                "text": "پلان 1\n\nنریشن\nهمه چیز عالی بود\n\nتصویر\nصحنه آشوب",
+                "project_id": 1,
+                "series_id": s["id"],
+            },
+        ).json()
+        self.assertEqual(ep["directing_style"], "ironic")
+
+        # Story context is injected into build_prompt_gen_prompt
+        s_ctx = app_mod._series_context_for_episode(ep)
+        sys_p, _ = decoupage.build_prompt_gen_prompt(ep["plans"], limit=10, project_id=1, series_context=s_ctx)
+        self.assertIn("زمینه داستانی مجموعه", sys_p)
+        self.assertIn("طنز تاریخی با لحن کنایه‌آمیز", sys_p)
+
+        # Updating series settings persists cleanly
+        s2 = client.put(
+            f"/api/series/{s['id']}",
+            json={"name": "کاکا ویرایش‌شده", "directing_style": "", "description": "توضیح جدید"},
+        ).json()
+        self.assertEqual(s2["name"], "کاکا ویرایش‌شده")
+        self.assertEqual(s2["directing_style"], "")
+        self.assertEqual(s2["description"], "توضیح جدید")
+
 
 if __name__ == "__main__":
     unittest.main()

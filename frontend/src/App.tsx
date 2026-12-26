@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Clock, ExternalLink, FileSpreadsheet, FolderOpen, Layers, Loader2, Moon, Music, Pause, Play, Plus, RotateCcw, Settings as SettingsIcon, Sparkles, Sun, Trash2, Upload, Users, X } from "lucide-react";
-import { Account, api, Assets, DirectingStyle, Episode, EpisodeSummary, Project, QueueStatus, Settings } from "./api";
+import { Activity, ChevronDown, ChevronLeft, Clock, ExternalLink, FileSpreadsheet, Folder, FolderOpen, Layers, Loader2, Moon, Music, Pause, Play, Plus, RotateCcw, Settings as SettingsIcon, Sparkles, Sun, Trash2, Upload, Users, X } from "lucide-react";
+import { Account, api, Assets, DirectingStyle, Episode, EpisodeSummary, Project, QueueStatus, Series, Settings } from "./api";
 import { readAudioFileDuration } from "./audioMeta";
 import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { DecoupageEditor } from "./components/DecoupageEditor";
@@ -103,6 +103,15 @@ export default function App() {
   const [newCharName, setNewCharName] = useState("");
   const [newCharTag, setNewCharTag] = useState("");
   const [newCharDesc, setNewCharDesc] = useState("");
+  const [newCharKind, setNewCharKind] = useState<"character" | "object">("character");
+  const [newCharShared, setNewCharShared] = useState(true);
+  const [seriesList, setSeriesList] = useState<Series[]>([]);
+  const [selectedSeriesId, setSelectedSeriesId] = useState<number | null>(null);
+  const [showNewSeriesInput, setShowNewSeriesInput] = useState(false);
+  const [newSeriesName, setNewSeriesName] = useState("");
+  const [autoEpNameRefVal, setAutoEpNameRefVal] = useState("");
+  const [collapsedSeries, setCollapsedSeries] = useState<Record<number, boolean>>({});
+  const [episodesModalInit, setEpisodesModalInit] = useState<{ seriesId?: number | null; tab?: "episodes" | "settings" } | null>(null);
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [stageOverride, setStageOverride] = useState<1 | 2 | 3 | 4 | 5 | null>(null);
   const [confirmDelEp, setConfirmDelEp] = useState<EpisodeSummary | null>(null);
@@ -153,12 +162,13 @@ export default function App() {
 
   const loadCore = useCallback(async () => {
     const pid = activeProjectId ?? 1;
-    const [s, prjs, a, ac, eps, q] = await Promise.all([
+    const [s, prjs, a, ac, eps, sers, q] = await Promise.all([
       api.getSettings(),
       api.listProjects(),
       api.getAssets(pid),
       api.getAccounts(),
       api.listEpisodes(pid),
+      api.listSeries(pid),
       api.getQueue(),
     ]);
     setSettings(s);
@@ -167,19 +177,22 @@ export default function App() {
     setAccounts(ac.accounts);
     setActiveAccounts(ac.active);
     setEpisodes(eps);
+    setSeriesList(sers);
     setQueue(q);
   }, [activeProjectId]);
 
   const refreshActive = useCallback(async () => {
     const pid = activeProjectId ?? 1;
-    const [prjs, eps, q, ac] = await Promise.all([
+    const [prjs, eps, sers, q, ac] = await Promise.all([
       api.listProjects(),
       api.listEpisodes(pid),
+      api.listSeries(pid),
       api.getQueue(),
       api.getAccounts(),
     ]);
     setProjects(prjs);
     setEpisodes(eps);
+    setSeriesList(sers);
     setQueue(q);
     setAccounts(ac.accounts);
     setActiveAccounts(ac.active);
@@ -193,6 +206,52 @@ export default function App() {
     }
   }, [activeEp, activeProjectId]);
 
+  const refreshSeries = useCallback(async () => {
+    const pid = activeProjectId ?? 1;
+    try {
+      setSeriesList(await api.listSeries(pid));
+    } catch {
+      /* ignore */
+    }
+  }, [activeProjectId]);
+
+  function startNewInSeries(sid: number) {
+    const s = seriesList.find((x) => x.id === sid);
+    setActiveEp(null);
+    setStageOverride(null);
+    setSelectedSeriesId(sid);
+    setNewCharShared(true);
+    setShowNewSeriesInput(false);
+    if (s) {
+      const autoName = `${s.name} - قسمت ${s.next_episode_number}`;
+      setEpName(autoName);
+      setAutoEpNameRefVal(autoName);
+    }
+  }
+
+  async function handleCreateSeriesInline() {
+    const nm = newSeriesName.trim();
+    if (!nm) return;
+    const pid = activeProject?.id ?? 1;
+    try {
+      const created = await api.createSeries({ project_id: pid, name: nm });
+      const nextList = await api.listSeries(pid);
+      setSeriesList(nextList);
+      setSelectedSeriesId(created.id);
+      setShowNewSeriesInput(false);
+      setNewSeriesName("");
+      setNewCharShared(true);
+      const autoName = `${created.name} - قسمت ${created.next_episode_number}`;
+      if (!epName.trim() || epName === autoEpNameRefVal) {
+        setEpName(autoName);
+        setAutoEpNameRefVal(autoName);
+      }
+      notify(`مجموعه «${created.name}» ساخته شد.`);
+    } catch (e: unknown) {
+      notify((e as Error).message, true);
+    }
+  }
+
   useEffect(() => {
     loadCore().catch((e) => notify(e.message, true));
   }, [loadCore, notify]);
@@ -202,15 +261,19 @@ export default function App() {
     setActiveEp(null);
     setStageOverride(null);
     setShowEpisodes(false);
+    setSelectedSeriesId(null);
+    setShowNewSeriesInput(false);
+    setAutoEpNameRefVal("");
     try {
       localStorage.setItem("anim_studio_last_project", String(pid));
     } catch {
       /* ignore */
     }
     try {
-      const [a, eps] = await Promise.all([api.getAssets(pid), api.listEpisodes(pid)]);
+      const [a, eps, sers] = await Promise.all([api.getAssets(pid), api.listEpisodes(pid), api.listSeries(pid)]);
       setAssets(a);
       setEpisodes(eps);
+      setSeriesList(sers);
     } catch (e: unknown) {
       notify((e as Error).message, true);
     }
@@ -455,6 +518,7 @@ export default function App() {
         audio_sec: sec,
         project_id: pid,
         directing_style: mode === "narration" ? epStyle : undefined,
+        series_id: selectedSeriesId,
       });
       if (epAudioFile) {
         try {
@@ -479,6 +543,7 @@ export default function App() {
       setEpAudioFile(null);
       setFormError(null);
       setEpisodes(await api.listEpisodes(pid));
+      setSeriesList(await api.listSeries(pid));
       setProjects(await api.listProjects());
     } catch (e: unknown) {
       const msg = (e as Error).message;
@@ -518,12 +583,13 @@ export default function App() {
       setSubmitting(true);
       setFormError(null);
       try {
-        const ep = await api.createEpisodeFromExcel(pid, epName.trim(), file);
+        const ep = await api.createEpisodeFromExcel(pid, epName.trim(), file, { series_id: selectedSeriesId });
         setActiveEp(ep);
         setEpName("");
         setText("");
         setAudioSec("");
         setEpisodes(await api.listEpisodes(pid));
+        setSeriesList(await api.listSeries(pid));
         setProjects(await api.listProjects());
         notify(
           ep.workflow_stage === "prompts"
@@ -875,36 +941,155 @@ export default function App() {
                 مدیریت همه ({episodes.length})
               </button>
             </div>
-            {episodes.map((ep) => (
-              <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
-                <button
-                  className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
-                  onClick={() => selectEpisode(ep.id)}
-                >
-                  <span className="ep-item-title">{ep.name}</span>
-                  <span className="ep-item-date">
-                    {ep.date_label}
-                    {ep.status === "stopped"
-                      ? " · متوقف"
-                      : ep.status === "done"
-                      ? " · تکمیل"
-                      : ep.status === "running"
-                      ? " · در حال اجرا"
-                      : ep.status === "draft"
-                      ? " · پیش‌نویس"
-                      : ""}
-                  </span>
-                </button>
-                <button
-                  className="sm ghost"
-                  style={{ minHeight: 30, padding: "0 6px" }}
-                  onClick={() => setConfirmDelEp(ep)}
-                  title="حذف از فهرست"
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
+            {seriesList.length > 0 ? (
+              <>
+                {seriesList.map((s) => {
+                  const sEps = episodes
+                    .filter((ep) => ep.series_id === s.id)
+                    .sort((a, b) => (a.episode_number ?? a.id) - (b.episode_number ?? b.id));
+                  const isCollapsed = Boolean(collapsedSeries[s.id]);
+                  return (
+                    <div key={s.id} className="series-sidebar-group">
+                      <div className="series-sidebar-head">
+                        <button
+                          type="button"
+                          className="series-sidebar-toggle"
+                          onClick={() => setCollapsedSeries((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
+                        >
+                          {isCollapsed ? <ChevronLeft size={13} /> : <ChevronDown size={13} />}
+                          <Folder size={13} color="var(--accent)" />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.name}</span>
+                          <span className="muted" style={{ fontSize: 11, fontWeight: 500 }}>({sEps.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          style={{ minHeight: 22, height: 22, width: 22, padding: 0, borderRadius: 6 }}
+                          title={`تنظیمات و حذف «${s.name}»`}
+                          onClick={() => {
+                            setEpisodesModalInit({ seriesId: s.id, tab: "settings" });
+                            setShowEpisodes(true);
+                          }}
+                        >
+                          <SettingsIcon size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          style={{ minHeight: 22, height: 22, width: 22, padding: 0, borderRadius: 6 }}
+                          title={`افزودن قسمت ${s.next_episode_number} به «${s.name}»`}
+                          onClick={() => startNewInSeries(s.id)}
+                        >
+                          <Plus size={13} />
+                        </button>
+                      </div>
+                      {!isCollapsed && sEps.length > 0 && (
+                        <div className="series-sidebar-items">
+                          {sEps.map((ep) => (
+                            <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+                              <button
+                                className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
+                                onClick={() => selectEpisode(ep.id)}
+                              >
+                                <span className="ep-item-title">{ep.name}</span>
+                                <span className="ep-item-date">
+                                  {ep.date_label}
+                                  {ep.status === "stopped"
+                                    ? " · متوقف"
+                                    : ep.status === "done"
+                                    ? " · تکمیل"
+                                    : ep.status === "running"
+                                    ? " · در حال اجرا"
+                                    : ep.status === "draft"
+                                    ? " · پیش‌نویس"
+                                    : ""}
+                                </span>
+                              </button>
+                              <button
+                                className="sm ghost"
+                                style={{ minHeight: 30, padding: "0 6px" }}
+                                onClick={() => setConfirmDelEp(ep)}
+                                title="حذف از فهرست"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {episodes.some((ep) => !ep.series_id) && (
+                  <>
+                    <div className="muted" style={{ fontSize: 11.5, fontWeight: 600, padding: "6px 4px 4px" }}>سایر قسمت‌ها</div>
+                    {episodes
+                      .filter((ep) => !ep.series_id)
+                      .map((ep) => (
+                        <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+                          <button
+                            className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
+                            onClick={() => selectEpisode(ep.id)}
+                          >
+                            <span className="ep-item-title">{ep.name}</span>
+                            <span className="ep-item-date">
+                              {ep.date_label}
+                              {ep.status === "stopped"
+                                ? " · متوقف"
+                                : ep.status === "done"
+                                ? " · تکمیل"
+                                : ep.status === "running"
+                                ? " · در حال اجرا"
+                                : ep.status === "draft"
+                                ? " · پیش‌نویس"
+                                : ""}
+                            </span>
+                          </button>
+                          <button
+                            className="sm ghost"
+                            style={{ minHeight: 30, padding: "0 6px" }}
+                            onClick={() => setConfirmDelEp(ep)}
+                            title="حذف از فهرست"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      ))}
+                  </>
+                )}
+              </>
+            ) : (
+              episodes.map((ep) => (
+                <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+                  <button
+                    className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
+                    onClick={() => selectEpisode(ep.id)}
+                  >
+                    <span className="ep-item-title">{ep.name}</span>
+                    <span className="ep-item-date">
+                      {ep.date_label}
+                      {ep.status === "stopped"
+                        ? " · متوقف"
+                        : ep.status === "done"
+                        ? " · تکمیل"
+                        : ep.status === "running"
+                        ? " · در حال اجرا"
+                        : ep.status === "draft"
+                        ? " · پیش‌نویس"
+                        : ""}
+                    </span>
+                  </button>
+                  <button
+                    className="sm ghost"
+                    style={{ minHeight: 30, padding: "0 6px" }}
+                    onClick={() => setConfirmDelEp(ep)}
+                    title="حذف از فهرست"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))
+            )}
           </aside>
         )}
 
@@ -1049,7 +1234,7 @@ export default function App() {
                 </div>
               )}
 
-              <div className="grid-2" style={{ gridTemplateColumns: mode === "narration" ? "2fr 1fr" : "1fr" }}>
+              <div className="grid-2" style={{ gridTemplateColumns: mode === "narration" ? "1.35fr 1fr 0.8fr" : "1.5fr 1fr" }}>
                 <div className="field">
                   <label>نام قسمت</label>
                   <input
@@ -1058,6 +1243,45 @@ export default function App() {
                     value={epName}
                     onChange={(e) => setEpName(e.target.value)}
                   />
+                </div>
+                <div className="field">
+                  <label>مجموعه (اختیاری)</label>
+                  <select
+                    value={showNewSeriesInput ? "__new__" : (selectedSeriesId ? String(selectedSeriesId) : "")}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "__new__") {
+                        setShowNewSeriesInput(true);
+                        return;
+                      }
+                      setShowNewSeriesInput(false);
+                      if (!v) {
+                        setSelectedSeriesId(null);
+                        if (epName === autoEpNameRefVal) {
+                          setEpName("");
+                          setAutoEpNameRefVal("");
+                        }
+                        return;
+                      }
+                      const sid = Number(v);
+                      setSelectedSeriesId(sid);
+                      setNewCharShared(true);
+                      const s = seriesList.find((x) => x.id === sid);
+                      if (s && (!epName.trim() || epName === autoEpNameRefVal)) {
+                        const autoN = `${s.name} - قسمت ${s.next_episode_number}`;
+                        setEpName(autoN);
+                        setAutoEpNameRefVal(autoN);
+                      }
+                    }}
+                  >
+                    <option value="">قسمت مستقل</option>
+                    {seriesList.map((s) => (
+                      <option key={s.id} value={String(s.id)}>
+                        {s.name} ({s.episode_count} قسمت)
+                      </option>
+                    ))}
+                    <option value="__new__">+ مجموعه جدید...</option>
+                  </select>
                 </div>
                 {mode === "narration" && (
                   <div className="field">
@@ -1073,6 +1297,26 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {showNewSeriesInput && (
+                <div className="row" style={{ gap: 8, marginBottom: 12 }}>
+                  <input
+                    type="text"
+                    placeholder="نام مجموعه جدید (مثلاً: تمدن آمریکا)"
+                    value={newSeriesName}
+                    onChange={(e) => setNewSeriesName(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") handleCreateSeriesInline(); }}
+                    style={{ flex: 1, minWidth: 200 }}
+                    autoFocus
+                  />
+                  <button type="button" className="sm primary" disabled={!newSeriesName.trim()} onClick={handleCreateSeriesInline}>
+                    ساخت مجموعه
+                  </button>
+                  <button type="button" className="sm ghost" onClick={() => { setShowNewSeriesInput(false); setNewSeriesName(""); }}>
+                    انصراف
+                  </button>
+                </div>
+              )}
 
               {mode === "narration" && (
                 <div className="field">
@@ -1133,11 +1377,30 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Optional Pre-creation Special Episode Characters */}
+              {/* Optional Pre-creation Special Characters & Shared Series Assets */}
               <div className="field">
                 <div className="spread" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <label style={{ margin: 0 }}>کاراکتر خاص این قسمت</label>
+                  <label style={{ margin: 0 }}>
+                    {selectedSeriesId ? "کاراکتر و آبجکت مشترک / خاص" : "کاراکتر خاص این قسمت"}
+                  </label>
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {(seriesList.find((s) => s.id === selectedSeriesId)?.assets || []).map((sa) => {
+                      const cleanTag = (sa.tag || sa.english_tag || sa.name).replace(/^[@#]+/, "");
+                      return (
+                        <span key={`sa-${sa.id}`} className="pending-char-chip" title={sa.kind === "object" ? `آبجکت مشترک: ${sa.name}` : `کاراکتر مشترک: ${sa.name}`}>
+                          {sa.url && <img src={sa.url} alt={sa.name} />}
+                          <button
+                            type="button"
+                            className="pending-char-tag"
+                            dir="ltr"
+                            title={`درج @${cleanTag} در متن`}
+                            onClick={() => insertTagInMainText(cleanTag)}
+                          >
+                            @{cleanTag}
+                          </button>
+                        </span>
+                      );
+                    })}
                     {pendingChars.map((c) => {
                       const cleanTag = (c.tag || c.name).replace(/^[@#]+/, "");
                       return (
@@ -1218,14 +1481,54 @@ export default function App() {
                       placeholder="توضیح کوتاه (اختیاری)"
                       style={{ minWidth: 130, flex: 1.1, minHeight: 32, padding: "4px 9px", fontSize: 12.5 }}
                     />
+                    {selectedSeriesId && (
+                      <>
+                        <select
+                          value={newCharKind}
+                          onChange={(e) => setNewCharKind(e.target.value as "character" | "object")}
+                          style={{ width: "auto", minWidth: 84, minHeight: 32, padding: "3px 6px", fontSize: 12 }}
+                        >
+                          <option value="character">کاراکتر</option>
+                          <option value="object">آبجکت</option>
+                        </select>
+                        <label className="row" style={{ gap: 4, fontSize: 12, cursor: "pointer", whiteSpace: "nowrap" }}>
+                          <input
+                            type="checkbox"
+                            checked={newCharShared}
+                            onChange={(e) => setNewCharShared(e.target.checked)}
+                          />
+                          <span>مشترک مجموعه</span>
+                        </label>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="sm primary"
                       disabled={!newCharFile || !newCharName.trim()}
-                      onClick={() => {
+                      onClick={async () => {
                         if (!newCharFile || !newCharName.trim()) return;
                         const nm = newCharName.trim();
                         const tg = (newCharTag.trim() || nm).replace(/^[@#]+/, "");
+                        if (selectedSeriesId && newCharShared) {
+                          try {
+                            await api.uploadSeriesAsset(selectedSeriesId, newCharFile, {
+                              name: nm,
+                              tag: tg,
+                              kind: newCharKind,
+                              description: newCharDesc.trim(),
+                            });
+                            await refreshSeries();
+                            setNewCharFile(null);
+                            setNewCharName("");
+                            setNewCharTag("");
+                            setNewCharDesc("");
+                            setShowNewCharForm(false);
+                            notify(`«${nm}» با تگ @${tg} به مجموعه اضافه شد.`);
+                          } catch (e: unknown) {
+                            notify((e as Error).message, true);
+                          }
+                          return;
+                        }
                         const previewUrl = URL.createObjectURL(newCharFile);
                         setPendingChars((prev) => [
                           ...prev,
@@ -1444,6 +1747,7 @@ export default function App() {
                 }
                 refreshActive();
               }}
+              onSeriesRefresh={refreshSeries}
               onBackToGallery={activeEp.status !== "draft" ? () => setStageOverride(3) : undefined}
               onNotify={notify}
             />
@@ -1476,8 +1780,12 @@ export default function App() {
       {showEpisodes && (
         <EpisodesManager
           episodes={episodes}
+          seriesList={seriesList}
+          projectId={activeProject?.id ?? 1}
           activeId={activeEp?.id}
           imagesPerPlan={effectiveIpp}
+          initialSeriesId={episodesModalInit?.seriesId}
+          initialSeriesTab={episodesModalInit?.tab}
           onOpen={(ep) => {
             setStageOverride(null);
             setActiveEp(ep);
@@ -1486,7 +1794,12 @@ export default function App() {
             if (activeEp?.id === id) setActiveEp(null);
           }}
           onRefresh={refreshActive}
-          onClose={() => setShowEpisodes(false)}
+          onSeriesRefresh={refreshSeries}
+          onStartNewInSeries={startNewInSeries}
+          onClose={() => {
+            setShowEpisodes(false);
+            setEpisodesModalInit(null);
+          }}
           onNotify={notify}
         />
       )}

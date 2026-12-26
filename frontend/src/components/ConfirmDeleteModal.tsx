@@ -7,6 +7,9 @@ interface Props {
   extraWarning?: string;
   steps?: 1 | 2;
   busy?: boolean;
+  optionLabel?: string;
+  optionChecked?: boolean;
+  onOptionChange?: (checked: boolean) => void;
   onConfirm: () => void | Promise<void>;
   onCancel: () => void;
 }
@@ -17,6 +20,9 @@ export function ConfirmDeleteModal({
   extraWarning,
   steps = 2,
   busy = false,
+  optionLabel,
+  optionChecked = false,
+  onOptionChange,
   onConfirm,
   onCancel,
 }: Props) {
@@ -59,6 +65,17 @@ export function ConfirmDeleteModal({
                 {extraWarning ? ` ${extraWarning}` : ""}
               </span>
             </div>
+          )}
+
+          {optionLabel && onOptionChange && (
+            <label className="row" style={{ gap: 7, cursor: "pointer", fontSize: 12.5 }}>
+              <input
+                type="checkbox"
+                checked={optionChecked}
+                onChange={(e) => onOptionChange(e.target.checked)}
+              />
+              <span>{optionLabel}</span>
+            </label>
           )}
 
           <div className="spread" style={{ gap: 8 }}>

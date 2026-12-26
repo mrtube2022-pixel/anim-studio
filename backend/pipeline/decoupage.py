@@ -353,10 +353,18 @@ def parse_decoupage_items(text: str) -> tuple[list[dict], str]:
 
 def _renumber(plans: list[dict]) -> list[dict]:
     seen = set()
+    expected = 1
     for i, p in enumerate(plans, 1):
-        if not p.get("number") or p["number"] in seen:
-            p["number"] = i
-        seen.add(p["number"])
+        n = p.get("number")
+        # Fix Persian Word RTL digit-reversed plan numbers (e.g. 41 -> 14, 51 -> 15)
+        if n and len(str(int(n))) >= 2 and str(int(n)) == str(expected)[::-1] and expected not in seen:
+            n = expected
+            p["number"] = n
+        if not n or n in seen:
+            n = i
+            p["number"] = n
+        seen.add(n)
+        expected = int(n) + 1
     return plans
 
 
@@ -1001,6 +1009,7 @@ def build_prompt_gen_prompt(
     exclude_episode_id: int | None = None,
     characters: list[dict] | None = None,
     visual_bible: str = "",
+    series_context: str = "",
 ) -> tuple[str, str]:
     style_key = directing_style or "balanced"
     style_guidance = DIRECTING_STYLES.get(style_key, DIRECTING_STYLES["balanced"])
@@ -1019,6 +1028,12 @@ def build_prompt_gen_prompt(
         system += (
             "\n\nکتابچه سبک کارگردانی آموخته‌شده این پروژه (برای لحن و فضای بصری الهام بگیر، اما صحنه تکراری کپی نکن):\n"
             f"{playbook[:4500]}"
+        )
+
+    if (series_context or "").strip():
+        system += (
+            "\n\nزمینه داستانی مجموعه (برای پیوستگی همه قسمت‌ها):\n"
+            f"{series_context.strip()[:1200]}"
         )
 
     if (visual_bible or "").strip():
@@ -1054,10 +1069,11 @@ def build_prompt_gen_prompt(
             ds = (ch.get("description") or "").strip()
             if not nm and not tg:
                 continue
-            char_lines.append(f"- {nm} (@{tg})" + (f": {ds}" if ds else ""))
+            prefix = "[آبجکت] " if ch.get("kind") == "object" else ""
+            char_lines.append(f"- {prefix}{nm} (@{tg})" + (f": {ds}" if ds else ""))
         if char_lines:
             system += (
-                "\n\nکاراکترهای خاص این قسمت (در صورت حضور هر کاراکتر در دکوپاژ پلان، تگ @ آن را داخل پرامپت فارسی و انگلیسی حفظ کن):\n"
+                "\n\nکاراکترها و آبجکت‌های مشترک/خاص این قسمت (در صورت حضور هر مورد در دکوپاژ پلان، تگ @ آن را داخل پرامپت فارسی و انگلیسی حفظ کن):\n"
                 + "\n".join(char_lines)
             )
 
@@ -1113,6 +1129,7 @@ async def generate_prompts_for_plans(
     characters: list[dict] | None = None,
     visual_bible: str = "",
     run_critic: bool = False,
+    series_context: str = "",
 ):
     """Generate prompt_fa (frame_text) and prompt_en for Stage-1 decoupage plans."""
     if not plans:
@@ -1122,6 +1139,7 @@ async def generate_prompts_for_plans(
         plans, limit, project_id=project_id, directing_style=directing_style,
         feedback=feedback, exclude_episode_id=exclude_episode_id,
         characters=characters, visual_bible=visual_bible,
+        series_context=series_context,
     )
     text = await provider.generate_text(system, user)
     parsed: list[dict] = []
@@ -1210,21 +1228,24 @@ async def extract_episode_visual_bible(
     plans: list[dict],
     characters: list[dict] | None = None,
     project_id: int = 1,
+    series_context: str = "",
 ) -> str:
     """Extract a concise visual continuity bible for an episode."""
     if not plans:
         return ""
     proj = db.get_project(project_id)
     parts: list[str] = []
+    if (series_context or "").strip():
+        parts.append("زمینه داستانی مجموعه:\n" + series_context.strip()[:1200])
     if proj and (proj.get("style_playbook") or "").strip() and proj.get("style_playbook_enabled", True):
         parts.append("سبک پروژه:\n" + proj["style_playbook"].strip()[:1200])
     if characters:
         c_lines = [
-            f"- {ch.get('name', '')} (@{(ch.get('tag') or ch.get('english_tag') or '').lstrip('@#')})"
+            f"- {'[آبجکت] ' if ch.get('kind') == 'object' else ''}{ch.get('name', '')} (@{(ch.get('tag') or ch.get('english_tag') or '').lstrip('@#')})"
             + (f": {ch.get('description')}" if ch.get("description") else "")
             for ch in characters
         ]
-        parts.append("کاراکترهای خاص قسمت:\n" + "\n".join(c_lines))
+        parts.append("کاراکترها و آبجکت‌های قسمت/مجموعه:\n" + "\n".join(c_lines))
     p_lines = [
         f"پلان {p.get('number') or i}: "
         + (
@@ -1260,6 +1281,12 @@ async def critique_and_refine_prompts(
     if not plans:
         return plans
     user_parts: list[str] = []
+    if (series_context or "").strip():
+        system += (
+            "\n\nزمینه داستانی مجموعه (برای پیوستگی همه قسمت‌ها):\n"
+            f"{series_context.strip()[:1200]}"
+        )
+
     if (visual_bible or "").strip():
         user_parts.append(f"شناسنامه بصری قسمت:\n{visual_bible.strip()[:1800]}")
     if characters:

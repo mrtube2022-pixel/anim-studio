@@ -31,6 +31,7 @@ interface Props {
   forcedStage?: "decoupage" | "prompts" | null;
   freeStageTesting?: boolean;
   onUpdated: (ep: Episode, startedImages?: boolean) => void;
+  onSeriesRefresh?: () => void;
   onBackToGallery?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -174,6 +175,7 @@ export function DecoupageEditor({
   forcedStage,
   freeStageTesting,
   onUpdated,
+  onSeriesRefresh,
   onBackToGallery,
   onNotify,
 }: Props) {
@@ -189,6 +191,7 @@ export function DecoupageEditor({
   const [bibleOpen, setBibleOpen] = useState(Boolean(episode.visual_bible));
   const [buildingBible, setBuildingBible] = useState(false);
   const [splitting, setSplitting] = useState(false);
+  const [expanding, setExpanding] = useState(false);
   const [rawModeRows, setRawModeRows] = useState<Record<number, boolean>>({});
   const [showRedoBox, setShowRedoBox] = useState(episode.plans.length === 0 || Boolean(episode.error));
   const [feedback, setFeedback] = useState("");
@@ -625,13 +628,55 @@ export function DecoupageEditor({
     }
   }
 
-  const anyBusy = busy || generatingPrompts || syncingExcel || importingExcel || buildingBible || splitting;
+  async function handleExpandDecoupages() {
+    const valid = validPlans();
+    if (!valid.length) {
+      onNotify("هیچ پلانی برای تفکیک وجود ندارد.", true);
+      return;
+    }
+    setExpanding(true);
+    try {
+      await api.putPlans(episode.id, valid);
+      const updated = await api.expandDecoupages(episode.id);
+      onUpdated(updated);
+      onNotify(`شات‌های انتخاب‌شده به ${updated.plans.length} ردیف مستقل باز شدند.`);
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setExpanding(false);
+    }
+  }
+
+  const anyBusy = busy || generatingPrompts || syncingExcel || importingExcel || buildingBible || splitting || expanding;
   const totalExpandedShots = plans.reduce((acc, p) => {
     const parsed = splitDecoupageOptions(p.decoupage_text);
     if (parsed.items.length <= 1) return acc + 1;
     const sel = parseSelectedIndices(p.selected_decoupages, parsed.items.length);
     return acc + Math.max(1, sel.length);
   }, 0);
+  const hasUnexpandedMulti = plans.some((p) => splitDecoupageOptions(p.decoupage_text).items.length >= 2);
+  const allPlanTags = (() => {
+    const seen = new Set<string>();
+    const out: { key: string; name: string; tag: string; english_tag: string; isObject: boolean }[] = [];
+    for (const c of episode.characters || []) {
+      const k = (c.english_tag || c.tag || c.name || "").trim().replace(/^[@#]+/, "").toLowerCase();
+      if (k) seen.add(k);
+      out.push({ key: `e-${c.id}`, name: c.name, tag: c.tag, english_tag: c.english_tag, isObject: false });
+    }
+    for (const sa of episode.series_assets || []) {
+      const k = (sa.english_tag || sa.tag || sa.name || "").trim().replace(/^[@#]+/, "").toLowerCase();
+      if (k && seen.has(k)) continue;
+      if (k) seen.add(k);
+      out.push({
+        key: `s-${sa.id}`,
+        name: sa.name,
+        tag: sa.tag,
+        english_tag: sa.english_tag,
+        isObject: sa.kind === "object",
+      });
+    }
+    return out;
+  })();
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -830,11 +875,12 @@ export function DecoupageEditor({
         </div>
       </div>
 
-      {/* Special Episode Characters (tagged references) */}
+      {/* Special Episode Characters & Shared Series Assets (tagged references) */}
       <EpisodeCharactersPanel
         episode={episode}
         projectRefs={projectRefs}
         onEpisodeChange={(ep) => onUpdated(ep)}
+        onSeriesRefresh={onSeriesRefresh}
         onNotify={onNotify}
         onInsertTag={(formattedTag) => {
           const f = focusedCellRef.current;
@@ -1000,6 +1046,18 @@ export function DecoupageEditor({
         <div className="spread" style={{ marginBottom: 14 }}>
           <strong style={{ fontSize: 15 }}>جدول دکوپاژ</strong>
           <div className="row" style={{ gap: 8 }}>
+            {stage === "prompts" && hasUnexpandedMulti && !isCompletedOrStarted && (
+              <button
+                type="button"
+                className="sm"
+                disabled={anyBusy}
+                onClick={handleExpandDecoupages}
+                title="باز کردن دکوپاژهای انتخاب‌شده به ردیف‌های مستقل در مرحله پرامپت"
+              >
+                {expanding ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                تفکیک به {toPersianDigits(totalExpandedShots)} ردیف پرامپت
+              </button>
+            )}
             {stage === "decoupage" && !isCompletedOrStarted && (
               <button
                 type="button"
@@ -1135,7 +1193,7 @@ export function DecoupageEditor({
                               )}
                             </div>
                             <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                              {(episode.characters || []).map((c) => {
+                              {allPlanTags.map((c) => {
                                 const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
                                 const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
                                 const isUsed = [rawTag, c.english_tag || "", c.name || ""]
@@ -1143,7 +1201,7 @@ export function DecoupageEditor({
                                   .some((t) => Boolean(t) && hay.includes(t));
                                 return (
                                   <button
-                                    key={c.id}
+                                    key={c.key}
                                     type="button"
                                     className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
                                     dir="ltr"
@@ -1263,41 +1321,99 @@ export function DecoupageEditor({
                       }}
                       onChange={(e) => updatePlan(i, { narration: e.target.value })}
                     />
-                    <div className="spread" style={{ gap: 6, flexWrap: "wrap", marginTop: 2 }}>
-                      <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
-                      {(episode.characters || []).length > 0 && (
-                        <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                          {(episode.characters || []).map((c) => {
-                            const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
-                            const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
-                            const isUsed = [rawTag, c.english_tag || "", c.name || ""]
-                              .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
-                              .some((t) => Boolean(t) && hay.includes(t));
-                            return (
-                              <button
-                                key={c.id}
-                                type="button"
-                                className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
-                                dir="ltr"
-                                title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
-                                onClick={() => insertTagIntoPlan(i, "frame_text", rawTag)}
-                              >
-                                @{rawTag}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={p.decoupage_text || ""}
-                      placeholder="دکوپاژ مربوط به این بخش..."
-                      onFocus={(e) => {
-                        focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
-                      }}
-                      onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
-                    />
+                    {(() => {
+                      const parsed = splitDecoupageOptions(p.decoupage_text);
+                      const isMulti = parsed.items.length >= 2 && parsed.kind !== "single";
+                      const sel = isMulti ? parseSelectedIndices(p.selected_decoupages, parsed.items.length) : [];
+                      const editOpt = (optIdx: number, val: string) => {
+                        if (parsed.kind === "single") return;
+                        const nextItems = parsed.items.map((it, oi) => (oi === optIdx ? val : it));
+                        updatePlan(i, { decoupage_text: serializeOptions(nextItems, parsed.kind) });
+                      };
+                      return (
+                        <>
+                          <div className="spread" style={{ gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
+                              {isMulti && sel.length >= 2 && (
+                                <span className="pill ok" style={{ fontSize: 10.5, padding: "1px 7px" }}>
+                                  {toPersianDigits(sel.length)} شات انتخاب‌شده
+                                </span>
+                              )}
+                            </div>
+                            {allPlanTags.length > 0 && (
+                              <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                                {allPlanTags.map((c) => {
+                                  const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                                  const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
+                                  const isUsed = [rawTag, c.english_tag || "", c.name || ""]
+                                    .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
+                                    .some((t) => Boolean(t) && hay.includes(t));
+                                  return (
+                                    <button
+                                      key={c.key}
+                                      type="button"
+                                      className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
+                                      dir="ltr"
+                                      title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
+                                      onClick={() => insertTagIntoPlan(i, "frame_text", rawTag)}
+                                    >
+                                      @{rawTag}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                          {isMulti ? (
+                            sel.length === 0 ? (
+                              <div className="muted" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, border: "1px dashed var(--border)" }}>
+                                هیچ دکوپاژی انتخاب نشده — پرامپت از متن نریشن ساخته می‌شود
+                              </div>
+                            ) : sel.length === 1 ? (
+                              <textarea
+                                rows={2}
+                                value={parsed.items[sel[0]] || ""}
+                                placeholder="دکوپاژ انتخاب‌شده..."
+                                onFocus={(e) => {
+                                  focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget, optionIdx: sel[0] };
+                                }}
+                                onChange={(e) => editOpt(sel[0], e.target.value)}
+                              />
+                            ) : (
+                              <div className="dec-option-list">
+                                {sel.map((optIdx, pos) => (
+                                  <div key={optIdx} className="dec-option-item">
+                                    <span className="dec-option-num" style={{ marginTop: 5 }}>
+                                      {toPersianDigits(pos + 1)}
+                                    </span>
+                                    <textarea
+                                      rows={2}
+                                      className="dec-option-input"
+                                      value={parsed.items[optIdx] || ""}
+                                      onFocus={(e) => {
+                                        focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget, optionIdx: optIdx };
+                                      }}
+                                      onChange={(e) => editOpt(optIdx, e.target.value)}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            )
+                          ) : (
+                            <textarea
+                              rows={2}
+                              value={p.decoupage_text || ""}
+                              placeholder="دکوپاژ مربوط به این بخش..."
+                              onFocus={(e) => {
+                                focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
+                              }}
+                              onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
+                            />
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
 
                   {/* Stage 2 Column 3 & 4: Persian Prompt + English Prompt */}

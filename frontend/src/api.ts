@@ -280,9 +280,37 @@ export interface ExcelFilesInfo {
   prompts_name: string;
 }
 
+export interface SeriesAsset {
+  id: number;
+  series_id: number;
+  kind: "character" | "object";
+  scope?: "series";
+  name: string;
+  tag: string;
+  english_tag: string;
+  description: string;
+  url: string;
+  created_at?: string;
+}
+
+export interface Series {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string;
+  directing_style?: string;
+  episode_count: number;
+  next_episode_number: number;
+  assets: SeriesAsset[];
+  created_at?: string;
+}
+
 export interface EpisodeSummary {
   id: number;
   project_id?: number;
+  series_id?: number | null;
+  series_name?: string;
+  episode_number?: number | null;
   name: string;
   date_label: string;
   status: string;
@@ -321,6 +349,8 @@ export interface PremiereBridgeStatus {
 export interface EpisodeCharacter {
   id: number;
   episode_id: number;
+  kind?: "character" | "object";
+  scope?: "episode" | "series";
   name: string;
   tag: string;
   english_tag: string;
@@ -342,6 +372,7 @@ export interface Episode extends EpisodeSummary {
   smart_analysis?: string;
   visual_bible?: string;
   premiere_xml_exists?: boolean;
+  series_assets?: SeriesAsset[];
   characters?: EpisodeCharacter[];
 }
 
@@ -566,6 +597,8 @@ export const api = {
     audio_sec?: number | null;
     project_id?: number;
     directing_style?: DirectingStyle;
+    series_id?: number | null;
+    episode_number?: number | null;
   }) => req<Episode>("/api/episodes", json("POST", body)),
   createQuickTestEpisode: (body: {
     project_id?: number;
@@ -573,16 +606,49 @@ export const api = {
     target_stage?: number;
     prompt_text?: string;
   }) => req<Episode>("/api/episodes/quick_test", json("POST", body)),
-  createEpisodeFromExcel: (projectId: number, name: string, file: File) => {
+  createEpisodeFromExcel: (
+    projectId: number,
+    name: string,
+    file: File,
+    opts?: { series_id?: number | null; episode_number?: number | null }
+  ) => {
     const fd = new FormData();
     fd.append("project_id", String(projectId));
     fd.append("name", name);
     fd.append("file", file);
+    if (opts?.series_id) fd.append("series_id", String(opts.series_id));
+    if (opts?.episode_number) fd.append("episode_number", String(opts.episode_number));
     return req<Episode>("/api/episodes/from_excel", { method: "POST", body: fd });
   },
   renameEpisode: (id: number, name: string) => req<Episode>(`/api/episodes/${id}`, json("PUT", { name })),
-  updateEpisode: (id: number, body: { name?: string; audio_sec?: number | null }) =>
-    req<Episode>(`/api/episodes/${id}`, json("PUT", body)),
+  updateEpisode: (
+    id: number,
+    body: { name?: string; audio_sec?: number | null; series_id?: number | null; episode_number?: number | null }
+  ) => req<Episode>(`/api/episodes/${id}`, json("PUT", body)),
+  listSeries: (projectId = 1) => req<Series[]>(`/api/series?project_id=${projectId}`),
+  createSeries: (body: { project_id?: number; name: string; description?: string; directing_style?: string }) =>
+    req<Series>("/api/series", json("POST", body)),
+  updateSeries: (id: number, body: { name?: string; description?: string; directing_style?: string }) =>
+    req<Series>(`/api/series/${id}`, json("PUT", body)),
+  deleteSeries: (id: number) => req<{ ok: boolean }>(`/api/series/${id}`, { method: "DELETE" }),
+  uploadSeriesAsset: (
+    sid: number,
+    file: File,
+    opts: { name: string; tag?: string; kind?: "character" | "object"; description?: string }
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("name", opts.name);
+    if (opts.tag) fd.append("tag", opts.tag);
+    if (opts.kind) fd.append("kind", opts.kind);
+    if (opts.description) fd.append("description", opts.description);
+    return req<Series>(`/api/series/${sid}/assets`, { method: "POST", body: fd });
+  },
+  updateSeriesAsset: (
+    aid: number,
+    body: { name?: string; tag?: string; kind?: "character" | "object"; description?: string }
+  ) => req<Series>(`/api/series_assets/${aid}`, json("PUT", body)),
+  deleteSeriesAsset: (aid: number) => req<Series>(`/api/series_assets/${aid}`, { method: "DELETE" }),
   duplicateEpisode: (id: number) => req<Episode>(`/api/episodes/${id}/duplicate`, { method: "POST" }),
   editEpisode: (id: number) => req<Episode>(`/api/episodes/${id}/edit`, { method: "POST" }),
   stopEpisode: (id: number) => req<Episode>(`/api/episodes/${id}/stop`, { method: "POST" }),
@@ -593,6 +659,8 @@ export const api = {
     id: number,
     body?: { feedback?: string; directing_style?: DirectingStyle }
   ) => req<Episode>(`/api/episodes/${id}/generate_prompts`, json("POST", body || {})),
+  expandDecoupages: (id: number) =>
+    req<Episode>(`/api/episodes/${id}/expand_decoupages`, { method: "POST" }),
   excelDownloadUrl: (id: number, stage: "decoupage" | "prompts") => `/api/episodes/${id}/excel?stage=${stage}`,
   openEpisodeExcel: (id: number, stage: "decoupage" | "prompts") =>
     req<{ ok: boolean; path: string }>(`/api/episodes/${id}/excel/open?stage=${stage}`, { method: "POST" }),
