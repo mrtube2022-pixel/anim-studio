@@ -514,6 +514,7 @@ def build_premiere_xml(
     min_sec: float = 1.5,
     video_clips: dict[int, dict] | None = None,
     video_mode: str = "images_only",
+    audio_mode: str = "full",
 ) -> tuple[Path, dict]:
     """Generate a Premiere Pro-compatible Final Cut Pro XML (xmeml v4) timeline.
 
@@ -531,6 +532,7 @@ def build_premiere_xml(
     v_mode = str(video_mode or "images_only").strip().lower()
     if v_mode not in ("images_only", "replace_with_videos", "video_overlay"):
         v_mode = "images_only"
+    a_mode = "trim_to_video" if str(audio_mode or "").strip().lower() == "trim_to_video" else "full"
 
     folder = (episode.get("folder") or "").strip()
     if not folder:
@@ -617,9 +619,16 @@ def build_premiere_xml(
         entry["start"] = cursor
         cursor += entry["dur_frames"]
         entry["end"] = cursor
-    total_frames = cursor
+    video_total_frames = cursor
+    audio_file_obj = Path(audio_path) if audio_path else None
+    ep_audio_sec = float(episode.get("audio_sec") or 0.0)
+    if a_mode == "full" and audio_file_obj and audio_file_obj.is_file() and ep_audio_sec > 0:
+        audio_frames = max(video_total_frames, round(ep_audio_sec * fps_val))
+    else:
+        audio_frames = video_total_frames
+    seq_total_frames = max(video_total_frames, audio_frames)
 
-    _sub(seq, "duration", total_frames)
+    _sub(seq, "duration", seq_total_frames)
     _add_rate(seq, fps_val)
     _add_timecode(seq, fps_val)
 
@@ -828,18 +837,18 @@ def build_premiere_xml(
             aci = ET.SubElement(atrack, "clipitem", id=f"audio_clip_{episode.get('id', 1)}")
             _sub(aci, "name", ap.name)
             _sub(aci, "enabled", "TRUE")
-            _sub(aci, "duration", total_frames)
+            _sub(aci, "duration", audio_frames)
             _add_rate(aci, fps_val)
             _sub(aci, "start", 0)
-            _sub(aci, "end", total_frames)
+            _sub(aci, "end", audio_frames)
             _sub(aci, "in", 0)
-            _sub(aci, "out", total_frames)
+            _sub(aci, "out", audio_frames)
 
             af = ET.SubElement(aci, "file", id=f"file_{file_id_counter}")
             _sub(af, "name", ap.name)
             _sub(af, "pathurl", _file_url(ap))
             _add_rate(af, fps_val)
-            _sub(af, "duration", total_frames)
+            _sub(af, "duration", audio_frames)
             _add_timecode(af, fps_val)
             afm = _sub(af, "media")
             afa = _sub(afm, "audio")
@@ -862,7 +871,7 @@ def build_premiere_xml(
         "images_included": total_images_placed,
         "videos_included": total_videos_placed,
         "tracks": num_tracks,
-        "duration_sec": round(total_frames / fps_val, 2),
+        "duration_sec": round(seq_total_frames / fps_val, 2),
         "fps": fps_val,
         "has_audio": has_audio,
         "timing_mode": mode,

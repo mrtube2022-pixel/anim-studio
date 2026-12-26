@@ -218,6 +218,75 @@ class AgentIntelligenceTests(unittest.TestCase):
         rr = mcp_server._handle_mcp_request({"jsonrpc": "2.0", "id": 5, "method": "resources/list"})
         self.assertTrue(any("ara://projects/" in x["uri"] for x in rr["result"]["resources"]))
 
+    def test_account_daily_usage_capsule_stats_and_cycle_avg(self):
+        from backend.providers import account_pool as pool
+
+        aid = db.ex(
+            "INSERT INTO accounts(kind,name,enabled,status,session_images,images_done,priority) "
+            "VALUES('web','کپسول تست',1,'ok',6,6,0)"
+        )
+        for _ in range(3):
+            pool.record_account_image_done(aid)
+
+        pool.mark_rate_limited(aid, 30, "limit reached")
+        row = db.one("SELECT avg_cycle_images, cycle_samples FROM accounts WHERE id=?", (aid,))
+        self.assertEqual(row["cycle_samples"], 1)
+        self.assertEqual(row["avg_cycle_images"], 6.0)
+
+        client = TestClient(app_mod.app)
+        res = client.get("/api/accounts")
+        self.assertEqual(res.status_code, 200, res.text)
+        acct = next(x for x in res.json()["accounts"] if x["id"] == aid)
+        self.assertEqual(acct["today_images"], 3)
+        self.assertEqual(acct["avg_cycle_images"], 6.0)
+        self.assertEqual(acct["typical_capacity"], 6)
+        self.assertEqual(acct["fill_pct"], 50)
+
+    def test_visual_qa_border_duplicate_and_regenerate_fix_hint(self):
+        from PIL import Image, ImageDraw
+        from backend.pipeline import visual_qa
+
+        # Build a letterboxed image (black bars top/bottom, rich center)
+        lb_path = self.tmp_path / "letterbox.png"
+        im_lb = Image.new("RGB", (400, 300), (0, 0, 0))
+        d = ImageDraw.Draw(im_lb)
+        for x in range(0, 400, 12):
+            d.rectangle([x, 40, x + 6, 260], fill=((x * 7) % 255, (x * 13) % 255, 180))
+        im_lb.save(lb_path)
+
+        res_lb = visual_qa.local_technical_qa(lb_path, 400, 300)
+        self.assertIn("letterbox_border", res_lb["issues"])
+        self.assertTrue(bool(res_lb["fix_hint"]))
+
+        # Near-duplicate sibling detection
+        dup_path = self.tmp_path / "dup.png"
+        im_lb.save(dup_path)
+        res_dup = visual_qa.local_technical_qa(dup_path, 400, 300, sibling_paths=[str(lb_path)])
+        self.assertIn("near_duplicate", res_dup["issues"])
+
+        # Regenerate with fix_hint persists regen_hint and clears old qa_* fields
+        eid = db.ex(
+            "INSERT INTO episodes(project_id,name,created_at,folder,mode,status) VALUES(1,'تست QA',?,?,'direct','done')",
+            (db.now(), str(self.tmp_path)),
+        )
+        pid = db.ex(
+            "INSERT INTO plans(episode_id,number,frame_text,prompt_en,status) VALUES(?,1,'صحنه','scene','done')",
+            (eid,),
+        )
+        iid = db.ex(
+            "INSERT INTO images(plan_id,idx,path,status,qa_score,qa_notes,qa_provider,qa_fix_hint,updated_at) "
+            "VALUES(?,1,?,'done',6.2,'border issue','gemini_vision','Remove black borders',?)",
+            (pid, str(lb_path), db.now()),
+        )
+        client = TestClient(app_mod.app)
+        r = client.post(f"/api/images/{iid}/regenerate", json={"fix_hint": "Remove black borders"})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = db.one("SELECT regen_hint, qa_score, qa_notes, qa_provider, qa_fix_hint FROM images WHERE id=?", (iid,))
+        self.assertEqual(row["regen_hint"], "Remove black borders")
+        self.assertIsNone(row["qa_score"])
+        self.assertEqual(row["qa_provider"], "")
+        self.assertEqual(row["qa_fix_hint"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

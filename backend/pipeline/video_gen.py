@@ -393,12 +393,18 @@ async def generate_plan_video(
     source_image = _resolve_source_image(int(plan_id), source_image_id)
     source_image_path = Path(source_image["path"]) if source_image and source_image.get("path") else None
 
-    final_prompt = (
-        (prompt or "").strip()
-        or (plan.get("prompt_en") or "").strip()
-        or (plan.get("frame_text") or "").strip()
-        or (plan.get("narration") or "").strip()
-    )
+    explicit_prompt = (prompt or "").strip()
+    if explicit_prompt:
+        final_prompt = explicit_prompt
+    else:
+        base_prompt = (plan.get("prompt_en") or "").strip() or (plan.get("frame_text") or "").strip()
+        vnote = (plan.get("video_note") or "").strip()
+        if base_prompt and vnote:
+            final_prompt = f"{base_prompt} — Motion: {vnote}"
+        elif vnote:
+            final_prompt = vnote
+        else:
+            final_prompt = base_prompt or (plan.get("narration") or "").strip()
     if not final_prompt:
         raise ValueError("پرامپت ویدیو خالی است.")
 

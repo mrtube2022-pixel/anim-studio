@@ -50,6 +50,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "web_browser_channel": "chrome",  # installed Chrome; falls back to bundled Chromium
     "web_temporary_chat": False,      # fresh regular new chats keep image generation enabled
     "web_headless": False,
+    "web_background_window": True,    # keep generation browser minimized in background (no popup tabs)
     "web_image_timeout_sec": 300,
     "max_rules_injected": 15,
     "words_per_sec": 2.5,         # narration reading speed for timing estimates

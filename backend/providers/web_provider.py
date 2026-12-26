@@ -277,7 +277,13 @@ async def _cdp_alive(port: int) -> bool:
         return False
 
 
-async def ensure_browser_running(account: dict, settings: dict, open_url: str | None = None, headless: bool | None = None) -> int:
+async def ensure_browser_running(
+    account: dict,
+    settings: dict,
+    open_url: str | None = None,
+    headless: bool | None = None,
+    background: bool | None = None,
+) -> int:
     """Ensure Chrome/Edge is running with remote debugging for this account profile."""
     profile = _resolve_profile_dir(account)
     profile.mkdir(parents=True, exist_ok=True)
@@ -295,6 +301,7 @@ async def ensure_browser_running(account: dict, settings: dict, open_url: str | 
         raise ProviderError("مرورگر Chrome یا Edge روی سیستم پیدا نشد. لطفاً Chrome نصب کنید یا setup.bat را اجرا نمایید.")
 
     use_headless = bool(settings.get("web_headless", False)) if headless is None else headless
+    use_bg = bool(settings.get("web_background_window", True)) if background is None else background
     args = [
         exe,
         "--remote-debugging-address=127.0.0.1",
@@ -309,6 +316,8 @@ async def ensure_browser_running(account: dict, settings: dict, open_url: str | 
     ]
     if use_headless:
         args.append("--headless=new")
+    elif use_bg:
+        args.append("--start-minimized")
     if open_url is None:
         try:
             open_url = load_selectors().get("new_chat_url", "https://chatgpt.com/")
@@ -320,6 +329,11 @@ async def ensure_browser_running(account: dict, settings: dict, open_url: str | 
     kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform.startswith("win"):
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        if not use_headless and use_bg:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+            kw["startupinfo"] = si
     else:
         kw["start_new_session"] = True
     subprocess.Popen(args, **kw)
@@ -393,6 +407,28 @@ class WebProvider(ChatGPTProvider):
         return self._locks.setdefault(str(self.profile), asyncio.Lock())
 
     # ---- page helpers ------------------------------------------------------
+    async def _minimize_page_window(self, page) -> None:
+        if not bool(self.settings.get("web_background_window", True)) or bool(self.settings.get("web_headless", False)):
+            return
+        cdp = None
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            win = await cdp.send("Browser.getWindowForTarget")
+            win_id = (win or {}).get("windowId")
+            if win_id is not None:
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": win_id, "bounds": {"windowState": "minimized"}},
+                )
+        except Exception:
+            pass
+        finally:
+            if cdp is not None:
+                try:
+                    await cdp.detach()
+                except Exception:
+                    pass
+
     async def _new_chat(self, temporary: bool | None = None):
         ctx = await self._connect()
         try:
@@ -401,6 +437,7 @@ class WebProvider(ChatGPTProvider):
             await self.close()
             ctx = await self._connect()
             page = await ctx.new_page()
+        await self._minimize_page_window(page)
         use_temp = bool(self.settings.get("web_temporary_chat", False)) if temporary is None else bool(temporary)
         url = self.sel["temporary_chat_url"] if use_temp else self.sel["new_chat_url"]
         try:
@@ -1170,13 +1207,31 @@ class WebProvider(ChatGPTProvider):
         want_projects = bool(self.settings.get("web_use_chatgpt_projects", True))
         use_projects = want_projects and bool(project_id) and bool(ref_paths)
         use_chat_mentions = (
-            (not want_projects)
-            and bool(self.settings.get("web_reuse_refs_in_chat", True))
+            bool(self.settings.get("web_reuse_refs_in_chat", True))
             and bool(project_id)
             and bool(ref_paths)
         )
-        if use_projects and self._project_recently_failed(int(project_id)):
-            use_projects = False  # skip a flow that just failed; retry after the cooldown
+        if use_projects:
+            pid_int = int(project_id)
+            aid_int = int(self.account["id"])
+            if self._project_recently_failed(pid_int):
+                use_projects = False  # skip a flow that just failed; retry after the cooldown
+            elif use_chat_mentions:
+                try:
+                    existing_sync = _db.one(
+                        "SELECT supported, chatgpt_project_url, refs_hash FROM chatgpt_project_sync "
+                        "WHERE account_id=? AND project_id=?",
+                        (aid_int, pid_int),
+                    )
+                    if (
+                        existing_sync
+                        and int(existing_sync.get("supported") or 0) == 1
+                        and not (existing_sync.get("chatgpt_project_url") or "").strip()
+                        and bool((existing_sync.get("refs_hash") or "").strip())
+                    ):
+                        use_projects = False
+                except Exception:
+                    pass
 
         async with self._lock():
             # Image generation is disabled in Temporary Chat on ChatGPT; always open a fresh regular chat.
@@ -1184,11 +1239,14 @@ class WebProvider(ChatGPTProvider):
             try:
                 sent_via_project = False
                 staged_paths: list[Path] = []
+                filenames: list[str] = []
+                refs_hash = ""
                 if use_projects:
                     staged_paths, filenames, refs_hash = skill_loader.prepare_named_refs(
                         int(project_id), ref_paths=ref_paths, english_slug=english_slug
                     )
                     if staged_paths and filenames:
+                        proj_ready = False
                         try:
                             await self._ensure_chatgpt_project_and_refs(
                                 page,
@@ -1198,29 +1256,56 @@ class WebProvider(ChatGPTProvider):
                                 filenames,
                                 refs_hash,
                             )
-                            await self._send_with_mentions(page, full_prompt, filenames)
-                            sent_via_project = True
+                            proj_ready = True
                         except (AuthError, BotCheckError, RateLimitError):
                             raise
                         except Exception as proj_err:
                             reason = str(proj_err)[:260]
-                            self._log_project_note(
-                                f"پروژه/@ در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
-                            )
-                            try:
-                                _db.ex(
-                                    "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error,last_synced_at) VALUES(?,?,0,?,?) "
-                                    "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error, last_synced_at=excluded.last_synced_at",
-                                    (int(self.account["id"]), int(project_id), reason, _db.now()),
+                            if use_chat_mentions:
+                                self._log_project_note(
+                                    f"پروژه ChatGPT در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ سوئیچ خودکار به استفاده مجدد با @ در چت معمولی."
                                 )
-                            except Exception:
-                                pass
+                            else:
+                                self._log_project_note(
+                                    f"پروژه/@ در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
+                                )
+                                try:
+                                    _db.ex(
+                                        "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error,last_synced_at) VALUES(?,?,0,?,?) "
+                                        "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error, last_synced_at=excluded.last_synced_at",
+                                        (int(self.account["id"]), int(project_id), reason, _db.now()),
+                                    )
+                                except Exception:
+                                    pass
                             await self._safe_close_page(page)
                             page = await self._new_chat(temporary=False)
-                elif use_chat_mentions:
-                    staged_paths, filenames, refs_hash = skill_loader.prepare_named_refs(
-                        int(project_id), ref_paths=ref_paths, english_slug=english_slug
-                    )
+                        if proj_ready:
+                            try:
+                                await self._send_with_mentions(page, full_prompt, filenames)
+                                sent_via_project = True
+                            except (AuthError, BotCheckError, RateLimitError):
+                                raise
+                            except Exception as mention_err:
+                                reason = str(mention_err)[:260]
+                                use_chat_mentions = False
+                                self._log_project_note(
+                                    f"پروژه/@ در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
+                                )
+                                try:
+                                    _db.ex(
+                                        "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error,last_synced_at) VALUES(?,?,0,?,?) "
+                                        "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error, last_synced_at=excluded.last_synced_at",
+                                        (int(self.account["id"]), int(project_id), reason, _db.now()),
+                                    )
+                                except Exception:
+                                    pass
+                                await self._safe_close_page(page)
+                                page = await self._new_chat(temporary=False)
+                if not sent_via_project and use_chat_mentions:
+                    if not staged_paths or not filenames:
+                        staged_paths, filenames, refs_hash = skill_loader.prepare_named_refs(
+                            int(project_id), ref_paths=ref_paths, english_slug=english_slug
+                        )
                     if staged_paths and filenames:
                         aid = int(self.account["id"])
                         pid = int(project_id)
@@ -1262,6 +1347,7 @@ class WebProvider(ChatGPTProvider):
                                     "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error"
                                     ") VALUES(?,?,'',?,?,?,1,?,NULL) "
                                     "ON CONFLICT(account_id, project_id) DO UPDATE SET "
+                                    "chatgpt_project_url='', "
                                     "chatgpt_project_name=excluded.chatgpt_project_name, "
                                     "refs_hash=excluded.refs_hash, "
                                     "ref_filenames=excluded.ref_filenames, "
@@ -1578,7 +1664,7 @@ async def open_login(account: dict, settings: dict) -> dict:
     profile = _resolve_profile_dir(account)
     existing_port = _read_devtools_port(profile) or cdp_port_for(account)
     already = await _cdp_alive(existing_port)
-    port = await ensure_browser_running(account, settings, open_url=login_url, headless=False)
+    port = await ensure_browser_running(account, settings, open_url=login_url, headless=False, background=False)
     if already:
         # Open the direct login page and bring the tab to front in the already-running browser
         try:

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Activity, ArrowRight, Clock, ExternalLink, FileSpreadsheet, FolderOpen, Layers, Loader2, Moon, Music, Pause, Play, Plus, Settings as SettingsIcon, Sparkles, Sun, Trash2, Upload, Users, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Activity, Clock, ExternalLink, FileSpreadsheet, FolderOpen, Layers, Loader2, Moon, Music, Pause, Play, Plus, RotateCcw, Settings as SettingsIcon, Sparkles, Sun, Trash2, Upload, Users, X } from "lucide-react";
 import { Account, api, Assets, DirectingStyle, Episode, EpisodeSummary, Project, QueueStatus, Settings } from "./api";
 import { readAudioFileDuration } from "./audioMeta";
 import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
@@ -95,9 +95,20 @@ export default function App() {
   const [text, setText] = useState("");
   const [audioSec, setAudioSec] = useState("");
   const [epAudioFile, setEpAudioFile] = useState<File | null>(null);
+  const [pendingChars, setPendingChars] = useState<
+    { id: string; file: File; previewUrl: string; name: string; tag: string; description: string }[]
+  >([]);
+  const [showNewCharForm, setShowNewCharForm] = useState(false);
+  const [newCharFile, setNewCharFile] = useState<File | null>(null);
+  const [newCharName, setNewCharName] = useState("");
+  const [newCharTag, setNewCharTag] = useState("");
+  const [newCharDesc, setNewCharDesc] = useState("");
+  const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [stageOverride, setStageOverride] = useState<1 | 2 | 3 | 4 | 5 | null>(null);
   const [confirmDelEp, setConfirmDelEp] = useState<EpisodeSummary | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [cleaningText, setCleaningText] = useState(false);
+  const [prevTextBeforeClean, setPrevTextBeforeClean] = useState<string | null>(null);
   const [pickingPath, setPickingPath] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
@@ -285,18 +296,21 @@ export default function App() {
 
   const freeStageTesting = Boolean(settings?.free_stage_testing);
 
+  const canClickStep = useCallback(
+    (stepNum: 1 | 2 | 3 | 4 | 5): boolean => {
+      if (freeStageTesting) return true;
+      if (!activeEp) return false;
+      if (activeEp.status !== "draft") return true;
+      return stepNum === 1 || stepNum === 2;
+    },
+    [freeStageTesting, activeEp]
+  );
+
   useEffect(() => {
-    if (!freeStageTesting && stageOverride !== null) {
+    if (stageOverride !== null && !canClickStep(stageOverride)) {
       setStageOverride(null);
     }
-  }, [freeStageTesting, stageOverride]);
-
-  const canClickStep = (stepNum: 1 | 2 | 3 | 4 | 5): boolean => {
-    if (freeStageTesting) return true;
-    if (!activeEp) return false;
-    if (activeEp.status !== "draft") return true;
-    return stepNum === 1 || stepNum === 2;
-  };
+  }, [stageOverride, canClickStep]);
 
   async function handleStepClick(stepNum: 1 | 2 | 3 | 4 | 5) {
     if (!activeEp) {
@@ -339,6 +353,56 @@ export default function App() {
       : 2
     : 3;
 
+  function insertTagInMainText(rawTag: string) {
+    const formatted = `@${rawTag.trim().replace(/^[@#]+/, "")}`;
+    if (!formatted || formatted === "@") return;
+    const el = mainTextareaRef.current;
+    if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+      const s = el.selectionStart;
+      const e = el.selectionEnd;
+      const before = text.slice(0, s);
+      const after = text.slice(e);
+      const prefix = before && !/\s$/.test(before) ? " " : "";
+      const suffix = after && !/^\s/.test(after) ? " " : "";
+      const next = `${before}${prefix}${formatted}${suffix}${after}`;
+      const pos = (before + prefix + formatted).length;
+      setText(next);
+      requestAnimationFrame(() => {
+        el.focus();
+        try {
+          el.setSelectionRange(pos, pos);
+        } catch {
+          /* ignore */
+        }
+      });
+    } else {
+      const sep = text && !/\s$/.test(text) ? " " : "";
+      setText(`${text}${sep}${formatted}`);
+    }
+    notify(`تگ ${formatted} در متن درج شد.`);
+  }
+
+  async function uploadPendingChars(episodeId: number, currentEp: Episode): Promise<Episode> {
+    let ep = currentEp;
+    if (pendingChars.length === 0) return ep;
+    for (const c of pendingChars) {
+      try {
+        ep = await api.uploadEpisodeCharacter(episodeId, c.file, {
+          name: c.name,
+          tag: c.tag || c.name,
+          description: c.description,
+        });
+      } catch (charErr: unknown) {
+        notify(`آپلود کاراکتر «${c.name}» ناموفق بود: ${(charErr as Error).message}`, true);
+      } finally {
+        URL.revokeObjectURL(c.previewUrl);
+      }
+    }
+    setPendingChars([]);
+    setShowNewCharForm(false);
+    return ep;
+  }
+
   async function handleCreate() {
     const pid = activeProject?.id ?? 1;
     if (!text.trim() && freeStageTesting) {
@@ -355,6 +419,7 @@ export default function App() {
           const sec = audioSec.trim() && !Number.isNaN(parsedSec) && parsedSec > 0 ? parsedSec : null;
           ep = await api.uploadEpisodeAudio(ep.id, epAudioFile, { duration_sec: sec, auto_retime: true });
         }
+        ep = await uploadPendingChars(ep.id, ep);
         setActiveEp(ep);
         setStageOverride(null);
         setEpName("");
@@ -398,6 +463,7 @@ export default function App() {
           notify(`قسمت ساخته شد اما آپلود فایل صوتی ناموفق بود: ${(audioErr as Error).message}`, true);
         }
       }
+      ep = await uploadPendingChars(ep.id, ep);
       if (settings && !settings.ui_show_decoupage_editor && ep.workflow_stage !== "decoupage") {
         ep = await api.startEpisode(ep.id, ipp);
         notify("تولید تصاویر آغاز شد.");
@@ -408,6 +474,7 @@ export default function App() {
       setStageOverride(null);
       setEpName("");
       setText("");
+      setPrevTextBeforeClean(null);
       setAudioSec("");
       setEpAudioFile(null);
       setFormError(null);
@@ -472,15 +539,57 @@ export default function App() {
       }
       return;
     }
+    if (lower.endsWith(".docx")) {
+      setSubmitting(true);
+      try {
+        const res = await api.extractDocxText(file);
+        setText(res.text);
+        setPrevTextBeforeClean(null);
+        if (!epName.trim()) {
+          setEpName(file.name.replace(/\.[^.]+$/, ""));
+        }
+        notify("متن فایل ورد بارگذاری شد.");
+      } catch (e: unknown) {
+        notify((e as Error).message, true);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     try {
       const content = await file.text();
       setText(content);
+      setPrevTextBeforeClean(null);
       if (!epName.trim()) {
         setEpName(file.name.replace(/\.[^.]+$/, ""));
       }
       notify("متن فایل بارگذاری شد.");
     } catch (e: unknown) {
       notify((e as Error).message, true);
+    }
+  }
+
+  async function handleSmartCleanText() {
+    if (!text.trim() || cleaningText) return;
+    const backup = text;
+    setCleaningText(true);
+    try {
+      const res = await api.cleanScriptText(text, mode, activeProject?.id ?? 1);
+      if (res.text !== backup) {
+        setPrevTextBeforeClean(backup);
+        setText(res.text);
+        notify(
+          res.used_llm
+            ? "متن با هوش مصنوعی پاک‌سازی و مرتب شد."
+            : "پاک‌سازی اولیه انجام شد (مدل هوش مصنوعی در دسترس نبود)."
+        );
+      } else {
+        notify("متن تمیز است؛ مورد اضافه‌ای پیدا نشد.");
+      }
+    } catch (e: unknown) {
+      notify((e as Error).message, true);
+    } finally {
+      setCleaningText(false);
     }
   }
 
@@ -556,88 +665,93 @@ export default function App() {
       <header className="topbar">
         <div className="topbar-nav">
           <button
-            className="sm ghost"
+            type="button"
+            className="topbar-logo-btn"
             onClick={() => {
               setActiveProjectId(null);
               setActiveEp(null);
               setStageOverride(null);
             }}
-            title="بازگشت به داشبورد پروژه‌ها"
-          >
-            <ArrowRight size={14} /> پروژه‌ها
-          </button>
-
-          <span className="topbar-divider" />
-
-          <div
-            className="brand"
-            style={{ cursor: "pointer" }}
-            onClick={() => {
-              setActiveEp(null);
-              setStageOverride(null);
-            }}
+            title="بازگشت به همه پروژه‌ها"
+            aria-label="بازگشت به همه پروژه‌ها"
           >
             <img src="/logo.png" className="brand-logo" alt="استودیو انیمیشن" />
-            <span>استودیو انیمیشن</span>
-          </div>
+          </button>
 
           {projects.length > 0 && activeProject && (
-            <div className="topbar-control-group">
-              <div className="topbar-select-pill" title="سوییچ سریع بین پروژه‌ها">
-                <select
-                  value={activeProjectId}
-                  onChange={(e) => enterProject(Number(e.target.value))}
-                >
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
-              </div>
+            <>
+              <span className="topbar-slash">/</span>
 
-              <div className="topbar-select-pill" title="موتور تصویرسازی این پروژه">
-                <span style={{ color: "var(--accent)", display: "inline-flex", alignItems: "center" }}>
-                  {effectiveImageProvider === "gemini" ? <NanoBananaIcon size={15} /> : <OpenAIIcon size={15} />}
-                </span>
+              <div className="topbar-project-select" title="سوییچ سریع بین پروژه‌ها">
                 <select
-                  value={activeProject.image_provider || ""}
+                  value={String(activeProjectId)}
                   onChange={(e) => {
-                    const val = e.target.value || null;
-                    api
-                      .updateProject(activeProject.id, { image_provider: val })
-                      .then(() => {
-                        loadCore();
-                        notify(`موتور تصویرسازی پروژه روی «${val ? engineLabel(val) : "پیش‌فرض استودیو"}» تنظیم شد.`);
-                      })
-                      .catch((err) => notify(err.message, true));
+                    if (e.target.value === "__all__") {
+                      setActiveProjectId(null);
+                      setActiveEp(null);
+                      setStageOverride(null);
+                    } else {
+                      enterProject(Number(e.target.value));
+                    }
                   }}
                 >
-                  <option value="">پیش‌فرض ({engineLabel(settings?.provider || "web")})</option>
-                  <option value="web">GPT Image (وب)</option>
-                  <option value="api">GPT Image (API)</option>
-                  <option value="gemini">Nano Banana</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={String(p.id)}>{p.name}</option>
+                  ))}
+                  <option value="__all__">همه پروژه‌ها...</option>
                 </select>
               </div>
 
-              <button
-                type="button"
-                className="topbar-dim-btn"
-                onClick={() => openSettingsModal("project")}
-                title={`ابعاد خروجی پروژه: \u2066${activeProject.width || 1920}×${activeProject.height || 1080}\u2069 (کلیک برای تغییر)`}
-                dir="ltr"
-              >
-                <AspectRatioIcon
-                  aspectRatio={activeProject.aspect_ratio || "16:9"}
-                  width={activeProject.width}
-                  height={activeProject.height}
-                  size={15}
-                />
-                <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
-                  {activeProject.aspect_ratio === "custom"
-                    ? `${activeProject.width || 1920}×${activeProject.height || 1080}`
-                    : activeProject.aspect_ratio || "16:9"}
-                </span>
-              </button>
-            </div>
+              <span className="topbar-divider" />
+
+              <div className="topbar-meta-group">
+                <div className="topbar-ghost-select" title="موتور تصویرسازی این پروژه">
+                  <span className="topbar-provider-icon">
+                    {effectiveImageProvider === "gemini" ? <NanoBananaIcon size={14} /> : <OpenAIIcon size={14} />}
+                  </span>
+                  <select
+                    value={activeProject.image_provider || ""}
+                    onChange={(e) => {
+                      const val = e.target.value || null;
+                      api
+                        .updateProject(activeProject.id, { image_provider: val })
+                        .then(() => {
+                          loadCore();
+                          notify(`موتور تصویرسازی پروژه روی «${val ? engineLabel(val) : "پیش‌فرض استودیو"}» تنظیم شد.`);
+                        })
+                        .catch((err) => notify(err.message, true));
+                    }}
+                  >
+                    <option value="">پیش‌فرض ({engineLabel(settings?.provider || "web")})</option>
+                    <option value="web">GPT Image (وب)</option>
+                    <option value="api">GPT Image (API)</option>
+                    <option value="gemini">Nano Banana</option>
+                  </select>
+                </div>
+
+                <span className="topbar-meta-dot">·</span>
+
+                <button
+                  type="button"
+                  className="topbar-ghost-dim"
+                  onClick={() => openSettingsModal("project")}
+                  title={`ابعاد خروجی پروژه: \u2066${activeProject.width || 1920}×${activeProject.height || 1080}\u2069 (کلیک برای تغییر)`}
+                  dir="ltr"
+                >
+                  <AspectRatioIcon
+                    aspectRatio={activeProject.aspect_ratio || "16:9"}
+                    width={activeProject.width}
+                    height={activeProject.height}
+                    size={14}
+                  />
+                  <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
+                    {activeProject.aspect_ratio === "custom"
+                      ? `${activeProject.width || 1920}×${activeProject.height || 1080}`
+                      : activeProject.aspect_ratio || "16:9"}
+                  </span>
+                </button>
+              </div>
+            </>
           )}
         </div>
 
@@ -668,16 +782,17 @@ export default function App() {
 
           {queue && queue.state !== "idle" && (
             <button
-              className="sm"
+              className="topbar-icon-btn"
               onClick={() => (queue.state === "paused" ? api.resumeQueue() : api.pauseQueue()).then(refreshActive)}
+              title={queue.state === "paused" ? "ادامه صف" : "توقف موقت"}
             >
-              {queue.state === "paused" ? <Play size={13} /> : <Pause size={13} />}
+              {queue.state === "paused" ? <Play size={14} /> : <Pause size={14} />}
             </button>
           )}
 
           {settings?.ui_show_account_switcher && providerAccounts.length > 0 && (
             <select
-              style={{ width: 160, padding: "6px 10px", minHeight: 36 }}
+              style={{ width: 150, padding: "4px 8px", minHeight: 32, fontSize: 12.5 }}
               value={activeAcctId ?? ""}
               onChange={(e) => {
                 if (e.target.value) api.activateAccount(Number(e.target.value)).then(loadCore);
@@ -692,21 +807,31 @@ export default function App() {
             </select>
           )}
 
-          <button
-            className={`sm ${loggedInWebCount === 0 && watchingWebCount === 0 ? "primary" : ""}`}
-            onClick={() => openSettingsModal("accounts")}
-            title="مدیریت اکانت‌ها و ورود با ایمیل"
-          >
-            {watchingWebCount > 0 ? <Loader2 size={14} className="spin" /> : <Users size={14} />}
-            {watchingWebCount > 0
-              ? "در انتظار ورود..."
-              : loggedInWebCount > 0
-              ? `اکانت‌ها (${loggedInWebCount} متصل)`
-              : "اتصال اکانت ChatGPT"}
-          </button>
+          {loggedInWebCount === 0 && watchingWebCount === 0 ? (
+            <button
+              type="button"
+              className="sm primary topbar-acct-cta"
+              onClick={() => openSettingsModal("accounts")}
+              title="مدیریت اکانت‌ها و ورود با ایمیل"
+            >
+              <Users size={14} /> اتصال اکانت
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="topbar-acct-chip"
+              onClick={() => openSettingsModal("accounts")}
+              title={watchingWebCount > 0 ? "در انتظار ورود..." : `${loggedInWebCount} اکانت متصل — کلیک برای مدیریت`}
+            >
+              {watchingWebCount > 0 ? <Loader2 size={14} className="spin" /> : <Users size={14} />}
+              <span className={`topbar-acct-dot ${watchingWebCount > 0 ? "warn" : "ok"}`} />
+              <span>{watchingWebCount > 0 ? "..." : loggedInWebCount}</span>
+            </button>
+          )}
 
           <button
-            className="sm ghost"
+            type="button"
+            className="topbar-icon-btn"
             onClick={() => setShowHealth(true)}
             title="گزارش زنده و سلامت سیستم"
             aria-label="گزارش زنده و سلامت سیستم"
@@ -715,7 +840,8 @@ export default function App() {
           </button>
 
           <button
-            className="sm ghost"
+            type="button"
+            className="topbar-icon-btn"
             onClick={toggleTheme}
             title={theme === "dark" ? "تغییر به تم روشن" : "تغییر به تم تاریک"}
             aria-label="تغییر تم"
@@ -723,8 +849,12 @@ export default function App() {
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
           </button>
 
-          <button className="sm" onClick={() => openSettingsModal()}>
-            <SettingsIcon size={15} /> تنظیمات
+          <button
+            type="button"
+            className="topbar-settings-btn"
+            onClick={() => openSettingsModal()}
+          >
+            <SettingsIcon size={14} /> تنظیمات
           </button>
         </div>
       </header>
@@ -1003,6 +1133,125 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Optional Pre-creation Special Episode Characters */}
+              <div className="field">
+                <div className="spread" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <label style={{ margin: 0 }}>کاراکتر خاص این قسمت</label>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {pendingChars.map((c) => {
+                      const cleanTag = (c.tag || c.name).replace(/^[@#]+/, "");
+                      return (
+                        <span key={c.id} className="pending-char-chip">
+                          <img src={c.previewUrl} alt={c.name} />
+                          <button
+                            type="button"
+                            className="pending-char-tag"
+                            dir="ltr"
+                            title={`درج @${cleanTag} در متن دکوپاژ`}
+                            onClick={() => insertTagInMainText(cleanTag)}
+                          >
+                            @{cleanTag}
+                          </button>
+                          <button
+                            type="button"
+                            className="pending-char-del"
+                            title="حذف"
+                            onClick={() => {
+                              URL.revokeObjectURL(c.previewUrl);
+                              setPendingChars((prev) => prev.filter((x) => x.id !== c.id));
+                            }}
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="sm"
+                      style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                      onClick={() => setShowNewCharForm((v) => !v)}
+                    >
+                      <Plus size={13} /> افزودن کاراکتر
+                    </button>
+                  </div>
+                </div>
+
+                {showNewCharForm && (
+                  <div className="char-upload-row" style={{ marginTop: 8 }}>
+                    <label className="btn-link sm" style={{ cursor: "pointer", whiteSpace: "nowrap" }}>
+                      <Upload size={13} />
+                      {newCharFile ? newCharFile.name.slice(0, 16) : "تصویر"}
+                      <input
+                        type="file"
+                        accept="image/*,.png,.jpg,.jpeg,.webp"
+                        hidden
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] || null;
+                          setNewCharFile(f);
+                          if (f && !newCharName.trim()) {
+                            setNewCharName(f.name.replace(/\.[^.]+$/, ""));
+                          }
+                          e.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                    <input
+                      type="text"
+                      value={newCharName}
+                      onChange={(e) => setNewCharName(e.target.value)}
+                      placeholder="نام کاراکتر"
+                      style={{ minWidth: 120, flex: 1, minHeight: 32, padding: "4px 9px", fontSize: 12.5 }}
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={newCharTag}
+                      onChange={(e) => setNewCharTag(e.target.value)}
+                      placeholder="@tag"
+                      style={{ minWidth: 96, width: 115, minHeight: 32, padding: "4px 9px", fontSize: 12.5 }}
+                    />
+                    <input
+                      type="text"
+                      value={newCharDesc}
+                      onChange={(e) => setNewCharDesc(e.target.value)}
+                      placeholder="توضیح کوتاه (اختیاری)"
+                      style={{ minWidth: 130, flex: 1.1, minHeight: 32, padding: "4px 9px", fontSize: 12.5 }}
+                    />
+                    <button
+                      type="button"
+                      className="sm primary"
+                      disabled={!newCharFile || !newCharName.trim()}
+                      onClick={() => {
+                        if (!newCharFile || !newCharName.trim()) return;
+                        const nm = newCharName.trim();
+                        const tg = (newCharTag.trim() || nm).replace(/^[@#]+/, "");
+                        const previewUrl = URL.createObjectURL(newCharFile);
+                        setPendingChars((prev) => [
+                          ...prev,
+                          {
+                            id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                            file: newCharFile,
+                            previewUrl,
+                            name: nm,
+                            tag: tg,
+                            description: newCharDesc.trim(),
+                          },
+                        ]);
+                        setNewCharFile(null);
+                        setNewCharName("");
+                        setNewCharTag("");
+                        setNewCharDesc("");
+                        setShowNewCharForm(false);
+                        notify(`کاراکتر «${nm}» با تگ @${tg} اضافه شد.`);
+                      }}
+                    >
+                      افزودن
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {(settings?.ui_show_images_per_plan || settings?.ui_show_output_path) && (
                 <div className="grid-2">
                   {settings.ui_show_images_per_plan && (
@@ -1077,39 +1326,86 @@ export default function App() {
                   <label style={{ margin: 0 }}>
                     {mode === "direct" ? "متن دکوپاژ" : "متن نریشن فارسی"}
                   </label>
-                  <label
-                    className="sm"
-                    style={{
-                      border: "1px solid var(--border)",
-                      background: "var(--surface-elevated)",
-                      borderRadius: 9,
-                      padding: "4px 10px",
-                      cursor: "pointer",
-                      fontSize: 12,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      whiteSpace: "nowrap",
-                    }}
-                    title="آپلود مستقیم فایل اکسل (.xlsx) یا فایل متنی (.txt)"
-                  >
-                    <Upload size={13} /> آپلود اکسل (.xlsx) یا متن
-                    <input
-                      type="file"
-                      accept=".xlsx,.xlsm,.txt,.md"
-                      hidden
-                      onChange={(e) => {
-                        handleUploadTextOrExcel(e.target.files?.[0]);
-                        e.currentTarget.value = "";
+                  <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+                    {prevTextBeforeClean !== null && (
+                      <button
+                        type="button"
+                        className="ghost"
+                        style={{
+                          minHeight: 28,
+                          height: 28,
+                          width: 28,
+                          padding: 0,
+                          borderRadius: 8,
+                          border: "1px solid var(--border)",
+                        }}
+                        title="بازگشت به متن قبل از پاک‌سازی"
+                        aria-label="بازگشت به متن قبل از پاک‌سازی"
+                        onClick={() => {
+                          setText(prevTextBeforeClean);
+                          setPrevTextBeforeClean(null);
+                        }}
+                      >
+                        <RotateCcw size={13} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!text.trim() || cleaningText}
+                      style={{
+                        minHeight: 28,
+                        height: 28,
+                        width: 28,
+                        padding: 0,
+                        borderRadius: 8,
+                        border: "1px solid var(--border)",
+                        background: "var(--surface-elevated)",
+                        color: text.trim() ? "var(--accent)" : "var(--text-muted)",
                       }}
-                    />
-                  </label>
+                      title="پاک‌سازی هوشمند متن با هوش مصنوعی (حذف متن اضافه و تفکیک نریشن از دکوپاژ)"
+                      aria-label="پاک‌سازی هوشمند متن"
+                      onClick={handleSmartCleanText}
+                    >
+                      {cleaningText ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                    </button>
+                    <label
+                      style={{
+                        border: "1px solid var(--border)",
+                        background: "var(--surface-elevated)",
+                        borderRadius: 8,
+                        padding: "0 10px",
+                        height: 28,
+                        cursor: "pointer",
+                        fontSize: 12,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        whiteSpace: "nowrap",
+                      }}
+                      title="آپلود ورد (.docx)، اکسل (.xlsx) یا متن (.txt)"
+                    >
+                      <Upload size={13} /> آپلود ورد، اکسل یا متن
+                      <input
+                        type="file"
+                        accept=".docx,.xlsx,.xlsm,.txt,.md"
+                        hidden
+                        onChange={(e) => {
+                          handleUploadTextOrExcel(e.target.files?.[0]);
+                          e.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
                 </div>
                 <textarea
+                  ref={mainTextareaRef}
                   rows={10}
                   placeholder=""
                   value={text}
-                  onChange={(e) => setText(e.target.value)}
+                  onChange={(e) => {
+                    setText(e.target.value);
+                    if (prevTextBeforeClean !== null) setPrevTextBeforeClean(null);
+                  }}
                 />
               </div>
 
@@ -1182,7 +1478,10 @@ export default function App() {
           episodes={episodes}
           activeId={activeEp?.id}
           imagesPerPlan={effectiveIpp}
-          onOpen={(ep) => setActiveEp(ep)}
+          onOpen={(ep) => {
+            setStageOverride(null);
+            setActiveEp(ep);
+          }}
           onDeleted={(id) => {
             if (activeEp?.id === id) setActiveEp(null);
           }}

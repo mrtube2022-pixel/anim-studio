@@ -31,6 +31,47 @@ def _pool_name(prov_name: str) -> str:
     return "api" if prov_name == "mock" else prov_name
 
 
+def select_plan_characters(ep_chars: list[dict], plan: dict, all_plans: list[dict]) -> list[dict]:
+    """Return episode characters that belong to `plan`.
+
+    If a character's tag/english_tag/name is mentioned in at least one plan of
+    the episode, attach it ONLY to the plans that mention it (preventing bleed).
+    Only characters never mentioned anywhere in the episode fall back to all plans.
+    """
+    valid = [ch for ch in ep_chars if (ch.get("path") or "").strip() and Path(ch["path"]).is_file()]
+    if not valid:
+        return []
+    plan_haystack = " ".join([
+        str(plan.get("narration") or ""),
+        str(plan.get("decoupage_text") or ""),
+        str(plan.get("frame_text") or ""),
+        str(plan.get("prompt_en") or ""),
+    ]).lower()
+    all_haystack = " ".join(
+        " ".join([
+            str(pl.get("narration") or ""),
+            str(pl.get("decoupage_text") or ""),
+            str(pl.get("frame_text") or ""),
+            str(pl.get("prompt_en") or ""),
+        ])
+        for pl in (all_plans or [plan])
+    ).lower()
+    chosen: list[dict] = []
+    for ch in valid:
+        tokens = [
+            tok for tok in (
+                (ch.get("tag") or "").strip().lstrip("@#").lower(),
+                (ch.get("english_tag") or "").strip().lstrip("@#").lower(),
+                (ch.get("name") or "").strip().lower(),
+            )
+            if tok
+        ]
+        mentioned_anywhere = any(tok in all_haystack for tok in tokens)
+        if not mentioned_anywhere or any(tok in plan_haystack for tok in tokens):
+            chosen.append(ch)
+    return chosen
+
+
 class QueueRunner:
     def __init__(self):
         self.state = "idle"          # idle | running | paused | waiting
@@ -385,33 +426,18 @@ class QueueRunner:
                 shutil.move(str(out), old / f"{out.stem}_{datetime.now():%H%M%S}{out.suffix}")
             subject = (plan.get("prompt_en") or "").strip() or (plan.get("frame_text") or "").strip()
             if not subject and settings.get("free_stage_testing"):
-                subject = (plan.get("narration") or "").strip() or f"Test scene for plan {plan['number']}"
+                subject = (plan.get("decoupage_text") or "").strip() or (plan.get("narration") or "").strip() or f"Test scene for plan {plan['number']}"
             template = skill_loader.get_prompt(pid)
             if (not template or PLACEHOLDER not in template) and settings.get("free_stage_testing"):
                 template = PLACEHOLDER
             refs = list(skill_loader.get_refs(pid))
             ep_chars = db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (ep["id"],))
             if ep_chars:
-                haystack = " ".join([
-                    str(plan.get("narration") or ""),
-                    str(plan.get("frame_text") or ""),
-                    str(plan.get("prompt_en") or ""),
-                ]).lower()
-                matched_chars = []
-                for ch in ep_chars:
-                    p_str = (ch.get("path") or "").strip()
-                    if not p_str or not Path(p_str).is_file():
-                        continue
-                    tokens = [
-                        (ch.get("tag") or "").strip().lstrip("@#").lower(),
-                        (ch.get("english_tag") or "").strip().lstrip("@#").lower(),
-                        (ch.get("name") or "").strip().lower(),
-                    ]
-                    if any(tok and tok in haystack for tok in tokens):
-                        matched_chars.append(ch)
-                chosen_chars = matched_chars if matched_chars else [
-                    ch for ch in ep_chars if ch.get("path") and Path(ch["path"]).is_file()
-                ]
+                all_plans = db.q(
+                    "SELECT narration, decoupage_text, frame_text, prompt_en FROM plans WHERE episode_id=?",
+                    (ep["id"],),
+                )
+                chosen_chars = select_plan_characters(ep_chars, plan, all_plans)
                 char_notes = []
                 for ch in chosen_chars:
                     if ch["path"] not in refs:
@@ -426,6 +452,9 @@ class QueueRunner:
                     char_notes.append(note)
                 if char_notes:
                     subject = f"{subject}\n" + "\n".join(char_notes)
+            regen_hint = (img.get("regen_hint") or "").strip()
+            if regen_hint:
+                subject = f"{subject}\n[QA Fix required: {regen_hint}]"
             prompt = build_image_prompt(template, subject,
                                         int(settings.get("max_rules_injected", 15)), project_id=pid)
             override = {
@@ -448,11 +477,12 @@ class QueueRunner:
                 provider_override=eff_prov,
             )
             gen_sec = max(0.1, time.monotonic() - t0)
-            db.ex("UPDATE images SET status='done', path=?, account_id=?, error=NULL, updated_at=? WHERE id=?",
+            db.ex("UPDATE images SET status='done', path=?, account_id=?, error=NULL, regen_hint='', updated_at=? WHERE id=?",
                   (str(out), acct["id"] if acct else None, db.now(), img["id"]))
             if acct:
                 db.ex("UPDATE accounts SET images_done=images_done+1, session_images=session_images+1, last_used=? WHERE id=?",
                       (db.now(), acct["id"]))
+                pool.record_account_image_done(acct["id"])
                 row_avg = db.one("SELECT avg_gen_sec FROM accounts WHERE id=?", (acct["id"],))
                 prev_avg = float((row_avg or {}).get("avg_gen_sec") or 0.0)
                 new_avg = gen_sec if prev_avg <= 0 else (prev_avg * 0.7) + (gen_sec * 0.3)
@@ -468,6 +498,9 @@ class QueueRunner:
                         int(override["target_width"]),
                         int(override["target_height"]),
                         settings,
+                        project_id=pid,
+                        plan_id=int(plan["id"]),
+                        ref_paths=list(refs),
                     )
                 )
         except QueuePaused:
@@ -502,6 +535,9 @@ class QueueRunner:
         target_width: int,
         target_height: int,
         settings: dict,
+        project_id: int | None = None,
+        plan_id: int | None = None,
+        ref_paths: list[str] | None = None,
     ) -> None:
         try:
             from . import visual_qa
@@ -513,6 +549,9 @@ class QueueRunner:
                 target_width=target_width,
                 target_height=target_height,
                 allow_api_vision=True,
+                project_id=project_id,
+                plan_id=plan_id,
+                ref_paths=ref_paths,
             )
             if settings.get("qa_auto_regen", False):
                 min_score = float(settings.get("qa_min_score") or 6.0)
@@ -521,7 +560,7 @@ class QueueRunner:
                     retries = int((row or {}).get("qa_retries") or 0)
                     if retries < 1:
                         db.ex("UPDATE images SET qa_retries=qa_retries+1 WHERE id=?", (image_id,))
-                        enqueue_regenerate(image_id)
+                        enqueue_regenerate(image_id, fix_hint=str(qa.get("fix_hint") or ""))
                         self.kick()
                         self._log(
                             f"ناظر بصری: نمره پایین ({qa['score']}/10) — بازتولید خودکار تصویر #{image_id}"
@@ -561,6 +600,7 @@ def refresh_status(plan_id: int, episode_id: int):
                         height=int((proj or {}).get("height") or 1080),
                         audio_path=ep.get("audio_path"),
                         timing_mode=str(s.get("premiere_timing_mode") or "fixed"),
+                        audio_mode=str((proj or {}).get("premiere_audio_mode") or "full"),
                     )
                     res = premiere.launch_premiere(
                         xml_path,
@@ -597,7 +637,7 @@ def enqueue_episode(episode_id: int, images_per_plan: int):
         refresh_status(p["id"], episode_id)
 
 
-def enqueue_regenerate(image_id: int):
+def enqueue_regenerate(image_id: int, fix_hint: str = ""):
     img = db.one("SELECT * FROM images WHERE id=?", (image_id,))
     if not img:
         raise ValueError("تصویر پیدا نشد")
@@ -608,8 +648,13 @@ def enqueue_regenerate(image_id: int):
         old = p.parent / "old"
         old.mkdir(exist_ok=True)
         shutil.move(str(p), old / f"{p.stem}_v{img['version']}{p.suffix}")
-    db.ex("UPDATE images SET status='pending', review='pending', path=NULL, error=NULL, version=version+1, updated_at=? WHERE id=?",
-          (db.now(), image_id))
+    clean_hint = (fix_hint or "").strip()[:400]
+    db.ex(
+        "UPDATE images SET status='pending', review='pending', path=NULL, error=NULL, "
+        "qa_score=NULL, qa_notes='', qa_provider='', qa_fix_hint='', regen_hint=?, "
+        "version=version+1, updated_at=? WHERE id=?",
+        (clean_hint, db.now(), image_id),
+    )
     db.ex("DELETE FROM jobs WHERE image_id=?", (image_id,))
     db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (image_id, db.now()))
     plan = db.one("SELECT episode_id FROM plans WHERE id=?", (img["plan_id"],))

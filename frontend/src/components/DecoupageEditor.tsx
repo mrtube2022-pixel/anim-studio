@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -60,6 +60,113 @@ function parseSmartAnalysis(raw?: string): {
   return { plain: s };
 }
 
+const FA_TO_EN_DIGITS: Record<string, string> = {
+  "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+  "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+  "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+  "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+};
+
+const NUM_ITEM_RE = /^\s*([0-9۰-۹٠-٩]+)\s*[-–—.)]\s+(.*)$/;
+const SHOT_ITEM_RE =
+  /^\s*(?:نمای\s+[^:：\n]{1,22}|واید\s*شات|کلوز\s*آپ|مدیوم\s*(?:کلوز\s*آپ|شات)|اور\s*شولدر|لانگ\s*شات|اکستریم\s*کلوز\s*آپ|wide\s*shot|close[- ]?up|medium\s*shot)\s*[:：\-–]\s*.*$/i;
+
+function splitDecoupageOptions(text?: string): { items: string[]; kind: "numbered" | "shot" | "single" } {
+  const raw = (text || "").trim();
+  if (!raw) return { items: [], kind: "single" };
+  const lines = raw
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return { items: [raw], kind: "single" };
+
+  if (lines.filter((l) => NUM_ITEM_RE.test(l)).length >= 2) {
+    const items: string[] = [];
+    for (const l of lines) {
+      const m = l.match(NUM_ITEM_RE);
+      if (m) {
+        items.push((m[2] || "").trim());
+      } else if (items.length > 0) {
+        items[items.length - 1] = `${items[items.length - 1]}\n${l}`.trim();
+      } else {
+        items.push(l);
+      }
+    }
+    const clean = items.filter(Boolean);
+    return clean.length >= 2 ? { items: clean, kind: "numbered" } : { items: [raw], kind: "single" };
+  }
+
+  if (lines.filter((l) => SHOT_ITEM_RE.test(l)).length >= 2) {
+    const items: string[] = [];
+    for (const l of lines) {
+      if (SHOT_ITEM_RE.test(l)) {
+        items.push(l);
+      } else if (items.length > 0) {
+        items[items.length - 1] = `${items[items.length - 1]}\n${l}`.trim();
+      } else {
+        items.push(l);
+      }
+    }
+    const clean = items.filter(Boolean);
+    return clean.length >= 2 ? { items: clean, kind: "shot" } : { items: [raw], kind: "single" };
+  }
+
+  return { items: [raw], kind: "single" };
+}
+
+function parseSelectedIndices(raw: string | undefined, total: number): number[] {
+  if (total <= 0) return [];
+  const s = (raw || "").trim();
+  if (!s) return Array.from({ length: total }, (_, i) => i);
+  try {
+    const parsed = JSON.parse(s);
+    if (!Array.isArray(parsed)) return Array.from({ length: total }, (_, i) => i);
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const v of parsed) {
+      const iv = Number(v);
+      if (Number.isInteger(iv) && iv >= 0 && iv < total && !seen.has(iv)) {
+        seen.add(iv);
+        out.push(iv);
+      }
+    }
+    return out.sort((a, b) => a - b);
+  } catch {
+    return Array.from({ length: total }, (_, i) => i);
+  }
+}
+
+function serializeOptions(items: string[], kind: "numbered" | "shot"): string {
+  if (kind === "numbered") {
+    return items.map((it, idx) => `${idx + 1}- ${it}`).join("\n");
+  }
+  return items.join("\n");
+}
+
+function toPersianDigits(n: number): string {
+  const rev: Record<string, string> = Object.fromEntries(
+    Object.entries(FA_TO_EN_DIGITS).slice(0, 10).map(([fa, en]) => [en, fa])
+  );
+  return String(n).replace(/\d/g, (d) => rev[d] || d);
+}
+
+function plansSignature(list: Plan[]): string {
+  return JSON.stringify(
+    list.map((p) => [
+      p.id ?? null,
+      p.number,
+      p.narration || "",
+      p.decoupage_text || "",
+      p.video_note || "",
+      p.selected_decoupages || "",
+      p.frame_text || "",
+      p.prompt_en || "",
+      p.mood || "",
+    ])
+  );
+}
+
 export function DecoupageEditor({
   episode,
   imagesPerPlan,
@@ -81,10 +188,18 @@ export function DecoupageEditor({
   const [analysisOpen, setAnalysisOpen] = useState(true);
   const [bibleOpen, setBibleOpen] = useState(Boolean(episode.visual_bible));
   const [buildingBible, setBuildingBible] = useState(false);
+  const [splitting, setSplitting] = useState(false);
+  const [rawModeRows, setRawModeRows] = useState<Record<number, boolean>>({});
   const [showRedoBox, setShowRedoBox] = useState(episode.plans.length === 0 || Boolean(episode.error));
   const [feedback, setFeedback] = useState("");
   const [style, setStyle] = useState<DirectingStyle>(episode.directing_style || "balanced");
   const [preview, setPreview] = useState<{ num: number; text: string } | null>(null);
+  const focusedCellRef = useRef<{
+    index: number;
+    field: "narration" | "decoupage_text" | "frame_text" | "prompt_en";
+    el: HTMLTextAreaElement;
+    optionIdx?: number;
+  } | null>(null);
 
   const stage: "decoupage" | "prompts" = forcedStage
     ? forcedStage
@@ -94,14 +209,114 @@ export function DecoupageEditor({
   const excelFilename = stage === "decoupage" ? "01_decoupage.xlsx" : "02_decoupage_prompts.xlsx";
   const smartAnalysis = parseSmartAnalysis(episode.smart_analysis);
 
+  const lastServerEpRef = useRef<{ id: number; stage: string; sig: string }>({
+    id: episode.id,
+    stage: episode.workflow_stage || "",
+    sig: plansSignature(episode.plans),
+  });
+  const serverPlansSnapshotRef = useRef<Plan[]>(episode.plans);
+
   useEffect(() => {
-    setPlans(episode.plans);
+    const nextSig = plansSignature(episode.plans);
+    const nextStage = episode.workflow_stage || "";
+    const idChanged = episode.id !== lastServerEpRef.current.id;
+    const stageChanged = nextStage !== lastServerEpRef.current.stage;
+    const sigChanged = nextSig !== lastServerEpRef.current.sig;
+    if (idChanged || stageChanged || sigChanged) {
+      setPlans(episode.plans);
+      lastServerEpRef.current = { id: episode.id, stage: nextStage, sig: nextSig };
+      serverPlansSnapshotRef.current = episode.plans;
+      if (idChanged) {
+        setRawModeRows({});
+      }
+    }
+  }, [episode.id, episode.plans, episode.workflow_stage]);
+
+  useEffect(() => {
     setStyle(episode.directing_style || "balanced");
     setShowRedoBox(episode.plans.length === 0 || Boolean(episode.error));
-  }, [episode.id, episode.plans, episode.directing_style, episode.error, episode.workflow_stage]);
+  }, [episode.id, episode.directing_style, episode.error]);
 
   function updatePlan(idx: number, patch: Partial<Plan>) {
     setPlans((prev) => prev.map((p, i) => (i === idx ? { ...p, ...patch } : p)));
+  }
+
+  function insertTagIntoPlan(
+    index: number,
+    field: "narration" | "decoupage_text" | "frame_text" | "prompt_en",
+    rawTag: string,
+    el?: HTMLTextAreaElement | null,
+    optionIdx?: number
+  ) {
+    const formatted = `@${rawTag.trim().replace(/^[@#]+/, "")}`;
+    if (!formatted || formatted === "@") return;
+    setPlans((prev) =>
+      prev.map((p, i) => {
+        if (i !== index) return p;
+        if (field === "decoupage_text" && optionIdx !== undefined) {
+          const parsed = splitDecoupageOptions(p.decoupage_text);
+          if (parsed.kind !== "single" && optionIdx >= 0 && optionIdx < parsed.items.length) {
+            const curItem = parsed.items[optionIdx] || "";
+            let nextItem = curItem;
+            let nextCursor = curItem.length;
+            if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+              const s = el.selectionStart;
+              const e = el.selectionEnd;
+              const before = curItem.slice(0, s);
+              const after = curItem.slice(e);
+              const prefix = before && !/\s$/.test(before) ? " " : "";
+              const suffix = after && !/^\s/.test(after) ? " " : "";
+              nextItem = `${before}${prefix}${formatted}${suffix}${after}`;
+              nextCursor = (before + prefix + formatted).length;
+            } else {
+              const sep = curItem && !/\s$/.test(curItem) ? " " : "";
+              nextItem = `${curItem}${sep}${formatted}`;
+              nextCursor = nextItem.length;
+            }
+            if (el) {
+              requestAnimationFrame(() => {
+                el.focus();
+                try {
+                  el.setSelectionRange(nextCursor, nextCursor);
+                } catch {
+                  /* ignore */
+                }
+              });
+            }
+            const nextItems = parsed.items.map((it, oi) => (oi === optionIdx ? nextItem : it));
+            return { ...p, decoupage_text: serializeOptions(nextItems, parsed.kind) };
+          }
+        }
+        const cur = String(p[field] || "");
+        let next = cur;
+        let nextCursor = cur.length;
+        if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+          const s = el.selectionStart;
+          const e = el.selectionEnd;
+          const before = cur.slice(0, s);
+          const after = cur.slice(e);
+          const prefix = before && !/\s$/.test(before) ? " " : "";
+          const suffix = after && !/^\s/.test(after) ? " " : "";
+          next = `${before}${prefix}${formatted}${suffix}${after}`;
+          nextCursor = (before + prefix + formatted).length;
+        } else {
+          const sep = cur && !/\s$/.test(cur) ? " " : "";
+          next = `${cur}${sep}${formatted}`;
+          nextCursor = next.length;
+        }
+        if (el) {
+          requestAnimationFrame(() => {
+            el.focus();
+            try {
+              el.setSelectionRange(nextCursor, nextCursor);
+            } catch {
+              /* ignore */
+            }
+          });
+        }
+        return { ...p, [field]: next };
+      })
+    );
   }
 
   function addPlan() {
@@ -113,6 +328,9 @@ export function DecoupageEditor({
         start_sec: null,
         end_sec: null,
         narration: "",
+        decoupage_text: "",
+        video_note: "",
+        selected_decoupages: "",
         mood: "",
         frame_text: "",
         prompt_en: "",
@@ -126,7 +344,11 @@ export function DecoupageEditor({
 
   function validPlans(): Plan[] {
     return plans.filter(
-      (p) => (p.narration || "").trim() || (p.frame_text || "").trim() || (p.prompt_en || "").trim()
+      (p) =>
+        (p.narration || "").trim() ||
+        (p.decoupage_text || "").trim() ||
+        (p.frame_text || "").trim() ||
+        (p.prompt_en || "").trim()
     );
   }
 
@@ -148,12 +370,18 @@ export function DecoupageEditor({
           const changed =
             !orig ||
             (orig.narration || "") !== (p.narration || "") ||
+            (orig.decoupage_text || "") !== (p.decoupage_text || "") ||
+            (orig.video_note || "") !== (p.video_note || "") ||
+            (orig.selected_decoupages || "") !== (p.selected_decoupages || "") ||
             (orig.frame_text || "") !== (p.frame_text || "") ||
             (orig.prompt_en || "") !== (p.prompt_en || "") ||
             (orig.mood || "") !== (p.mood || "");
           if (changed) {
             updated = await api.updatePlan(p.id, {
               narration: p.narration,
+              decoupage_text: p.decoupage_text,
+              video_note: p.video_note,
+              selected_decoupages: p.selected_decoupages,
               frame_text: p.frame_text,
               prompt_en: p.prompt_en,
               mood: p.mood,
@@ -374,7 +602,36 @@ export function DecoupageEditor({
     }
   }
 
-  const anyBusy = busy || generatingPrompts || syncingExcel || importingExcel || buildingBible;
+  async function handleSplitNarrationDecoupage() {
+    const valid = validPlans();
+    if (!valid.length) {
+      onNotify("هیچ پلانی برای تفکیک وجود ندارد.", true);
+      return;
+    }
+    setSplitting(true);
+    try {
+      await api.putPlans(episode.id, valid);
+      const res = await api.splitNarrationDecoupage(episode.id);
+      onUpdated(res.episode);
+      onNotify(
+        res.used_llm
+          ? "متن نریشن و دکوپاژ پلان‌ها با هوش مصنوعی تفکیک شد."
+          : "تفکیک اولیه انجام شد (مدل هوش مصنوعی در دسترس نبود)."
+      );
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setSplitting(false);
+    }
+  }
+
+  const anyBusy = busy || generatingPrompts || syncingExcel || importingExcel || buildingBible || splitting;
+  const totalExpandedShots = plans.reduce((acc, p) => {
+    const parsed = splitDecoupageOptions(p.decoupage_text);
+    if (parsed.items.length <= 1) return acc + 1;
+    const sel = parseSelectedIndices(p.selected_decoupages, parsed.items.length);
+    return acc + Math.max(1, sel.length);
+  }, 0);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -471,7 +728,10 @@ export function DecoupageEditor({
                     </>
                   ) : (
                     <>
-                      <Sparkles size={14} /> ساخت پرامپت ←
+                      <Sparkles size={14} />{" "}
+                      {totalExpandedShots !== plans.length
+                        ? `ساخت پرامپت (${totalExpandedShots} شات) ←`
+                        : "ساخت پرامپت ←"}
                     </>
                   )}
                 </button>
@@ -576,6 +836,15 @@ export function DecoupageEditor({
         projectRefs={projectRefs}
         onEpisodeChange={(ep) => onUpdated(ep)}
         onNotify={onNotify}
+        onInsertTag={(formattedTag) => {
+          const f = focusedCellRef.current;
+          if (f && f.index < plans.length) {
+            insertTagIntoPlan(f.index, f.field, formattedTag, f.el, f.optionIdx);
+          } else if (plans.length > 0) {
+            insertTagIntoPlan(0, stage === "prompts" ? "frame_text" : "decoupage_text", formattedTag);
+            onNotify(`تگ ${formattedTag} به پلان ۱ اضافه شد.`);
+          }
+        }}
       />
 
       {/* Collapsible Visual Bible (Episode Continuity) */}
@@ -731,6 +1000,27 @@ export function DecoupageEditor({
         <div className="spread" style={{ marginBottom: 14 }}>
           <strong style={{ fontSize: 15 }}>جدول دکوپاژ</strong>
           <div className="row" style={{ gap: 8 }}>
+            {stage === "decoupage" && !isCompletedOrStarted && (
+              <button
+                type="button"
+                disabled={anyBusy || plans.length === 0}
+                style={{
+                  minHeight: 28,
+                  height: 28,
+                  width: 28,
+                  padding: 0,
+                  borderRadius: 8,
+                  border: "1px solid var(--border)",
+                  background: "var(--surface-elevated)",
+                  color: plans.length > 0 ? "var(--accent)" : "var(--text-muted)",
+                }}
+                title="تفکیک هوشمند متن نریشن و دکوپاژ با هوش مصنوعی"
+                aria-label="تفکیک هوشمند نریشن و دکوپاژ"
+                onClick={handleSplitNarrationDecoupage}
+              >
+                {splitting ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+              </button>
+            )}
             {!isCompletedOrStarted && (
               <button className="sm" disabled={anyBusy} onClick={addPlan}>
                 <Plus size={14} /> افزودن پلان
@@ -780,26 +1070,246 @@ export function DecoupageEditor({
                 </div>
               </div>
 
-              {/* Column 2: Decoupage */}
-              <div className="studio-plan-cell">
-                <div className="studio-cell-label">دکوپاژ پلان</div>
-                <textarea
-                  rows={stage === "decoupage" ? 2 : 3}
-                  value={p.narration || ""}
-                  placeholder=""
-                  onChange={(e) => updatePlan(i, { narration: e.target.value })}
-                />
-              </div>
-
-              {/* Column 3 & 4 (Stage 2): Persian Prompt + English Prompt */}
-              {stage === "prompts" && (
+              {/* Stage 1: Separate Narration + Decoupage Columns */}
+              {stage === "decoupage" ? (
                 <>
+                  <div className="studio-plan-cell">
+                    <div className="studio-cell-label">متن نریشن</div>
+                    <textarea
+                      rows={3}
+                      value={p.narration || ""}
+                      placeholder="متن نریشن این پلان..."
+                      onFocus={(e) => {
+                        focusedCellRef.current = { index: i, field: "narration", el: e.currentTarget };
+                      }}
+                      onChange={(e) => updatePlan(i, { narration: e.target.value })}
+                    />
+                  </div>
+                  <div className="studio-plan-cell">
+                    {(() => {
+                      const parsed = splitDecoupageOptions(p.decoupage_text);
+                      const isMulti = parsed.items.length >= 2 && parsed.kind !== "single";
+                      const isRaw = Boolean(rawModeRows[i]);
+                      const sel = isMulti ? parseSelectedIndices(p.selected_decoupages, parsed.items.length) : [];
+                      const selSet = new Set(sel);
+
+                      const toggleOption = (optIdx: number) => {
+                        const nextSet = new Set(selSet);
+                        if (nextSet.has(optIdx)) nextSet.delete(optIdx);
+                        else nextSet.add(optIdx);
+                        const sorted = Array.from(nextSet).sort((a, b) => a - b);
+                        const nextVal = sorted.length === parsed.items.length ? "" : JSON.stringify(sorted);
+                        updatePlan(i, { selected_decoupages: nextVal });
+                        if (p.id) {
+                          const updatedSnapshot = serverPlansSnapshotRef.current.map((sp) =>
+                            sp.id === p.id ? { ...sp, selected_decoupages: nextVal } : sp
+                          );
+                          serverPlansSnapshotRef.current = updatedSnapshot;
+                          lastServerEpRef.current = {
+                            ...lastServerEpRef.current,
+                            sig: plansSignature(updatedSnapshot),
+                          };
+                          api.updatePlan(p.id, { selected_decoupages: nextVal }).catch(() => {});
+                        }
+                      };
+
+                      const editOption = (optIdx: number, val: string) => {
+                        if (parsed.kind === "single") return;
+                        const nextItems = parsed.items.map((it, oi) => (oi === optIdx ? val : it));
+                        updatePlan(i, { decoupage_text: serializeOptions(nextItems, parsed.kind) });
+                      };
+
+                      return (
+                        <>
+                          <div className="spread" style={{ marginBottom: 4, gap: 6, flexWrap: "wrap" }}>
+                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
+                              {isMulti && (
+                                <span
+                                  className={`pill ${sel.length > 0 ? "ok" : ""}`}
+                                  style={{ fontSize: 10.5, padding: "1px 7px" }}
+                                  title="تعداد گزینه‌های انتخاب‌شده برای ساخت پرامپت"
+                                >
+                                  {toPersianDigits(sel.length)} از {toPersianDigits(parsed.items.length)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                              {(episode.characters || []).map((c) => {
+                                const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                                const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
+                                const isUsed = [rawTag, c.english_tag || "", c.name || ""]
+                                  .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
+                                  .some((t) => Boolean(t) && hay.includes(t));
+                                return (
+                                  <button
+                                    key={c.id}
+                                    type="button"
+                                    className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
+                                    dir="ltr"
+                                    title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
+                                    onClick={() => {
+                                      const f = focusedCellRef.current;
+                                      const optTarget =
+                                        isMulti && !isRaw
+                                          ? f && f.index === i && f.optionIdx !== undefined
+                                            ? f.optionIdx
+                                            : sel[0] ?? 0
+                                          : undefined;
+                                      insertTagIntoPlan(i, "decoupage_text", rawTag, f?.index === i ? f.el : undefined, optTarget);
+                                    }}
+                                  >
+                                    @{rawTag}
+                                  </button>
+                                );
+                              })}
+                              {isMulti && (
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  style={{ minHeight: 22, padding: "0 6px", fontSize: 11, color: "var(--text-muted)" }}
+                                  onClick={() => setRawModeRows((prev) => ({ ...prev, [i]: !prev[i] }))}
+                                >
+                                  {isRaw ? "نمای گزینه‌ای" : "متن خام"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isMulti && !isRaw ? (
+                            <div className="dec-option-list">
+                              {parsed.items.map((optText, optIdx) => {
+                                const isChecked = selSet.has(optIdx);
+                                return (
+                                  <div
+                                    key={optIdx}
+                                    className={`dec-option-item ${isChecked ? "" : "is-unchecked"}`}
+                                  >
+                                    <label
+                                      className="dec-option-check-wrap"
+                                      title={isChecked ? "انتخاب‌شده برای ساخت پرامپت" : "انتخاب نشده (در مرحله بعد رد می‌شود)"}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        className="dec-option-check"
+                                        checked={isChecked}
+                                        onChange={() => toggleOption(optIdx)}
+                                      />
+                                      {parsed.kind === "numbered" && (
+                                        <span className="dec-option-num">{toPersianDigits(optIdx + 1)}</span>
+                                      )}
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      className="dec-option-input"
+                                      value={optText}
+                                      onFocus={(e) => {
+                                        focusedCellRef.current = {
+                                          index: i,
+                                          field: "decoupage_text",
+                                          el: e.currentTarget,
+                                          optionIdx: optIdx,
+                                        };
+                                      }}
+                                      onChange={(e) => editOption(optIdx, e.target.value)}
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <textarea
+                              rows={3}
+                              value={p.decoupage_text || ""}
+                              placeholder="توصیف صحنه و دکوپاژ مربوط به همین بخش..."
+                              onFocus={(e) => {
+                                focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
+                              }}
+                              onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
+                            />
+                          )}
+                        </>
+                      );
+                    })()}
+                    {(p.video_note || "").trim() && (
+                      <div
+                        className="muted"
+                        style={{
+                          fontSize: 11.5,
+                          lineHeight: 1.5,
+                          marginTop: 4,
+                          padding: "4px 8px",
+                          borderRadius: 8,
+                          border: "1px dashed var(--border)",
+                          whiteSpace: "pre-wrap",
+                        }}
+                      >
+                        <strong>ویدیو (مرحله ۵):</strong> {p.video_note}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* Stage 2 Column 2: Stacked Narration + Decoupage */}
+                  <div className="studio-plan-cell" style={{ gap: 6 }}>
+                    <div className="studio-cell-label" style={{ margin: 0 }}>متن نریشن</div>
+                    <textarea
+                      rows={2}
+                      value={p.narration || ""}
+                      placeholder="متن نریشن..."
+                      onFocus={(e) => {
+                        focusedCellRef.current = { index: i, field: "narration", el: e.currentTarget };
+                      }}
+                      onChange={(e) => updatePlan(i, { narration: e.target.value })}
+                    />
+                    <div className="spread" style={{ gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+                      <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
+                      {(episode.characters || []).length > 0 && (
+                        <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                          {(episode.characters || []).map((c) => {
+                            const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                            const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
+                            const isUsed = [rawTag, c.english_tag || "", c.name || ""]
+                              .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
+                              .some((t) => Boolean(t) && hay.includes(t));
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
+                                dir="ltr"
+                                title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
+                                onClick={() => insertTagIntoPlan(i, "frame_text", rawTag)}
+                              >
+                                @{rawTag}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={p.decoupage_text || ""}
+                      placeholder="دکوپاژ مربوط به این بخش..."
+                      onFocus={(e) => {
+                        focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
+                      }}
+                      onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
+                    />
+                  </div>
+
+                  {/* Stage 2 Column 3 & 4: Persian Prompt + English Prompt */}
                   <div className="studio-plan-cell">
                     <div className="studio-cell-label">پرامپت فارسی</div>
                     <textarea
-                      rows={3}
+                      rows={5}
                       value={p.frame_text || ""}
                       placeholder=""
+                      onFocus={(e) => {
+                        focusedCellRef.current = { index: i, field: "frame_text", el: e.currentTarget };
+                      }}
                       onChange={(e) => updatePlan(i, { frame_text: e.target.value })}
                     />
                   </div>
@@ -812,9 +1322,12 @@ export function DecoupageEditor({
                     <textarea
                       dir="ltr"
                       className="en-prompt-box"
-                      rows={3}
+                      rows={5}
                       value={p.prompt_en || ""}
                       placeholder=""
+                      onFocus={(e) => {
+                        focusedCellRef.current = { index: i, field: "prompt_en", el: e.currentTarget };
+                      }}
                       onChange={(e) => updatePlan(i, { prompt_en: e.target.value })}
                     />
                   </div>

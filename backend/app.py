@@ -39,6 +39,14 @@ async def lifespan(app: FastAPI):
     db.backup_db()
     LOAD_REPORT.update(skill_loader.ensure_defaults())
     runner.start()
+    if not os.environ.get("DECOUPAGE_TEST_MODE"):
+        for row in db.q("SELECT id, audio_path FROM episodes WHERE audio_align_status='running'"):
+            ap_str = (row.get("audio_path") or "").strip()
+            has_plan = db.one("SELECT id FROM plans WHERE episode_id=? LIMIT 1", (row["id"],))
+            if ap_str and Path(ap_str).is_file() and has_plan:
+                _schedule_audio_alignment(int(row["id"]))
+            else:
+                db.ex("UPDATE episodes SET audio_align_status='', audio_align_error='' WHERE id=?", (row["id"],))
     yield
     await runner.reset_providers()
 
@@ -73,6 +81,10 @@ def _clean_provider(v: Optional[str]) -> str | None:
     return s
 
 
+def _clean_premiere_audio_mode(val: str | None) -> str:
+    return "trim_to_video" if str(val or "").strip().lower() == "trim_to_video" else "full"
+
+
 # ---- projects --------------------------------------------------------------
 class ProjectIn(BaseModel):
     name: str
@@ -90,6 +102,7 @@ class ProjectIn(BaseModel):
     style_auto_grow: Optional[bool] = True
     text_provider: Optional[str] = None
     image_provider: Optional[str] = None
+    premiere_audio_mode: Optional[str] = None
     clone_from_id: Optional[int] = None
 
 
@@ -109,6 +122,7 @@ class ProjectUpdateIn(BaseModel):
     style_auto_grow: Optional[bool] = None
     text_provider: Optional[str] = None
     image_provider: Optional[str] = None
+    premiere_audio_mode: Optional[str] = None
 
 
 def _project_summary(p: dict) -> dict:
@@ -205,14 +219,20 @@ def create_project(body: ProjectIn):
     en_slug = storage.slugify_english((body.english_slug or "").strip() or name, fallback="project")
     ar, w, h = imaging.resolve_dimensions(body.aspect_ratio, body.width, body.height)
     auto_grow = 1 if (body.style_auto_grow if body.style_auto_grow is not None else True) else 0
+    prem_audio_mode = _clean_premiere_audio_mode(body.premiere_audio_mode)
     pid = db.ex(
-        "INSERT INTO projects(name,description,english_slug,aspect_ratio,width,height,output_dir,images_per_plan,crop_16_9,words_per_sec,allowed_accounts,directing_style,style_auto_grow,text_provider,image_provider,created_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (name, (body.description or "").strip(), en_slug, ar, w, h, out_dir, ipp, crop, wps, json.dumps(allowed), style, auto_grow, t_prov, i_prov, db.now()),
+        "INSERT INTO projects(name,description,english_slug,aspect_ratio,width,height,output_dir,images_per_plan,crop_16_9,words_per_sec,allowed_accounts,directing_style,style_auto_grow,text_provider,image_provider,premiere_audio_mode,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (name, (body.description or "").strip(), en_slug, ar, w, h, out_dir, ipp, crop, wps, json.dumps(allowed), style, auto_grow, t_prov, i_prov, prem_audio_mode, db.now()),
     )
     if body.clone_from_id:
         src_id = int(body.clone_from_id)
         src_proj = _require_project(src_id)
+        if body.premiere_audio_mode is None and src_proj.get("premiere_audio_mode"):
+            db.ex(
+                "UPDATE projects SET premiere_audio_mode=? WHERE id=?",
+                (_clean_premiere_audio_mode(src_proj.get("premiere_audio_mode")), pid),
+            )
         if not t_prov and src_proj.get("text_provider"):
             db.ex("UPDATE projects SET text_provider=? WHERE id=?", (src_proj["text_provider"], pid))
         if not i_prov and src_proj.get("image_provider"):
@@ -322,6 +342,8 @@ def update_project(pid: int, body: ProjectUpdateIn):
     if "image_provider" in body.model_fields_set:
         db.ex("UPDATE projects SET image_provider=? WHERE id=?", (_clean_provider(body.image_provider), pid))
         runner.kick()
+    if body.premiere_audio_mode is not None:
+        db.ex("UPDATE projects SET premiere_audio_mode=? WHERE id=?", (_clean_premiere_audio_mode(body.premiere_audio_mode), pid))
     return _project_summary(_require_project(pid))
 
 
@@ -1066,6 +1088,7 @@ def _public(a: dict, chrome_emails: set[str] | None = None, chrome_names: set[st
     a["source"] = "chrome" if from_chrome else (src or "manual")
     a["from_chrome"] = from_chrome
     a["health_score"] = pool.account_health_score(a)
+    a.update(pool.account_usage_stats(a))
     return a
 
 
@@ -1551,14 +1574,17 @@ def _insert_plans(eid: int, plans: list[dict]):
     db.ex("DELETE FROM plans WHERE episode_id=?", (eid,))
     for p in plans:
         db.ex(
-            "INSERT INTO plans(episode_id,number,start_sec,end_sec,narration,mood,director_note,is_contrast,frame_text,prompt_en) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO plans(episode_id,number,start_sec,end_sec,narration,decoupage_text,video_note,selected_decoupages,mood,director_note,is_contrast,frame_text,prompt_en) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 eid,
                 int(p["number"]),
                 p.get("start_sec"),
                 p.get("end_sec"),
                 (p.get("narration") or "").strip(),
+                (p.get("decoupage_text") or "").strip(),
+                (p.get("video_note") or "").strip(),
+                (p.get("selected_decoupages") or "").strip(),
                 (p.get("mood") or "").strip(),
                 (p.get("director_note") or "").strip(),
                 1 if p.get("is_contrast") else 0,
@@ -1581,6 +1607,9 @@ def _save_plans(eid: int, plans: list[dict]):
         ft = (p.get("frame_text") or "").strip()
         pe = (p.get("prompt_en") or "").strip()
         nar = (p.get("narration") or "").strip()
+        dec = (p.get("decoupage_text") or "").strip()
+        vn = (p.get("video_note") or "").strip()
+        sel_dec = (p.get("selected_decoupages") or "").strip()
         matches = by_key.get((num, ft)) or (by_num.get(num) if len(existing) == len(plans) else None)
         row = None
         if matches:
@@ -1591,11 +1620,14 @@ def _save_plans(eid: int, plans: list[dict]):
         if row:
             kept_ids.add(row["id"])
             db.ex(
-                "UPDATE plans SET start_sec=?, end_sec=?, narration=?, mood=?, director_note=?, is_contrast=?, frame_text=?, prompt_en=? WHERE id=?",
+                "UPDATE plans SET start_sec=?, end_sec=?, narration=?, decoupage_text=?, video_note=?, selected_decoupages=?, mood=?, director_note=?, is_contrast=?, frame_text=?, prompt_en=? WHERE id=?",
                 (
                     p.get("start_sec"),
                     p.get("end_sec"),
                     nar,
+                    dec,
+                    vn,
+                    sel_dec,
                     (p.get("mood") or "").strip(),
                     (p.get("director_note") or "").strip(),
                     1 if p.get("is_contrast") else 0,
@@ -1606,14 +1638,17 @@ def _save_plans(eid: int, plans: list[dict]):
             )
         else:
             pid = db.ex(
-                "INSERT INTO plans(episode_id,number,start_sec,end_sec,narration,mood,director_note,is_contrast,frame_text,prompt_en) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO plans(episode_id,number,start_sec,end_sec,narration,decoupage_text,video_note,selected_decoupages,mood,director_note,is_contrast,frame_text,prompt_en) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     eid,
                     num,
                     p.get("start_sec"),
                     p.get("end_sec"),
                     nar,
+                    dec,
+                    vn,
+                    sel_dec,
                     (p.get("mood") or "").strip(),
                     (p.get("director_note") or "").strip(),
                     1 if p.get("is_contrast") else 0,
@@ -1775,7 +1810,17 @@ async def create_episode_from_excel(
     out_base = proj.get("output_dir") or s["output_dir"]
     label = storage.date_label(s["date_calendar"])
     folder = storage.episode_folder(out_base, label, ep_name)
-    src_txt = "\n".join(f"پلان {p['number']}: {p['narration']}" for p in plans if p.get("narration"))
+    src_lines = []
+    for p in plans:
+        nar_p = (p.get("narration") or "").strip()
+        dec_p = (p.get("decoupage_text") or "").strip()
+        if nar_p and dec_p:
+            src_lines.append(f"پلان {p['number']}:\nنریشن: {nar_p}\nدکوپاژ: {dec_p}")
+        elif dec_p:
+            src_lines.append(f"پلان {p['number']}: {dec_p}")
+        elif nar_p:
+            src_lines.append(f"پلان {p['number']}: {nar_p}")
+    src_txt = "\n".join(src_lines)
     eid = db.ex(
         "INSERT INTO episodes(project_id,name,created_at,date_label,folder,mode,workflow_stage,directing_style,source_text,audio_sec,status) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -1868,6 +1913,9 @@ class PlanIn(BaseModel):
     start_sec: Optional[float] = None
     end_sec: Optional[float] = None
     narration: Optional[str] = ""
+    decoupage_text: Optional[str] = ""
+    video_note: Optional[str] = ""
+    selected_decoupages: Optional[str] = ""
     mood: Optional[str] = ""
     director_note: Optional[str] = ""
     is_contrast: Optional[int] = 0
@@ -1886,17 +1934,17 @@ async def put_plans(eid: int, plans: list[PlanIn]):
     clean = [
         p.model_dump()
         for p in plans
-        if (p.narration or "").strip() or (p.frame_text or "").strip() or (p.prompt_en or "").strip()
+        if (p.narration or "").strip() or (p.decoupage_text or "").strip() or (p.frame_text or "").strip() or (p.prompt_en or "").strip()
     ]
     if not clean:
         err("حداقل یک پلان لازم است")
-    prev_plans = db.q("SELECT number, narration, mood, director_note, frame_text, prompt_en FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    prev_plans = db.q("SELECT number, narration, decoupage_text, video_note, selected_decoupages, mood, director_note, frame_text, prompt_en FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
     prev_sig = [
-        (r["number"], (r["narration"] or "").strip(), (r["mood"] or "").strip(), (r["director_note"] or "").strip(), (r["frame_text"] or "").strip(), (r["prompt_en"] or "").strip())
+        (r["number"], (r["narration"] or "").strip(), (r["decoupage_text"] or "").strip(), (r["video_note"] or "").strip(), (r["selected_decoupages"] or "").strip(), (r["mood"] or "").strip(), (r["director_note"] or "").strip(), (r["frame_text"] or "").strip(), (r["prompt_en"] or "").strip())
         for r in prev_plans
     ]
     new_sig = [
-        (int(p["number"]), (p.get("narration") or "").strip(), (p.get("mood") or "").strip(), (p.get("director_note") or "").strip(), (p.get("frame_text") or "").strip(), (p.get("prompt_en") or "").strip())
+        (int(p["number"]), (p.get("narration") or "").strip(), (p.get("decoupage_text") or "").strip(), (p.get("video_note") or "").strip(), (p.get("selected_decoupages") or "").strip(), (p.get("mood") or "").strip(), (p.get("director_note") or "").strip(), (p.get("frame_text") or "").strip(), (p.get("prompt_en") or "").strip())
         for p in clean
     ]
     _save_plans(eid, clean)
@@ -1963,6 +2011,10 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
     eff_text_prov = proj.get("text_provider") or s.get("provider", "web")
     pname = "api" if eff_text_prov == "mock" else eff_text_prov
 
+    effective_plans = decoupage.expand_selected_decoupages(plans)
+    expanded_changed = len(effective_plans) != len(plans)
+    wps = float(proj.get("words_per_sec") or s.get("words_per_sec") or 2.5)
+
     restore_status = prev_status if (free_test and prev_status != "draft") else "draft"
     db.ex("UPDATE episodes SET status='decoupaging', error=NULL WHERE id=?", (eid,))
     try:
@@ -1976,7 +2028,7 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
         async def _run_gen():
             return await runner.run_with_failover(
                 lambda p: decoupage.generate_prompts_for_plans(
-                    p, plans, limit, project_id=pid, directing_style=style, feedback=feedback,
+                    p, effective_plans, limit, project_id=pid, directing_style=style, feedback=feedback,
                     exclude_episode_id=eid, return_analysis=True, characters=ep_chars,
                     visual_bible=ep_vb, run_critic=run_critic,
                 ),
@@ -1997,6 +2049,9 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
         msg = str(e)[:500]
         db.ex("UPDATE episodes SET status=?, error=? WHERE id=?", (restore_status, msg, eid))
         err(f"تولید پرامپت ناموفق بود: {e}")
+
+    if expanded_changed and ep.get("audio_sec"):
+        decoupage.retime(merged_plans, total_sec=ep.get("audio_sec"), wps=wps, force=True)
 
     _save_plans(eid, merged_plans)
     saved_plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
@@ -2103,6 +2158,12 @@ def sync_episode_excel(eid: int, stage: str = ""):
                 p["mood"] = old.get("mood") or ""
                 p["director_note"] = old.get("director_note") or ""
                 p["is_contrast"] = old.get("is_contrast") or 0
+                if not p.get("decoupage_text"):
+                    p["decoupage_text"] = old.get("decoupage_text") or ""
+                if (p.get("decoupage_text") or "").strip() == (old.get("decoupage_text") or "").strip():
+                    p["selected_decoupages"] = old.get("selected_decoupages") or ""
+                if not p.get("video_note"):
+                    p["video_note"] = old.get("video_note") or ""
                 if not p["frame_text"]:
                     p["frame_text"] = old.get("frame_text") or ""
                 if not p["prompt_en"]:
@@ -2116,6 +2177,12 @@ def sync_episode_excel(eid: int, stage: str = ""):
                 p["mood"] = old.get("mood") or ""
                 p["director_note"] = old.get("director_note") or ""
                 p["is_contrast"] = old.get("is_contrast") or 0
+                if not p.get("decoupage_text"):
+                    p["decoupage_text"] = old.get("decoupage_text") or ""
+                if (p.get("decoupage_text") or "").strip() == (old.get("decoupage_text") or "").strip():
+                    p["selected_decoupages"] = old.get("selected_decoupages") or ""
+                if not p.get("video_note"):
+                    p["video_note"] = old.get("video_note") or ""
 
     _save_plans(eid, imported_plans)
     saved_plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
@@ -2156,6 +2223,12 @@ async def import_episode_excel(eid: int, file: UploadFile = File(...), stage: st
             p["mood"] = old.get("mood") or ""
             p["director_note"] = old.get("director_note") or ""
             p["is_contrast"] = old.get("is_contrast") or 0
+            if not p.get("decoupage_text"):
+                p["decoupage_text"] = old.get("decoupage_text") or ""
+            if (p.get("decoupage_text") or "").strip() == (old.get("decoupage_text") or "").strip():
+                p["selected_decoupages"] = old.get("selected_decoupages") or ""
+            if not p.get("video_note"):
+                p["video_note"] = old.get("video_note") or ""
             if target_stage == "decoupage":
                 if not p["frame_text"]:
                     p["frame_text"] = old.get("frame_text") or ""
@@ -2576,6 +2649,7 @@ def download_premiere_xml(eid: int, fps: int = 0, default_sec: float = 0.0, timi
             timing_mode=t_mode,
             video_clips=v_clips,
             video_mode=v_mode,
+            audio_mode=str((proj or {}).get("premiere_audio_mode") or "full"),
         )
     except ValueError as e:
         err(str(e))
@@ -2644,6 +2718,7 @@ def open_episode_in_premiere(eid: int, body: Optional[PremiereOpenIn] = None):
             timing_mode=t_mode,
             video_clips=v_clips,
             video_mode=v_mode,
+            audio_mode=str((proj or {}).get("premiere_audio_mode") or "full"),
         )
         res = premiere.launch_premiere(
             xml_path,
@@ -2690,6 +2765,7 @@ def reveal_episode_premiere_xml(eid: int, body: Optional[PremiereOpenIn] = None)
             timing_mode=t_mode,
             video_clips=v_clips,
             video_mode=v_mode,
+            audio_mode=str((proj or {}).get("premiere_audio_mode") or "full"),
         )
         res = premiere.reveal_xml_in_explorer(xml_path)
     except ValueError as e:
@@ -3112,6 +3188,7 @@ def send_video_to_premiere(vid: int, body: Optional[VideoPremiereIn] = None):
             timing_mode=t_mode,
             video_clips=v_clips,
             video_mode=xml_video_mode,
+            audio_mode=str((proj or {}).get("premiere_audio_mode") or "full"),
         )
         if premiere.is_bridge_connected():
             job = premiere.enqueue_premiere_clip_job(
@@ -3247,6 +3324,9 @@ def get_episode_character_file(cid: int):
 # ---- single-plan in-place edit (safe for completed episodes) --------------
 class PlanSingleUpdateIn(BaseModel):
     narration: Optional[str] = None
+    decoupage_text: Optional[str] = None
+    video_note: Optional[str] = None
+    selected_decoupages: Optional[str] = None
     frame_text: Optional[str] = None
     prompt_en: Optional[str] = None
     mood: Optional[str] = None
@@ -3270,12 +3350,15 @@ async def update_single_plan(plan_id: int, body: PlanSingleUpdateIn):
         err("این پلان در حال ساخت تصویر است؛ ابتدا آن را متوقف کنید.")
 
     new_nar = (body.narration if body.narration is not None else (plan.get("narration") or "")).strip()
+    new_dec = (body.decoupage_text if body.decoupage_text is not None else (plan.get("decoupage_text") or "")).strip()
+    new_vn = (body.video_note if body.video_note is not None else (plan.get("video_note") or "")).strip()
+    new_sel = (body.selected_decoupages if body.selected_decoupages is not None else (plan.get("selected_decoupages") or "")).strip()
     new_frm = (body.frame_text if body.frame_text is not None else (plan.get("frame_text") or "")).strip()
     new_en = (body.prompt_en if body.prompt_en is not None else (plan.get("prompt_en") or "")).strip()
     new_mood = (body.mood if body.mood is not None else (plan.get("mood") or "")).strip()
     db.ex(
-        "UPDATE plans SET narration=?, frame_text=?, prompt_en=?, mood=? WHERE id=?",
-        (new_nar, new_frm, new_en, new_mood, plan_id),
+        "UPDATE plans SET narration=?, decoupage_text=?, video_note=?, selected_decoupages=?, frame_text=?, prompt_en=?, mood=? WHERE id=?",
+        (new_nar, new_dec, new_vn, new_sel, new_frm, new_en, new_mood, plan_id),
     )
 
     saved_plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
@@ -3340,9 +3423,13 @@ async def review_image(iid: int, body: ReviewIn):
     return {"ok": True, "rule_id": rid, "learned": body.review == "approved", "mcp_synced": True}
 
 
+class RegenerateIn(BaseModel):
+    fix_hint: Optional[str] = None
+
+
 @app.post("/api/images/{iid}/regenerate")
-def regenerate(iid: int):
-    enqueue_regenerate(iid)
+def regenerate(iid: int, body: Optional[RegenerateIn] = None):
+    enqueue_regenerate(iid, fix_hint=(body.fix_hint or "") if body else "")
     runner.kick()
     return {"ok": True}
 
@@ -3371,6 +3458,8 @@ async def run_image_qa_route(iid: int):
         target_width=int((proj or {}).get("width") or 1920),
         target_height=int((proj or {}).get("height") or 1080),
         allow_api_vision=True,
+        project_id=int(row.get("project_id") or 1),
+        plan_id=int(row["plan_id"]),
     )
     return {"ok": True, "qa": qa}
 
@@ -3600,6 +3689,105 @@ def open_folder(eid: int):
     if not ep:
         err("یافت نشد", 404)
     return _open_local_folder(ep["folder"])
+
+
+# ---- Word (.docx) extraction & smart text cleanup --------------------------
+
+@app.post("/api/text/extract_docx")
+async def extract_docx_route(file: UploadFile = File(...)):
+    raw = await file.read()
+    try:
+        extracted = decoupage.extract_docx_text(raw)
+    except ValueError as e:
+        err(str(e), 400)
+    except Exception as e:
+        err(f"خواندن فایل ورد ناموفق بود: {e}", 400)
+    if not extracted:
+        err("هیچ متنی در فایل ورد پیدا نشد.", 400)
+    return {"text": extracted, "filename": file.filename or ""}
+
+
+class TextCleanIn(BaseModel):
+    text: str
+    mode: Optional[str] = "direct"
+    project_id: Optional[int] = 1
+
+
+@app.post("/api/episodes/{eid}/split_narration_decoupage")
+async def split_narration_decoupage_route(eid: int):
+    ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+    if not ep:
+        err("قسمت یافت نشد", 404)
+    free_test = bool(db.get_setting("free_stage_testing"))
+    if ep["status"] not in ("draft",):
+        if not free_test:
+            err("پس از شروع تولید تصاویر، تفکیک مجدد ممکن نیست؛ ابتدا حالت ویرایش را بزنید.")
+        if _has_running_job(eid):
+            err("هنگام ساخت تصویر امکان تفکیک پلان‌ها نیست؛ ابتدا متوقف کنید.")
+    plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    if not plans:
+        err("هیچ پلانی برای تفکیک وجود ندارد.")
+    pid = int(ep.get("project_id") or 1)
+    proj = db.get_project(pid)
+    s = db.get_settings()
+    eff_prov = (proj.get("text_provider") if proj else None) or s.get("provider")
+    allowed = set(proj["allowed_accounts"]) if (proj and proj.get("allowed_accounts")) else None
+
+    used_llm = False
+    updated_plans: list[dict] = []
+    if not os.environ.get("DECOUPAGE_TEST_MODE"):
+        try:
+            updated_plans, _ = await runner.run_with_failover(
+                lambda p: decoupage.split_plans_narration_decoupage_with_llm(p, plans),
+                lease=False,
+                allowed=allowed,
+                provider_override=eff_prov,
+            )
+            used_llm = bool(updated_plans)
+        except Exception:
+            used_llm = False
+    if not updated_plans:
+        updated_plans = decoupage.split_plans_narration_decoupage_offline(plans)
+        used_llm = False
+
+    _save_plans(eid, updated_plans)
+    saved_plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
+    if ep.get("folder") and Path(ep["folder"]).exists():
+        storage.write_decoupage_txt(ep["folder"], ep, saved_plans)
+    _, lock_warn = _sync_excel_files_for_episode(ep, saved_plans)
+    if lock_warn:
+        db.ex("UPDATE episodes SET warning=? WHERE id=?", (lock_warn, eid))
+    return {"episode": episode_full(eid), "used_llm": used_llm}
+
+
+@app.post("/api/text/clean")
+async def clean_text_route(body: TextCleanIn):
+    raw = (body.text or "").strip()
+    if not raw:
+        err("متنی برای پاک‌سازی وجود ندارد.")
+    clean_mode = "narration" if str(body.mode or "").strip().lower() == "narration" else "direct"
+    pid = int(body.project_id or 1)
+    proj = db.get_project(pid)
+    s = db.get_settings()
+    eff_prov = (proj.get("text_provider") if proj else None) or s.get("provider")
+    allowed = set(proj["allowed_accounts"]) if (proj and proj.get("allowed_accounts")) else None
+    used_llm = False
+    cleaned = ""
+    if not os.environ.get("DECOUPAGE_TEST_MODE"):
+        try:
+            cleaned, _ = await runner.run_with_failover(
+                lambda p: decoupage.clean_raw_text_with_llm(p, raw, mode=clean_mode),
+                lease=False,
+                allowed=allowed,
+                provider_override=eff_prov,
+            )
+            used_llm = bool((cleaned or "").strip())
+        except Exception:
+            used_llm = False
+    if not cleaned or not cleaned.strip():
+        cleaned = decoupage.clean_raw_text_offline(raw)
+        used_llm = False
+    return {"text": cleaned, "used_llm": used_llm}
 
 
 @app.exception_handler(HTTPException)

@@ -116,12 +116,21 @@ def write_episode_excel(
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:3"
 
+    has_sep_dec = any(bool((p.get("decoupage_text") or "").strip()) for p in plans_list)
     if stage_norm == "prompts":
-        headers = ["شماره پلان", "دکوپاژ", "پرامپت فارسی", "پرامپت انگلیسی"]
-        widths = [16, 46, 50, 56]
+        if has_sep_dec:
+            headers = ["شماره پلان", "متن نریشن", "دکوپاژ", "پرامپت فارسی", "پرامپت انگلیسی"]
+            widths = [14, 34, 38, 44, 48]
+        else:
+            headers = ["شماره پلان", "دکوپاژ", "پرامپت فارسی", "پرامپت انگلیسی"]
+            widths = [16, 46, 50, 56]
     else:
-        headers = ["شماره پلان", "دکوپاژ"]
-        widths = [16, 92]
+        if has_sep_dec:
+            headers = ["شماره پلان", "متن نریشن", "دکوپاژ"]
+            widths = [14, 44, 52]
+        else:
+            headers = ["شماره پلان", "دکوپاژ"]
+            widths = [16, 92]
 
     max_col = len(headers)
     end_col_letter = get_column_letter(max_col)
@@ -202,7 +211,8 @@ def write_episode_excel(
         en_bg = BRAND_THEME["en_odd"] if is_odd else BRAND_THEME["en_even"]
 
         num_val = int(p.get("number") or (idx + 1))
-        dec_text = _clean_cell(p.get("narration") or p.get("frame_text") or "")
+        nar_text = _clean_cell(p.get("narration") or ("" if has_sep_dec else (p.get("frame_text") or "")))
+        dec_text = _clean_cell(p.get("decoupage_text") or "")
         fa_text = _clean_cell(p.get("frame_text") or "")
         en_text = _clean_cell(p.get("prompt_en") or "")
 
@@ -213,29 +223,39 @@ def write_episode_excel(
         c_num.alignment = Alignment(horizontal="center", vertical="center", readingOrder=1)
         c_num.border = cell_border
 
-        c_dec = ws.cell(row=r, column=2, value=dec_text)
-        c_dec.font = Font(name=BRAND_THEME["font_fa"], size=11, color=BRAND_THEME["text_dark"])
-        c_dec.fill = PatternFill("solid", fgColor=bg)
-        c_dec.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2)
-        c_dec.border = cell_border
+        col_ptr = 2
+        c_nar = ws.cell(row=r, column=col_ptr, value=nar_text)
+        c_nar.font = Font(name=BRAND_THEME["font_fa"], size=11, color=BRAND_THEME["text_dark"])
+        c_nar.fill = PatternFill("solid", fgColor=bg)
+        c_nar.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2)
+        c_nar.border = cell_border
+        line_counts = [_estimate_lines(nar_text, widths[col_ptr - 1])]
+        col_ptr += 1
 
-        line_counts = [_estimate_lines(dec_text, widths[1])]
+        if has_sep_dec:
+            c_dec = ws.cell(row=r, column=col_ptr, value=dec_text)
+            c_dec.font = Font(name=BRAND_THEME["font_fa"], size=11, color=BRAND_THEME["text_dark"])
+            c_dec.fill = PatternFill("solid", fgColor=bg)
+            c_dec.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2)
+            c_dec.border = cell_border
+            line_counts.append(_estimate_lines(dec_text, widths[col_ptr - 1]))
+            col_ptr += 1
 
         if stage_norm == "prompts":
-            c_fa = ws.cell(row=r, column=3, value=fa_text)
+            c_fa = ws.cell(row=r, column=col_ptr, value=fa_text)
             c_fa.font = Font(name=BRAND_THEME["font_fa"], size=11, color=BRAND_THEME["text_dark"])
             c_fa.fill = PatternFill("solid", fgColor=bg)
             c_fa.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2)
             c_fa.border = cell_border
+            line_counts.append(_estimate_lines(fa_text, widths[col_ptr - 1]))
+            col_ptr += 1
 
-            c_en = ws.cell(row=r, column=4, value=en_text)
+            c_en = ws.cell(row=r, column=col_ptr, value=en_text)
             c_en.font = Font(name=BRAND_THEME["font_en"], size=10.5, color=BRAND_THEME["text_dark"])
             c_en.fill = PatternFill("solid", fgColor=en_bg)
             c_en.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, readingOrder=1)
             c_en.border = cell_border
-
-            line_counts.append(_estimate_lines(fa_text, widths[2]))
-            line_counts.append(_estimate_lines(en_text, widths[3]))
+            line_counts.append(_estimate_lines(en_text, widths[col_ptr - 1]))
 
         max_lines = max(line_counts)
         ws.row_dimensions[r].height = max(32, min(360, max_lines * 21 + 18))
@@ -277,12 +297,14 @@ def _match_header_cols(row_vals: list[str]) -> dict[str, int] | None:
             "پرامپت" in h and "انگلیسی" not in h
         ):
             cols.setdefault("prompt_fa", idx)
-        elif any(k in h for k in ("دکوپاژ", "نریشن", "متن", "صحنه", "decoupage", "narration")):
+        elif any(k in h for k in ("نریشن", "گوینده", "متن", "narration", "script")):
+            cols.setdefault("narration", idx)
+        elif any(k in h for k in ("دکوپاژ", "صحنه", "توصیف صحنه", "decoupage", "scene")):
             cols.setdefault("decoupage", idx)
         elif any(k in h for k in ("شماره", "ردیف", "shot", "plan", "no")) or h in ("#", "پلان"):
             cols.setdefault("number", idx)
 
-    if len(cols) >= 2 or ("decoupage" in cols and len([v for v in row_vals if v.strip()]) == 1):
+    if len(cols) >= 2 or (("decoupage" in cols or "narration" in cols) and len([v for v in row_vals if v.strip()]) == 1):
         return cols
     return None
 
@@ -325,7 +347,9 @@ def read_plans_excel(source: Path | bytes) -> tuple[list[dict], str]:
 
     if col_map is None:
         max_cols = max((len(r) for r in data_rows if any(r)), default=0)
-        if max_cols >= 4:
+        if max_cols >= 5:
+            col_map = {"number": 0, "narration": 1, "decoupage": 2, "prompt_fa": 3, "prompt_en": 4}
+        elif max_cols == 4:
             col_map = {"number": 0, "decoupage": 1, "prompt_fa": 2, "prompt_en": 3}
         elif max_cols == 3:
             col_map = {"number": 0, "decoupage": 1, "prompt_fa": 2}
@@ -334,6 +358,7 @@ def read_plans_excel(source: Path | bytes) -> tuple[list[dict], str]:
         else:
             col_map = {"decoupage": 0}
 
+    has_both_nar_dec = ("narration" in col_map and "decoupage" in col_map)
     plans: list[dict] = []
     seen_nums: set[int] = set()
     for rvals in data_rows:
@@ -346,20 +371,29 @@ def read_plans_excel(source: Path | bytes) -> tuple[list[dict], str]:
                 return ""
             return _strip_bidi(rvals[ci]).strip()
 
-        dec_text = _get("decoupage")
+        raw_nar = _get("narration")
+        raw_dec = _get("decoupage")
         fa_text = _get("prompt_fa")
         en_text = _get("prompt_en")
 
-        if not (dec_text or fa_text or en_text):
+        if has_both_nar_dec:
+            nar_text = raw_nar
+            dec_text = raw_dec
+        else:
+            nar_text = raw_nar or raw_dec
+            dec_text = ""
+
+        if not (nar_text or dec_text or fa_text or en_text):
             continue
 
         raw_num = _get("number")
         # Guard against banner/metadata rows accidentally treated as data when no headers exist
+        guard_txt = nar_text or dec_text
         if header_row_idx is None and (
-            "ARA AGENT" in dec_text
+            "ARA AGENT" in guard_txt
             or "ARA AGENT" in raw_num
-            or dec_text.startswith("پروژه:")
-            or ("پروژه:" in dec_text and ("تعداد پلان:" in dec_text or "مرحله" in dec_text))
+            or guard_txt.startswith("پروژه:")
+            or ("پروژه:" in guard_txt and ("تعداد پلان:" in guard_txt or "مرحله" in guard_txt))
         ):
             continue
 
@@ -374,7 +408,8 @@ def read_plans_excel(source: Path | bytes) -> tuple[list[dict], str]:
                 "number": num,
                 "start_sec": None,
                 "end_sec": None,
-                "narration": dec_text,
+                "narration": nar_text,
+                "decoupage_text": dec_text,
                 "mood": "",
                 "director_note": "",
                 "is_contrast": 0,

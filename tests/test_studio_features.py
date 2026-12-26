@@ -795,6 +795,410 @@ class NewStudioFeaturesTests(unittest.TestCase):
         hist = decoupage._collect_project_history_context(1)
         self.assertIn("warm sunlit library", hist)
 
+    def test_projects_unavailable_falls_back_to_regular_chat_at_mentions(self):
+        client = TestClient(app_mod.app)
+        p = client.post("/api/projects", json={"name": "پروژه بدون تب پروژه"}).json()
+        pid = p["id"]
+        client.put(f"/api/projects/{pid}", json={"english_slug": "fallback_show"})
+        client.post(
+            f"/api/assets/ref/1?project_id={pid}",
+            files={"file": ("ref1.png", _png_bytes(64, 64, (20, 40, 60)), "image/png")},
+        )
+        aid = db.ex("INSERT INTO accounts(kind,name,enabled,status,logged_in) VALUES('web','NoProjAcct',1,'ok',1)")
+        acct = db.one("SELECT * FROM accounts WHERE id=?", (aid,))
+        logs: list[str] = []
+        prov = WebProvider(acct, {
+            "web_use_chatgpt_projects": True,
+            "web_reuse_refs_in_chat": True,
+            "project_id": pid,
+            "project_name": "پروژه بدون تب پروژه",
+            "english_slug": "fallback_show",
+            "crop_16_9": True,
+            "_log_fn": logs.append,
+        })
+        fake_page = MagicMock()
+        fake_page.locator.return_value.count = AsyncMock(return_value=0)
+        fake_page.wait_for_timeout = AsyncMock()
+        valid_png = _png_bytes(160, 90)
+        import itertools
+        fake_clock = itertools.count(100, 5)
+
+        with patch.object(prov, "_new_chat", new=AsyncMock(return_value=fake_page)), \
+             patch.object(prov, "_safe_close_page", new=AsyncMock()), \
+             patch.object(prov, "_check_blockers", new=AsyncMock()), \
+             patch.object(prov, "_ensure_chatgpt_project_and_refs", new=AsyncMock(side_effect=RuntimeError("Projects not found"))) as mock_ensure_proj, \
+             patch.object(prov, "_send_with_mentions", new=AsyncMock()) as mock_mentions, \
+             patch.object(prov, "_send", new=AsyncMock()) as mock_send, \
+             patch.object(prov, "_find_generated_image", new=AsyncMock(return_value={"src": "blob:img1", "width": 160, "height": 90})), \
+             patch.object(prov, "_fetch", new=AsyncMock(return_value=valid_png)), \
+             patch("backend.providers.web_provider.time.time", side_effect=lambda: next(fake_clock)):
+            # Call 1: Projects fails -> uploads once in regular chat and records hash with supported=1
+            asyncio.run(prov.generate_image("scene 1", skill_loader.get_refs(pid), self._root / "fb1.png"))
+            self.assertEqual(mock_ensure_proj.await_count, 1)
+            self.assertEqual(mock_send.await_count, 1)
+            self.assertEqual(mock_mentions.await_count, 0)
+
+            sync = db.one("SELECT supported, chatgpt_project_url, refs_hash FROM chatgpt_project_sync WHERE account_id=? AND project_id=?", (aid, pid))
+            self.assertEqual(sync["supported"], 1)
+            self.assertEqual(sync["chatgpt_project_url"], "")
+            self.assertTrue(bool(sync["refs_hash"]))
+
+            # Call 2: skips Projects and uses @ mentions in regular chat with zero re-upload
+            asyncio.run(prov.generate_image("scene 2", skill_loader.get_refs(pid), self._root / "fb2.png"))
+            self.assertEqual(mock_ensure_proj.await_count, 1)
+            self.assertEqual(mock_send.await_count, 1)
+            self.assertEqual(mock_mentions.await_count, 1)
+            self.assertEqual(mock_mentions.call_args.args[2], ["fallback_show.png"])
+
+    def test_select_plan_characters_scoped_to_tagged_plans_only(self):
+        from backend.pipeline.queue import select_plan_characters
+
+        hero_file = self._root / "hero_ref.png"
+        guide_file = self._root / "guide_ref.png"
+        hero_file.write_bytes(_png_bytes(16, 16, (10, 20, 30)))
+        guide_file.write_bytes(_png_bytes(16, 16, (40, 50, 60)))
+
+        ep_chars = [
+            {"id": 1, "name": "قهرمان", "tag": "hero", "english_tag": "hero", "path": str(hero_file)},
+            {"id": 2, "name": "راهنما", "tag": "guide", "english_tag": "guide", "path": str(guide_file)},
+        ]
+        p1 = {"number": 1, "narration": "حضور @hero در اتاق", "frame_text": "", "prompt_en": ""}
+        p2 = {"number": 2, "narration": "نمای خالی خیابان", "frame_text": "", "prompt_en": ""}
+        all_plans = [p1, p2]
+
+        c1 = select_plan_characters(ep_chars, p1, all_plans)
+        c2 = select_plan_characters(ep_chars, p2, all_plans)
+        self.assertEqual([c["tag"] for c in c1], ["hero", "guide"])
+        # @hero was tagged in p1 only, so p2 must NOT receive hero; @guide was never tagged anywhere so it stays in both
+        self.assertEqual([c["tag"] for c in c2], ["guide"])
+
+    def test_docx_extraction_and_smart_text_clean_endpoints(self):
+        import io
+        import zipfile
+
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body>'
+            '<w:p><w:r><w:t>عنوان: قسمت تستی</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>---</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>پلان ۱: حضور @hero در اتاق</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>یادداشت: این خط اضافی است</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>پلان ۲: خروج سریع</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+
+        client = TestClient(app_mod.app)
+        r_doc = client.post(
+            "/api/text/extract_docx",
+            files={"file": ("script.docx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        self.assertEqual(r_doc.status_code, 200, r_doc.text)
+        extracted = r_doc.json()["text"]
+        self.assertIn("پلان ۱: حضور @hero در اتاق", extracted)
+        self.assertIn("پلان ۲: خروج سریع", extracted)
+
+        r_clean = client.post("/api/text/clean", json={"text": extracted, "mode": "direct", "project_id": 1})
+        self.assertEqual(r_clean.status_code, 200, r_clean.text)
+        cleaned = r_clean.json()["text"]
+        self.assertNotIn("عنوان: قسمت تستی", cleaned)
+        self.assertNotIn("یادداشت: این خط اضافی است", cleaned)
+        self.assertNotIn("---", cleaned)
+        self.assertIn("@hero", cleaned)
+        self.assertIn("خروج سریع", cleaned)
+
+    def test_narration_and_decoupage_separation_end_to_end(self):
+        import io
+        import zipfile
+        from backend.pipeline import excel_io
+        from backend.pipeline.queue import select_plan_characters
+
+        # 1) Word (.docx) table with [شماره | نریشن | دکوپاژ]
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body>'
+            '<w:tbl>'
+            '<w:tr>'
+            '<w:tc><w:p><w:r><w:t>شماره</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>نریشن</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>دکوپاژ</w:t></w:r></w:p></w:tc>'
+            '</w:tr>'
+            '<w:tr>'
+            '<w:tc><w:p><w:r><w:t>۱</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>همه چیز آرام به نظر می‌رسید.</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>کلوزآپ از @hero وسط آشوب و دود</w:t></w:r></w:p></w:tc>'
+            '</w:tr>'
+            '<w:tr>'
+            '<w:tc><w:p><w:r><w:t>۲</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>تا اینکه در باز شد.</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>نمای باز از در چوبی نیمه‌باز</w:t></w:r></w:p></w:tc>'
+            '</w:tr>'
+            '</w:tbl>'
+            '</w:body></w:document>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+
+        extracted = decoupage.extract_docx_text(buf.getvalue())
+        self.assertIn("پلان 1:", extracted)
+        self.assertIn("نریشن: همه چیز آرام به نظر می‌رسید.", extracted)
+        self.assertIn("دکوپاژ: کلوزآپ از @hero وسط آشوب و دود", extracted)
+
+        # 2) parse_decoupage_items separates narration and decoupage_text while staying on Stage 1
+        plans, stage = decoupage.parse_decoupage_items(extracted)
+        self.assertEqual(stage, "decoupage")
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[0]["narration"], "همه چیز آرام به نظر می‌رسید.")
+        self.assertEqual(plans[0]["decoupage_text"], "کلوزآپ از @hero وسط آشوب و دود")
+        self.assertEqual(plans[1]["narration"], "تا اینکه در باز شد.")
+        self.assertEqual(plans[1]["decoupage_text"], "نمای باز از در چوبی نیمه‌باز")
+
+        # 3) build_prompt_gen_prompt pairs both fields & generate_prompts_for_plans preserves decoupage_text
+        _, user_msg = decoupage.build_prompt_gen_prompt(plans, limit=10, project_id=1)
+        self.assertIn("متن نریشن: همه چیز آرام به نظر می‌رسید.", user_msg)
+        self.assertIn("دکوپاژ مربوط به این بخش: کلوزآپ از @hero وسط آشوب و دود", user_msg)
+
+        fake_provider = MagicMock()
+        fake_provider.generate_text = AsyncMock(
+            return_value='[{"shot":1,"mood":"کنایی","contrast":true,"director_note":"تضاد طنز","prompt_fa":"@hero وسط دود","prompt_en":"@hero in chaos"},{"shot":2,"mood":"مرموز","contrast":false,"director_note":"","prompt_fa":"در نیمه‌باز","prompt_en":"half open wooden door"}]'
+        )
+        merged = asyncio.run(decoupage.generate_prompts_for_plans(fake_provider, plans, limit=10, project_id=1))
+        self.assertEqual(merged[0]["narration"], "همه چیز آرام به نظر می‌رسید.")
+        self.assertEqual(merged[0]["decoupage_text"], "کلوزآپ از @hero وسط آشوب و دود")
+        self.assertEqual(merged[0]["prompt_en"], "@hero in chaos")
+
+        # 4) select_plan_characters detects @tag placed inside decoupage_text only
+        hero_file = self._root / "hero_sep.png"
+        hero_file.write_bytes(_png_bytes(16, 16, (10, 20, 30)))
+        ep_chars = [{"id": 1, "name": "قهرمان", "tag": "hero", "english_tag": "hero", "path": str(hero_file)}]
+        self.assertEqual([c["tag"] for c in select_plan_characters(ep_chars, plans[0], plans)], ["hero"])
+        self.assertEqual(select_plan_characters(ep_chars, plans[1], plans), [])
+
+        # 5) API split_narration_decoupage + Excel 3-col / 5-col round-trip
+        client = TestClient(app_mod.app)
+        ep = client.post(
+            "/api/episodes",
+            json={
+                "name": "تست تفکیک نریشن و دکوپاژ",
+                "mode": "direct",
+                "text": "پلان ۱: نریشن: گفتار اول | دکوپاژ: کلوزآپ @hero روی میز\nپلان ۲: نریشن: گفتار دوم | دکوپاژ: نمای باز خیابان",
+                "project_id": 1,
+            },
+        ).json()
+        self.assertEqual(ep["workflow_stage"], "decoupage")
+        self.assertEqual(ep["plans"][0]["narration"], "گفتار اول")
+        self.assertEqual(ep["plans"][0]["decoupage_text"], "کلوزآپ @hero روی میز")
+
+        # Excel round-trip for Stage 1 (3 columns) & Stage 2 (5 columns)
+        out1 = excel_io.write_episode_excel(self._root / "xl1", ep, ep["plans"], project_name="تست", stage="decoupage")
+        imp1, st1 = excel_io.read_plans_excel(out1)
+        self.assertEqual(st1, "decoupage")
+        self.assertEqual(imp1[0]["narration"], "گفتار اول")
+        self.assertEqual(imp1[0]["decoupage_text"], "کلوزآپ @hero روی میز")
+
+        out2 = excel_io.write_episode_excel(self._root / "xl2", ep, merged, project_name="تست", stage="prompts")
+        imp2, st2 = excel_io.read_plans_excel(out2)
+        self.assertEqual(st2, "prompts")
+        self.assertEqual(imp2[0]["narration"], "همه چیز آرام به نظر می‌رسید.")
+        self.assertEqual(imp2[0]["decoupage_text"], "کلوزآپ از @hero وسط آشوب و دود")
+        self.assertEqual(imp2[0]["prompt_en"], "@hero in chaos")
+
+        # Also test POST /api/episodes/{eid}/split_narration_decoupage on an unsplit episode
+        ep_raw = client.post(
+            "/api/episodes",
+            json={
+                "name": "تست دکمه تفکیک",
+                "mode": "direct",
+                "text": "متن ترکیبی اول — صحنه بارانی با @hero",
+                "project_id": 1,
+            },
+        ).json()
+        r_split = client.post(f"/api/episodes/{ep_raw['id']}/split_narration_decoupage")
+        self.assertEqual(r_split.status_code, 200, r_split.text)
+        sp_body = r_split.json()
+        sp_plan = sp_body["episode"]["plans"][0]
+        self.assertEqual(sp_plan["narration"], "متن ترکیبی اول")
+        self.assertEqual(sp_plan["decoupage_text"], "صحنه بارانی با @hero")
+
+    def test_standalone_headings_multi_suggestions_and_video_note(self):
+        from backend.pipeline import video_gen
+
+        raw_script = (
+            "پلان 1\n\n"
+            "نریشن\n"
+            "از قدیم گفته‌اند هر که بامش بیش، خرجش بیشتر!\n\n"
+            "تصویر\n"
+            "1- واید شات کریستف و کورتز درحال بیل زدن.\n"
+            "2- کلوزآپ کریستف در حال بیل زدن.\n"
+            "3- کلوزآپ کورتز در حال بیل زدن.\n\n"
+            "پلان 2\n\n"
+            "نریشن\n"
+            "شما که توقع ندارید کوتاه می‌آمدند؟\n\n"
+            "تصویر\n"
+            "نمای کلوزآپ: سیاه‌پوست روی زمین افتاده\n"
+            "نمای واید: کورتز بالای سرش ایستاده\n\n"
+            "ویدیو\n\n"
+            "ترانزیشن حرکت موج دار و فلاش بک به گذشته\n"
+        )
+        plans, wf_stage = decoupage.parse_decoupage_items(raw_script)
+        self.assertEqual(wf_stage, "decoupage")
+        self.assertEqual(len(plans), 2)
+
+        # Plan 1: narration clean, 1-/2-/3- kept together in decoupage_text, no video_note
+        self.assertEqual(plans[0]["narration"], "از قدیم گفته‌اند هر که بامش بیش، خرجش بیشتر!")
+        self.assertNotIn("نریشن", plans[0]["narration"])
+        self.assertNotIn("تصویر", plans[0]["narration"])
+        self.assertIn("1- واید شات", plans[0]["decoupage_text"])
+        self.assertIn("2- کلوزآپ کریستف", plans[0]["decoupage_text"])
+        self.assertIn("3- کلوزآپ کورتز", plans[0]["decoupage_text"])
+        self.assertEqual(plans[0]["video_note"], "")
+
+        # Plan 2: video_note isolated across blank line, excluded from decoupage_text & narration
+        self.assertEqual(plans[1]["narration"], "شما که توقع ندارید کوتاه می‌آمدند؟")
+        self.assertIn("نمای کلوزآپ:", plans[1]["decoupage_text"])
+        self.assertIn("نمای واید:", plans[1]["decoupage_text"])
+        self.assertNotIn("ویدیو", plans[1]["decoupage_text"])
+        self.assertNotIn("ترانزیشن", plans[1]["decoupage_text"])
+        self.assertEqual(plans[1]["video_note"], "ترانزیشن حرکت موج دار و فلاش بک به گذشته")
+
+        # Prompt generation excludes video_note from LLM input AND preserves video_note on output
+        _, user_msg = decoupage.build_prompt_gen_prompt(plans, limit=10, project_id=1)
+        self.assertNotIn("ترانزیشن حرکت موج دار", user_msg)
+        fake_provider = MagicMock()
+        fake_provider.generate_text = AsyncMock(
+            return_value='[{"shot":1,"mood":"طنز","contrast":false,"director_note":"","prompt_fa":"دشت وسیع","prompt_en":"wide field"},{"shot":2,"mood":"کنایی","contrast":true,"director_note":"","prompt_fa":"صحنه کورتز","prompt_en":"cortez standing over"}]'
+        )
+        merged = asyncio.run(decoupage.generate_prompts_for_plans(fake_provider, plans, limit=10, project_id=1))
+        self.assertEqual(merged[1]["video_note"], "ترانزیشن حرکت موج دار و فلاش بک به گذشته")
+
+        # Offline splitter recovers already-flattened blob 'نریشن ... تصویر ... ویدیو ...'
+        flat_plans = [{
+            "number": 6,
+            "narration": "نریشن شما که توقع ندارید؟ تصویر نمای کلوزآپ: صحنه اول نمای واید: صحنه دوم ویدیو ترانزیشن حرکت موج دار",
+            "decoupage_text": "",
+            "video_note": "",
+        }]
+        rec = decoupage.split_plans_narration_decoupage_offline(flat_plans)
+        self.assertEqual(rec[0]["narration"], "شما که توقع ندارید؟")
+        self.assertEqual(rec[0]["decoupage_text"], "نمای کلوزآپ: صحنه اول نمای واید: صحنه دوم")
+        self.assertEqual(rec[0]["video_note"], "ترانزیشن حرکت موج دار")
+
+        # Stage 5 video_gen uses video_note automatically when no explicit prompt override is supplied
+        db.set_settings({"video_api_provider": "mock"})
+        ep_id = db.ex(
+            "INSERT INTO episodes(project_id,name,created_at,date_label,folder,mode,workflow_stage,status) VALUES(1,'ep_vid',?,'1405-09-25',?,'direct','images','done')",
+            (db.now(), str(self._root / "ep_vid")),
+        )
+        plan_id = db.ex(
+            "INSERT INTO plans(episode_id,number,narration,decoupage_text,video_note,frame_text,prompt_en) VALUES(?,1,'نریشن','دکوپاژ','زوم اوت آرام','صحنه فارسی','wide field')",
+            (ep_id,),
+        )
+        vid_row = asyncio.run(video_gen.generate_plan_video(plan_id=plan_id))
+        self.assertEqual(vid_row["prompt"], "wide field — Motion: زوم اوت آرام")
+
+    def test_multi_decoupage_selection_expansion_and_prompt_pairing(self):
+        # 1) split_decoupage_options for numbered, multi-shot, and single items
+        numbered = "1- واید شات کریستف\n2- کلوزآپ کریستف\n3- کلوزآپ کورتز"
+        self.assertEqual(
+            decoupage.split_decoupage_options(numbered),
+            ["واید شات کریستف", "کلوزآپ کریستف", "کلوزآپ کورتز"],
+        )
+        multi_shot = "نمای کلوزآپ: سیاه‌پوست روی زمین\nنمای واید: کورتز بالای سرش"
+        self.assertEqual(
+            decoupage.split_decoupage_options(multi_shot),
+            ["نمای کلوزآپ: سیاه‌پوست روی زمین", "نمای واید: کورتز بالای سرش"],
+        )
+        self.assertEqual(decoupage.split_decoupage_options("مدیوم کلوزآپ ساده"), ["مدیوم کلوزآپ ساده"])
+
+        base_plan = {
+            "number": 1,
+            "start_sec": 0.0,
+            "end_sec": 9.0,
+            "narration": "حکایت آمریکایی‌ها!",
+            "decoupage_text": numbered,
+            "video_note": "زوم آرام",
+            "mood": "",
+            "director_note": "",
+            "is_contrast": 0,
+            "frame_text": "",
+            "prompt_en": "",
+        }
+        # Selecting 1 of 3 -> 1 plan
+        exp1 = decoupage.expand_selected_decoupages([{**base_plan, "selected_decoupages": "[1]"}])
+        self.assertEqual(len(exp1), 1)
+        self.assertEqual(exp1[0]["decoupage_text"], "کلوزآپ کریستف")
+        self.assertEqual(exp1[0]["number"], 1)
+
+        # Selecting 2 of 3 ([0, 2]) -> 2 sequential plans sharing narration & split span
+        exp2 = decoupage.expand_selected_decoupages([{**base_plan, "selected_decoupages": "[0, 2]"}])
+        self.assertEqual(len(exp2), 2)
+        self.assertEqual([p["number"] for p in exp2], [1, 2])
+        self.assertEqual(exp2[0]["decoupage_text"], "واید شات کریستف")
+        self.assertEqual(exp2[1]["decoupage_text"], "کلوزآپ کورتز")
+        self.assertEqual(exp2[0]["narration"], "حکایت آمریکایی‌ها!")
+        self.assertEqual(exp2[1]["narration"], "حکایت آمریکایی‌ها!")
+        self.assertEqual((exp2[0]["start_sec"], exp2[0]["end_sec"]), (0.0, 4.5))
+        self.assertEqual((exp2[1]["start_sec"], exp2[1]["end_sec"]), (4.5, 9.0))
+
+        # Selecting all ("") -> 3 sequential plans
+        exp_all = decoupage.expand_selected_decoupages([{**base_plan, "selected_decoupages": ""}])
+        self.assertEqual(len(exp_all), 3)
+
+        # Selecting none ("[]") -> 1 plan falling back to narration alone
+        exp_none = decoupage.expand_selected_decoupages([{**base_plan, "selected_decoupages": "[]"}])
+        self.assertEqual(len(exp_none), 1)
+        self.assertEqual(exp_none[0]["decoupage_text"], "")
+        self.assertEqual(exp_none[0]["narration"], "حکایت آمریکایی‌ها!")
+
+        # Prompt builder labels consecutive sub-shots clearly
+        _, user_msg = decoupage.build_prompt_gen_prompt(exp2, limit=10, project_id=1)
+        self.assertIn("(شات 1 از 2 برای همین نریشن)", user_msg)
+        self.assertIn("(شات 2 از 2 برای همین نریشن)", user_msg)
+
+        # End-to-end API test: PUT selected_decoupages="[0, 2]" -> POST generate_prompts expands to 2 plans
+        client = TestClient(app_mod.app)
+        ep = client.post(
+            "/api/episodes",
+            json={
+                "name": "تست انتخاب چندگانه دکوپاژ",
+                "mode": "direct",
+                "text": "پلان 1\n\nنریشن\nحکایت آمریکایی‌ها!\n\nتصویر\n1- واید شات کریستف\n2- کلوزآپ کریستف\n3- کلوزآپ کورتز",
+                "project_id": 1,
+            },
+        ).json()
+        eid = ep["id"]
+        p0 = {**ep["plans"][0], "selected_decoupages": "[0, 2]"}
+        r_put = client.put(f"/api/episodes/{eid}/plans", json=[p0])
+        self.assertEqual(r_put.status_code, 200, r_put.text)
+        self.assertEqual(r_put.json()["plans"][0]["selected_decoupages"], "[0, 2]")
+
+        captured_prompts: list[str] = []
+
+        class _FakeProv:
+            async def generate_text(self, sys_p, user_p):
+                captured_prompts.append(user_p)
+                return (
+                    '[{"shot":1,"mood":"طنز","contrast":false,"director_note":"","prompt_fa":"نمای واید","prompt_en":"wide shot christopher"},'
+                    '{"shot":2,"mood":"طنز","contrast":false,"director_note":"","prompt_fa":"کلوزآپ کورتز","prompt_en":"close up cortez"}]'
+                )
+
+        async def _fake_failover(op, **kwargs):
+            return await op(_FakeProv()), None
+
+        with patch.object(app_mod.runner, "run_with_failover", side_effect=_fake_failover):
+            r_gen = client.post(f"/api/episodes/{eid}/generate_prompts", json={"directing_style": "balanced"})
+        self.assertEqual(r_gen.status_code, 200, r_gen.text)
+        ep_after = r_gen.json()
+        self.assertEqual(len(ep_after["plans"]), 2)
+        self.assertEqual(ep_after["plans"][0]["decoupage_text"], "واید شات کریستف")
+        self.assertEqual(ep_after["plans"][1]["decoupage_text"], "کلوزآپ کورتز")
+        self.assertTrue(any("(شات 1 از 2 برای همین نریشن)" in cp for cp in captured_prompts))
+
 
 if __name__ == "__main__":
     unittest.main()

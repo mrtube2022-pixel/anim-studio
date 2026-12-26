@@ -13,7 +13,40 @@ NUM = r"(\d+(?:[.,]\d+)?)"
 TIME_RE = re.compile(rf"{NUM}\s*(?:ثانیه|ث|s|sec)?\s*(?:تا|الی|-|–|—|to)\s*(?:ثانیه\s*)?{NUM}")
 HEAD_RE = re.compile(r"^\s*(?:پلان|شات|نما|plan|shot)\s*(?:شماره)?\s*(\d+)\s*[:\-–.)]*\s*(.*)$", re.I)
 NUMHEAD_RE = re.compile(r"^\s*(\d+)\s*[.)\-–:]\s*(.*)$")
-FIELD_RE = re.compile(r"^\s*(بازه\s*متن|حالت|فضا|حس|مود|mood|متن\s*کامل|نریشن|متن|narration|فریم\s*اول|شرح|توصیف\s*تصویر(?:\s*\(موضوع\))?|توصیف|موضوع|frame(?:_1)?)\s*[:：]\s*(.*)$", re.I)
+FIELD_RE = re.compile(
+    r"^\s*(بازه\s*متن|حالت|فضا|حس|مود|mood|متن\s*کامل|متن\s*نریشن|نریشن|گوینده|متن|narration|script|"
+    r"دکوپاژ(?:\s*پلان|\s*مربوط(?:\s*به\s*این\s*بخش)?)?|توصیف\s*صحنه|شرح\s*صحنه|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|"
+    r"ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|"
+    r"پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|english_prompt|"
+    r"فریم\s*اول|شرح|توصیف\s*تصویر(?:\s*\(موضوع\))?|توصیف|موضوع|frame(?:_1)?)\s*[:：]\s*(.*)$",
+    re.I,
+)
+STANDALONE_FIELD_RE = re.compile(
+    r"^\s*(?:[-•*#]+\s*)?(متن\s*کامل|متن\s*نریشن|نریشن|گوینده|narration|script|"
+    r"دکوپاژ(?:\s*پلان)?|توصیف\s*صحنه|شرح\s*صحنه|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|"
+    r"ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|"
+    r"پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|"
+    r"حالت|فضا|حس|مود|mood)\s*[:：\-–]*\s*$",
+    re.I,
+)
+_INLINE_SEP_RE = re.compile(r"\s*[|؛;]\s*(?=(?:متن\s*کامل|متن\s*نریشن|نریشن|گوینده|متن|narration|script|دکوپاژ|توصیف\s*صحنه|شرح\s*صحنه|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|english_prompt|فریم\s*اول|توصیف\s*تصویر|حالت|فضا|حس|مود|mood)\s*[:：])", re.I)
+
+
+def _classify_field_key(raw_key: str) -> str:
+    key = re.sub(r"\s+", " ", (raw_key or "").strip().lower())
+    if key.startswith("بازه"):
+        return "range"
+    if key in ("حالت", "فضا", "حس", "مود", "mood"):
+        return "mood"
+    if key in ("نریشن", "متن نریشن", "متن", "narration", "متن کامل", "گوینده", "script"):
+        return "narration"
+    if key in ("ویدیو", "ویدئو", "حرکت", "انیمیشن", "video", "video_note", "motion"):
+        return "video_note"
+    if key.startswith("دکوپاژ") or key in ("صحنه", "توصیف صحنه", "شرح صحنه", "تصویر", "تصاویر", "نما", "decoupage", "decoupage_text", "scene", "visual"):
+        return "decoupage_text"
+    if key in ("پرامپت انگلیسی", "prompt_en", "english_prompt"):
+        return "prompt_en"
+    return "frame_text"
 
 
 def _f(x: str) -> float:
@@ -31,17 +64,27 @@ def _from_json_list(data) -> list[dict]:
             continue
         frame = it.get("frame_1") or it.get("frame_1_description") or it.get("prompt_fa") or it.get("frame") or it.get("description") or ""
         prompt_en = it.get("prompt_en") or it.get("english_prompt") or it.get("frame_1_en") or ""
+        has_nar = bool(it.get("narration_segment") or it.get("narration"))
+        dec_txt = str(
+            it.get("decoupage_text")
+            or it.get("scene")
+            or (it.get("decoupage") if has_nar else "")
+            or ""
+        ).strip()
         plans.append({
             "number": int(it.get("shot") or it.get("shot_number") or it.get("plan") or i),
             "start_sec": it.get("start_sec"), "end_sec": it.get("end_sec"),
-            "narration": it.get("narration_segment") or it.get("narration") or it.get("decoupage") or "",
+            "narration": str(it.get("narration_segment") or it.get("narration") or it.get("decoupage") or "").strip(),
+            "decoupage_text": dec_txt,
+            "video_note": str(it.get("video_note") or it.get("video") or it.get("motion") or "").strip(),
+            "selected_decoupages": "",
             "mood": it.get("mood") or it.get("action") or "",
             "is_contrast": 1 if (it.get("contrast") or it.get("is_contrast")) else 0,
             "director_note": str(it.get("director_note") or it.get("note") or "").strip(),
             "frame_text": str(frame).strip(),
             "prompt_en": str(prompt_en).strip(),
         })
-    return [p for p in plans if p["frame_text"] or p["narration"] or p["prompt_en"]]
+    return [p for p in plans if p["frame_text"] or p["narration"] or p["decoupage_text"] or p["prompt_en"]]
 
 
 def _parse_json_candidate(raw: str):
@@ -207,6 +250,9 @@ def parse_decoupage_items(text: str) -> tuple[list[dict], str]:
             "start_sec": None,
             "end_sec": None,
             "narration": "",
+            "decoupage_text": "",
+            "video_note": "",
+            "selected_decoupages": "",
             "mood": "",
             "director_note": "",
             "is_contrast": 0,
@@ -214,6 +260,7 @@ def parse_decoupage_items(text: str) -> tuple[list[dict], str]:
             "prompt_en": "",
         }
         rest: list[str] = []
+        active_field: str | None = None
         for j, l in enumerate(b):
             if j == 0:
                 m = HEAD_RE.match(l) or (NUMHEAD_RE.match(l) if not has_heads else None)
@@ -226,36 +273,81 @@ def parse_decoupage_items(text: str) -> tuple[list[dict], str]:
                 l = (l[:tm.start()] + l[tm.end():])
                 l = re.sub(r"^[\s|:،,\-–()\[\]]*(?:از)?\s*(?:ثانیه)?\s*", "", l)
                 l = re.sub(r"^[\s|:،,\-–()\[\]]*(?:ثانیه)?[\s|:،,\-–()\[\]]*", "", l).strip()
-            fm = FIELD_RE.match(l)
-            if fm:
-                key, val = re.sub(r"\s+", " ", fm.group(1).lower()), fm.group(2).strip()
-                if key.startswith("بازه"):
-                    continue
-                if key in ("حالت", "فضا", "حس", "مود", "mood"):
-                    p["mood"] = val
-                elif key in ("نریشن", "متن", "narration", "متن کامل"):
-                    p["narration"] = val
-                else:
-                    p["frame_text"] = val
-                    if val:
-                        explicit_prompt_count += 1
+
+            if not l.strip():
                 continue
-            if l.strip():
+
+            sm = STANDALONE_FIELD_RE.match(l)
+            if sm:
+                sfkey = _classify_field_key(sm.group(1))
+                if sfkey in ("narration", "decoupage_text", "video_note", "frame_text", "prompt_en", "mood"):
+                    active_field = sfkey
+                else:
+                    active_field = None
+                continue
+
+            sub_parts = _INLINE_SEP_RE.split(l) if l.strip() else []
+            matched_any_field = False
+            for sp in sub_parts:
+                sp_s = sp.strip()
+                if not sp_s:
+                    continue
+                fm = FIELD_RE.match(sp_s)
+                if fm:
+                    matched_any_field = True
+                    fkey = _classify_field_key(fm.group(1))
+                    val = fm.group(2).strip()
+                    if fkey == "range":
+                        active_field = None
+                        continue
+                    if fkey == "mood":
+                        p["mood"] = val
+                        active_field = None
+                    elif fkey == "narration":
+                        if val:
+                            p["narration"] = (f"{p['narration']}\n{val}".strip() if p["narration"] else val)
+                        active_field = "narration"
+                    elif fkey == "decoupage_text":
+                        if val:
+                            p["decoupage_text"] = (f"{p['decoupage_text']}\n{val}".strip() if p["decoupage_text"] else val)
+                        active_field = "decoupage_text"
+                    elif fkey == "video_note":
+                        if val:
+                            p["video_note"] = (f"{p['video_note']}\n{val}".strip() if p["video_note"] else val)
+                        active_field = "video_note"
+                    elif fkey == "prompt_en":
+                        if val:
+                            p["prompt_en"] = (f"{p['prompt_en']} {val}".strip() if p["prompt_en"] else val)
+                            explicit_prompt_count += 1
+                        active_field = "prompt_en"
+                    else:
+                        if val:
+                            p["frame_text"] = (f"{p['frame_text']}\n{val}".strip() if p["frame_text"] else val)
+                            explicit_prompt_count += 1
+                        active_field = "frame_text"
+                elif active_field and active_field in ("narration", "decoupage_text", "video_note", "frame_text", "prompt_en"):
+                    sep = " " if active_field == "prompt_en" else "\n"
+                    p[active_field] = (f"{p[active_field]}{sep}{sp_s}".strip() if p[active_field] else sp_s)
+                else:
+                    rest.append(sp_s)
+            if not matched_any_field and not sub_parts and l.strip():
                 rest.append(l.strip())
 
         body_text = " ".join(rest).strip()
-        if not p["narration"] and body_text:
+        if not p["narration"] and not p["decoupage_text"] and body_text:
             p["narration"] = body_text
-        elif p["narration"] and not p["frame_text"] and body_text:
-            p["frame_text"] = body_text
-        if not p["narration"] and p["frame_text"]:
+        elif p["narration"] and not p["decoupage_text"] and not p["frame_text"] and body_text:
+            p["decoupage_text"] = body_text
+        elif not p["narration"] and p["decoupage_text"] and body_text:
+            p["narration"] = body_text
+        if not p["narration"] and not p["decoupage_text"] and p["frame_text"]:
             p["narration"] = p["frame_text"]
 
-        if p["narration"] or p["frame_text"]:
+        if p["narration"] or p["decoupage_text"] or p["frame_text"] or p["prompt_en"]:
             plans.append(p)
 
     plans = _renumber(plans)
-    has_separate_prompts = explicit_prompt_count > 0 and all(bool(p.get("frame_text")) for p in plans)
+    has_separate_prompts = explicit_prompt_count > 0 and all(bool(p.get("frame_text") or p.get("prompt_en")) for p in plans)
     return plans, ("prompts" if has_separate_prompts else "decoupage")
 
 
@@ -654,6 +746,120 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
     return system, user_msg
 
 
+_NUM_ITEM_RE = re.compile(r"^\s*([0-9۰-۹٠-٩]+)\s*[-–—.)]\s+(.*)$")
+_SHOT_ITEM_RE = re.compile(
+    r"^\s*(?:نمای\s+[^:：\n]{1,22}|واید\s*شات|کلوز\s*آپ|مدیوم\s*(?:کلوز\s*آپ|شات)|"
+    r"اور\s*شولدر|لانگ\s*شات|اکستریم\s*کلوز\s*آپ|wide\s*shot|close[- ]?up|medium\s*shot)"
+    r"\s*[:：\-–]\s*.*$",
+    re.I,
+)
+
+
+def split_decoupage_options(text: str) -> list[str]:
+    """Split a plan's decoupage_text into selectable options (1-/2-/3- or multi-shot lines)."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    lines = [l.strip() for l in raw.replace("\r\n", "\n").split("\n") if l.strip()]
+    if len(lines) < 2:
+        return [raw]
+
+    num_matches = [bool(_NUM_ITEM_RE.match(l)) for l in lines]
+    if sum(num_matches) >= 2:
+        items: list[str] = []
+        for l in lines:
+            m = _NUM_ITEM_RE.match(l)
+            if m:
+                items.append(m.group(2).strip())
+            elif items:
+                items[-1] = f"{items[-1]}\n{l}".strip()
+            else:
+                items.append(l)
+        items = [x for x in items if x]
+        return items if len(items) >= 2 else [raw]
+
+    shot_matches = [bool(_SHOT_ITEM_RE.match(l)) for l in lines]
+    if sum(shot_matches) >= 2:
+        items = []
+        for l in lines:
+            if _SHOT_ITEM_RE.match(l):
+                items.append(l)
+            elif items:
+                items[-1] = f"{items[-1]}\n{l}".strip()
+            else:
+                items.append(l)
+        items = [x for x in items if x]
+        return items if len(items) >= 2 else [raw]
+
+    return [raw]
+
+
+def parse_selected_indices(raw: str | list | None, total: int) -> list[int]:
+    """Parse selected 0-based decoupage indices; empty/None means all options selected."""
+    if total <= 0:
+        return []
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return list(range(total))
+    vals: list | None = None
+    if isinstance(raw, list):
+        vals = raw
+    else:
+        try:
+            parsed = json.loads(str(raw))
+            if isinstance(parsed, list):
+                vals = parsed
+        except Exception:
+            return list(range(total))
+    if vals is None:
+        return list(range(total))
+    seen: set[int] = set()
+    out: list[int] = []
+    for v in vals:
+        try:
+            iv = int(v)
+        except Exception:
+            continue
+        if 0 <= iv < total and iv not in seen:
+            seen.add(iv)
+            out.append(iv)
+    return sorted(out)
+
+
+def expand_selected_decoupages(plans: list[dict]) -> list[dict]:
+    """Expand multi-option decoupage plans into one plan per selected option."""
+    if not plans:
+        return []
+    expanded: list[dict] = []
+    for p in plans:
+        opts = split_decoupage_options(p.get("decoupage_text") or "")
+        if len(opts) <= 1:
+            expanded.append({**p, "selected_decoupages": ""})
+            continue
+        sel = parse_selected_indices(p.get("selected_decoupages"), len(opts))
+        if len(sel) == 0:
+            expanded.append({**p, "decoupage_text": "", "selected_decoupages": ""})
+            continue
+        k = len(sel)
+        s_raw = p.get("start_sec")
+        e_raw = p.get("end_sec")
+        has_span = (s_raw is not None and e_raw is not None and float(e_raw) > float(s_raw))
+        for j, idx in enumerate(sel):
+            item = {
+                **p,
+                "decoupage_text": opts[idx],
+                "selected_decoupages": "",
+            }
+            if has_span and k > 1:
+                gs, ge = float(s_raw), float(e_raw)
+                item["start_sec"] = round(gs + (ge - gs) * j / k, 2)
+                item["end_sec"] = round(ge if j == k - 1 else (gs + (ge - gs) * (j + 1) / k), 2)
+            expanded.append(item)
+    if len(expanded) != len(plans):
+        for i, p in enumerate(expanded, 1):
+            p["number"] = i
+    return expanded
+
+
 def word_count(text: str) -> int:
     return len(re.findall(r"\w+", text or ""))
 
@@ -661,23 +867,46 @@ def word_count(text: str) -> int:
 def retime(plans: list[dict], total_sec: float | None = None, wps: float = 2.5,
            force: bool = False) -> list[dict]:
     """Assign contiguous start/end times proportional to each plan's narration words.
+    Consecutive plans sharing the exact same narration are grouped and split evenly.
     Keeps given times unless force/total_sec is set or times are missing."""
     if not plans:
         return plans
     missing = any(p.get("start_sec") is None or p.get("end_sec") is None for p in plans)
     if not (force or total_sec or missing):
         return plans
-    words = [max(word_count(p.get("narration", "")), 1) for p in plans]
-    if not any(p.get("narration") for p in plans):
-        words = [max(word_count(p.get("frame_text", "")) // 4, 4) for p in plans]
-    total = float(total_sec) if total_sec else sum(words) / max(wps, 0.1)
+
+    groups: list[list[int]] = []
+    group_keys: list[str] = []
+    for idx, p in enumerate(plans):
+        key = _letters(p.get("narration", ""))
+        if groups and key and key == group_keys[-1]:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+            group_keys.append(key)
+
+    has_any_nar = any(p.get("narration") for p in plans)
+    if has_any_nar:
+        g_words = [max(word_count(plans[g[0]].get("narration", "")), 1) for g in groups]
+    else:
+        g_words = [
+            max(sum(word_count(plans[i].get("decoupage_text") or plans[i].get("frame_text") or "") for i in g) // 4, 4)
+            for g in groups
+        ]
+
+    total = float(total_sec) if total_sec else sum(g_words) / max(wps, 0.1)
     acc, t = 0, 0.0
-    sw = sum(words)
-    for p, w in zip(plans, words):
+    sw = sum(g_words)
+    for g_idx, (grp, w) in enumerate(zip(groups, g_words)):
         acc += w
-        end = round(total * acc / sw, 1)
-        p["start_sec"], p["end_sec"] = round(t, 1), end
-        t = end
+        g_end = round(total, 1) if g_idx == len(groups) - 1 else round(total * acc / sw, 1)
+        g_start = round(t, 1)
+        k = len(grp)
+        for j, orig_i in enumerate(grp):
+            s_t = round(g_start + (g_end - g_start) * j / k, 1)
+            e_t = round(g_end if j == k - 1 else (g_start + (g_end - g_start) * (j + 1) / k), 1)
+            plans[orig_i]["start_sec"], plans[orig_i]["end_sec"] = s_t, e_t
+        t = g_end
     plans[-1]["end_sec"] = round(total, 1)
     return plans
 
@@ -752,6 +981,9 @@ PROMPT_GEN_SYSTEM = """تو کارگردان انیمیشن و متخصص تبد
 
 اصول مهم نوشتن «prompt_fa» و «prompt_en»:
 - هر پلان باید کاملاً مستقل باشد: ظاهر کاراکترها، لباس، حالت چهره، ژست بدن، زاویه کادر (مثلاً close-up / wide shot)، کنش و اشیای محیط را شفاف بنویس. از ضمیرهای مبهم مثل «او» یا «همان قبلی» بدون معرفی مجدد پرهیز کن.
+- وقتی برای یک پلان هم «متن نریشن» و هم «دکوپاژ مربوط به این بخش» داده شده، دکوپاژ دقیقاً نشان‌دهنده صحنه‌ی تصویری متناظر با همان تکه از نریشن است؛ پرامپت فارسی و انگلیسی را دقیقاً بر اساس دکوپاژ بساز و از نریشن همراه آن برای درک لحن، زیرمتن و پیوستگی روایی استفاده کن.
+- وقتی چند پلان پیاپی با برچسب `(شات X از Y برای همین نریشن)` آمده‌اند، یعنی چند شات پشت‌سرهم برای همان تکه از نریشن هستند؛ برای هر شات یک فریم کاملاً مستقل، پیوسته و مطابق دکوپاژ همان شات بساز و از تکرار نما یا زاویه خودداری کن.
+- اگر «دکوپاژ مربوط به این بخش» شامل چند پیشنهاد شماره‌دار (مثل 1-، 2-، 3-) باشد، آن‌ها گزینه‌ها/بیت‌های دکوپاژ برای همان بخش از نریشن هستند؛ شفاف‌ترین و قوی‌ترین یک فریم واحد را انتخاب یا ترکیب کن و فقط یک پرامپت تصویر منسجم (`prompt_fa` و `prompt_en`) بنویس (تصویر را چندتکه یا کمیک‌استریپ نکن مگر اینکه صراحتاً خواسته شده باشد).
 - کلیات سبک گرافیکی، نورپردازی کلی یا کلمات کیفیت (مثل 8k, masterpiece, cartoon style) را ننویس چون در پرامپت ثابت پروژه وجود دارد؛ فقط محتوای صحنه («موضوع») را بنویس.
 - اگر تضاد طنزآمیز یا کنایه بصری بین متن و تصویر مناسب‌تر است، مقدار «contrast» را true بگذار و صحنه متضاد را تصویرسازی کن و در «director_note» یک جمله خیلی کوتاه دلیلش را بنویس؛ در غیر این صورت «contrast» را false و «director_note» را خالی ("") بگذار.
 - مقدار «prompt_fa» و «prompt_en» باید کاملاً هم‌معنی و منطبق با هم باشند.
@@ -796,7 +1028,10 @@ def build_prompt_gen_prompt(
         )
 
     if style_key == "smart":
-        query_txt = " ".join((p.get("narration") or p.get("frame_text") or "") for p in plans[:25])
+        query_txt = " ".join(
+            f"{p.get('narration') or ''} {p.get('decoupage_text') or ''} {p.get('frame_text') or ''}"
+            for p in plans[:25]
+        )
         hist_ctx = _collect_project_history_context(
             project_id,
             exclude_episode_id=exclude_episode_id,
@@ -826,12 +1061,41 @@ def build_prompt_gen_prompt(
                 + "\n".join(char_lines)
             )
 
+    # Detect consecutive runs sharing identical non-empty narration
+    run_meta: dict[int, tuple[int, int]] = {}
+    i_run = 0
+    while i_run < len(plans):
+        nar_key = _letters(plans[i_run].get("narration") or "")
+        j_run = i_run + 1
+        while nar_key and j_run < len(plans) and _letters(plans[j_run].get("narration") or "") == nar_key:
+            j_run += 1
+        span = j_run - i_run
+        if nar_key and span >= 2:
+            for pos, idx_p in enumerate(range(i_run, j_run), 1):
+                run_meta[idx_p] = (pos, span)
+        i_run = j_run
+
     lines = []
     for i, p in enumerate(plans, 1):
         num = int(p.get("number") or i)
-        dec_txt = (p.get("narration") or p.get("frame_text") or "").strip()
-        lines.append(f"دکوپاژ پلان {num}: {dec_txt}")
-    user_msg = "\n".join(lines)
+        nar = (p.get("narration") or "").strip()
+        dec = (p.get("decoupage_text") or "").strip()
+        meta = run_meta.get(i - 1)
+        if nar and dec and meta:
+            pos, total_shots = meta
+            lines.append(
+                f"پلان {num} (شات {pos} از {total_shots} برای همین نریشن):\n"
+                f"متن نریشن: {nar}\n"
+                f"دکوپاژ مربوط به این شات: {dec}"
+            )
+        elif nar and dec:
+            lines.append(f"پلان {num}:\nمتن نریشن: {nar}\nدکوپاژ مربوط به این بخش: {dec}")
+        elif dec:
+            lines.append(f"دکوپاژ پلان {num}: {dec}")
+        else:
+            dec_txt = (nar or p.get("frame_text") or "").strip()
+            lines.append(f"دکوپاژ پلان {num}: {dec_txt}")
+    user_msg = "\n\n".join(lines)
     if (feedback or "").strip():
         user_msg += f"\n\nاصلاحیه و نظر کاربر (حتماً در پرامپت‌ها اعمال کن):\n{feedback.strip()}"
     return system, user_msg
@@ -910,7 +1174,10 @@ async def generate_prompts_for_plans(
             "number": num,
             "start_sec": orig.get("start_sec"),
             "end_sec": orig.get("end_sec"),
-            "narration": (orig.get("narration") or orig.get("frame_text") or "").strip(),
+            "narration": (orig.get("narration") or ("" if orig.get("decoupage_text") else (orig.get("frame_text") or ""))).strip(),
+            "decoupage_text": (orig.get("decoupage_text") or "").strip(),
+            "video_note": (orig.get("video_note") or "").strip(),
+            "selected_decoupages": "",
             "mood": str(it.get("mood") or orig.get("mood") or "").strip(),
             "contrast": bool(it.get("contrast") or it.get("is_contrast")),
             "director_note": str(it.get("director_note") or orig.get("director_note") or "").strip(),
@@ -959,7 +1226,12 @@ async def extract_episode_visual_bible(
         ]
         parts.append("کاراکترهای خاص قسمت:\n" + "\n".join(c_lines))
     p_lines = [
-        f"پلان {p.get('number') or i}: {(p.get('narration') or p.get('frame_text') or '').strip()[:160]}"
+        f"پلان {p.get('number') or i}: "
+        + (
+            f"نریشن: {(p.get('narration') or '').strip()[:120]} | دکوپاژ: {(p.get('decoupage_text') or '').strip()[:140]}"
+            if (p.get("narration") or "").strip() and (p.get("decoupage_text") or "").strip()
+            else (p.get("decoupage_text") or p.get("narration") or p.get("frame_text") or "").strip()[:160]
+        )
         for i, p in enumerate(plans[:30], 1)
     ]
     parts.append("دکوپاژ پلان‌های قسمت:\n" + "\n".join(p_lines))
@@ -1046,7 +1318,7 @@ async def evolve_project_playbook(provider, project_id: int, episode_id: int, tr
     ep = db.one("SELECT * FROM episodes WHERE id=?", (episode_id,))
     if not ep:
         return None
-    plans = db.q("SELECT number, narration, mood, director_note, frame_text FROM plans WHERE episode_id=? ORDER BY number, id LIMIT 15", (episode_id,))
+    plans = db.q("SELECT number, narration, decoupage_text, mood, director_note, frame_text FROM plans WHERE episode_id=? ORDER BY number, id LIMIT 15", (episode_id,))
     if not plans:
         return None
 
@@ -1071,9 +1343,11 @@ async def evolve_project_playbook(provider, project_id: int, episode_id: int, tr
     plan_lines = [f"منبع رشد: {trigger_label} — قسمت «{ep['name']}»:"]
     for p in plans:
         nar = (p.get("narration") or "").strip()[:140]
+        dec = (p.get("decoupage_text") or "").strip()[:140]
         frm = (p.get("frame_text") or "").strip()[:180]
         note = (p.get("director_note") or "").strip()[:100]
-        plan_lines.append(f"- پلان {p['number']}: «{nar}» → «{frm}»" + (f" ({note})" if note else ""))
+        src_part = f"نریشن: «{nar}» | دکوپاژ: «{dec}»" if (nar and dec) else f"«{dec or nar}»"
+        plan_lines.append(f"- پلان {p['number']}: {src_part} → «{frm}»" + (f" ({note})" if note else ""))
     parts.append("\n".join(plan_lines))
 
     if trigger in ("image_approved", "image_rejected"):
@@ -1103,3 +1377,286 @@ async def evolve_project_playbook(provider, project_id: int, episode_id: int, tr
         (updated_pb[:6000], db.now(), project_id),
     )
     return updated_pb
+
+
+# ---- Word (.docx) extraction & smart text cleanup --------------------------
+
+_META_LINE_RE = re.compile(
+    r"^\s*(?:عنوان|نام قسمت|قسمت|تاریخ|نویسنده|تدوینگر|توضیحات|یادداشت|منبع|منابع|لینک|تگ|title|episode|date|author|note|notes|source)\s*[:：\-]",
+    re.IGNORECASE,
+)
+_DIVIDER_RE = re.compile(r"^[\s\-_=*~•·.]{3,}$")
+_URL_ONLY_RE = re.compile(r"^\s*https?://\S+\s*$", re.IGNORECASE)
+_HASHTAG_ONLY_RE = re.compile(r"^\s*(?:#[^\s#]+\s*)+$")
+
+
+def extract_docx_text(raw_bytes: bytes) -> str:
+    """Extract paragraph and table text from a .docx file using Python stdlib only."""
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    if not raw_bytes:
+        raise ValueError("فایل ورد خالی است.")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            if "word/document.xml" not in zf.namelist():
+                raise ValueError("فایل انتخاب‌شده یک سند معتبر Word (.docx) نیست.")
+            xml_data = zf.read("word/document.xml")
+    except zipfile.BadZipFile:
+        raise ValueError("فایل انتخاب‌شده یک سند معتبر Word (.docx) نیست (فایل‌های قدیمی .doc پشتیبانی نمی‌شوند).")
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    w_ns = f"{{{ns['w']}}}"
+    root = ET.fromstring(xml_data)
+    body = root.find("w:body", ns)
+    if body is None:
+        return ""
+
+    def _para_text(p_el: ET.Element) -> str:
+        parts = []
+        for el in p_el.iter():
+            if el.tag == f"{w_ns}t" and el.text:
+                parts.append(el.text)
+            elif el.tag == f"{w_ns}tab":
+                parts.append(" ")
+            elif el.tag == f"{w_ns}br":
+                parts.append("\n")
+        return "".join(parts).strip()
+
+    lines: list[str] = []
+    for child in body:
+        if child.tag == f"{w_ns}p":
+            txt = _para_text(child)
+            if txt:
+                lines.append(txt)
+        elif child.tag == f"{w_ns}tbl":
+            rows: list[list[str]] = []
+            for tr in child.findall("w:tr", ns):
+                cells = [
+                    " ".join(t for t in (_para_text(p) for p in tc.findall("w:p", ns)) if t).strip()
+                    for tc in tr.findall("w:tc", ns)
+                ]
+                if any(cells):
+                    rows.append(cells)
+            if not rows:
+                continue
+            hdr_cols: dict[str, int] = {}
+            for ci, raw_h in enumerate(rows[0]):
+                h = re.sub(r"\s+", " ", raw_h.translate(_FA).strip().lower())
+                if any(k in h for k in ("نریشن", "گوینده", "متن", "narration", "script")):
+                    hdr_cols.setdefault("narration", ci)
+                elif any(k in h for k in ("دکوپاژ", "صحنه", "توصیف", "تصویر", "نما", "decoupage", "scene", "visual")):
+                    hdr_cols.setdefault("decoupage", ci)
+                elif any(k in h for k in ("شماره", "ردیف", "پلان", "شات", "plan", "shot")) or h == "#":
+                    hdr_cols.setdefault("number", ci)
+            if "narration" in hdr_cols and "decoupage" in hdr_cols and len(rows) >= 2:
+                seq_num = 1
+                for rcells in rows[1:]:
+                    ni = hdr_cols.get("number")
+                    raw_n = rcells[ni].strip() if (ni is not None and ni < len(rcells)) else ""
+                    m_n = re.search(r"\d+", raw_n.translate(_FA))
+                    pnum = int(m_n.group(0)) if m_n else seq_num
+                    seq_num = pnum + 1
+                    nar_c = rcells[hdr_cols["narration"]].strip() if hdr_cols["narration"] < len(rcells) else ""
+                    dec_c = rcells[hdr_cols["decoupage"]].strip() if hdr_cols["decoupage"] < len(rcells) else ""
+                    if not (nar_c or dec_c):
+                        continue
+                    lines.append(f"پلان {pnum}:")
+                    if nar_c:
+                        lines.append(f"نریشن: {nar_c}")
+                    if dec_c:
+                        lines.append(f"دکوپاژ: {dec_c}")
+            else:
+                for rcells in rows:
+                    non_empty = [c for c in rcells if c]
+                    if non_empty:
+                        lines.append(" — ".join(non_empty))
+    return "\n".join(lines).strip()
+
+
+def clean_raw_text_offline(text: str) -> str:
+    """Fallback heuristic cleanup that removes obvious non-script noise while preserving @tags."""
+    t = _norm(text)
+    if not t.strip():
+        return ""
+    kept: list[str] = []
+    for raw in t.split("\n"):
+        s = raw.strip()
+        if not s:
+            if kept and kept[-1] != "":
+                kept.append("")
+            continue
+        if _DIVIDER_RE.match(s) or _URL_ONLY_RE.match(s) or _HASHTAG_ONLY_RE.match(s):
+            continue
+        if _META_LINE_RE.match(s) and "@" not in s:
+            continue
+        kept.append(s)
+    while kept and kept[-1] == "":
+        kept.pop()
+    return "\n".join(kept).strip()
+
+
+TEXT_CLEAN_SYSTEM = """تو یک ویراستار دقیق اسکریپت انیمیشن هستی.
+وظیفه: فقط نوشته‌های اضافی غیرمرتبط با متن اصلی (مثل تیتر فایل/قسمت، تاریخ، نام نویسنده، یادداشت‌های تدوینگر، توضیحات مقدماتی/پایانی، جداکننده‌ها، لینک‌ها، هشتگ‌ها، شماره صفحه، پیام‌های چت مثل «سلام این متن جدیده») را حذف کن.
+
+قوانین اکید:
+1. متن اصلی نریشن یا دکوپاژ را عیناً و کلمه‌به‌کلمه حفظ کن (هیچ جمله‌ای را بازنویسی، خلاصه یا ترجمه نکن).
+2. تمام تگ‌های کاراکتر با @ (مثل @hero یا @قهرمان) را بدون تغییر نگه دار.
+3. اگر در نوع «دکوپاژ آماده»، متن ورودی هم شامل «نریشن» (گفتار گوینده) و هم شامل «دکوپاژ / تصویر / توصیف صحنه» (چه با برچسب و چه بدون برچسب) بود، هر بخش متناظر را دقیقاً با این ساختار جفت کن تا مشخص باشد کدام دکوپاژ مربوط به کدام بخش از نریشن است:
+پلان 1:
+نریشن: <عین متن نریشن این بخش>
+دکوپاژ: <عین دکوپاژ/پیشنهادهای شماره‌دار 1-، 2-، 3- مربوط به همین بخش>
+   اگر یادداشت «ویدیو» یا حرکت هم وجود داشت، آن را جداگانه زیر برچسب «ویدیو:» همان پلان بنویس و با «نریشن:» یا «دکوپاژ:» قاطی نکن.
+   اما اگر متن فقط نریشن است یا فقط دکوپاژ است، بخش دیگر را از خودت اختراع نکن و فقط همان خطوط اصلی را پاک‌سازی و شماره‌گذاری (در صورت وجود) حفظ کن.
+4. اگر شماره‌گذاری پلان‌ها (مثل «پلان ۱:» یا «1.») وجود دارد، ساختار و ترتیب آن‌ها را دقیقاً حفظ کن.
+5. فقط متن پاک‌سازی‌شده نهایی را برگردان — بدون هیچ توضیح، مقدمه یا ``` markdown."""
+
+
+async def clean_raw_text_with_llm(provider, text: str, mode: str = "direct") -> str:
+    """Use LLM to strip non-script headers/notes while keeping script text & @tags verbatim."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    mode_hint = "دکوپاژ آماده" if mode == "direct" else "نریشن خام فارسی"
+    user = f"نوع متن: {mode_hint}\n\nمتن ورودی:\n{raw}"
+    out = (await provider.generate_text(TEXT_CLEAN_SYSTEM, user)).strip()
+    # Strip outer markdown code fences if the model wrapped the output
+    if out.startswith("```"):
+        out = re.sub(r"^```[^\n]*\n?", "", out)
+        out = re.sub(r"\n?```\s*$", "", out).strip()
+    return out if out else clean_raw_text_offline(raw)
+
+
+# ---- Separation of paired Narration vs Decoupage per plan ------------------
+
+SPLIT_NARRATION_DECOUPAGE_SYSTEM = """تو یک دستیار تقطیع دقیق اسکریپت انیمیشن هستی.
+برای هر پلان، متن ممکن است ترکیبی از «متن نریشن» (آنچه گوینده می‌خواند)، «دکوپاژ پلان» (توصیف بصری، زاویه دوربین، پیشنهادهای شماره‌دار 1-/2-/3- مربوط به همان تکه از نریشن) و اختیاری «یادداشت ویدیو/حرکت» باشد.
+
+قوانین اکید:
+1. هرگز هیچ کلمه‌ای را از خودت اختراع، خلاصه یا بازنویسی نکن؛ متن اصلی را دقیقاً به بخش‌های «narration»، «decoupage_text» و در صورت وجود «video_note» تفکیک کن.
+2. تمام تگ‌های کاراکتر با @ (مثل @hero یا @قهرمان) را بدون هیچ تغییری در بخش مربوط به خودشان (معمولاً decoupage_text) نگه دار.
+3. پیشنهادهای شماره‌دار 1-، 2-، 3- را با هم در «decoupage_text» همان پلان حفظ کن.
+4. اگر پلانی فقط نریشن دارد، «decoupage_text» را خالی ("") بگذار. اگر یادداشت ویدیو ندارد، «video_note» را خالی ("") بگذار.
+5. شماره و تعداد پلان‌ها را دقیقاً حفظ کن و هیچ پلانی را حذف یا ادغام نکن.
+
+خروجی فقط و فقط یک آرایه JSON معتبر با کلیدهای shot, narration, decoupage_text, video_note (بدون هیچ توضیح اضافه):
+[{"shot":1,"narration":"...","decoupage_text":"...","video_note":""}]"""
+
+
+def _split_flattened_blob(text: str) -> tuple[str, str, str] | None:
+    """Split flattened single-line text like 'نریشن ... تصویر ... ویدیو ...'."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    # Strip optional leading 'نریشن' / 'نریشن:' marker
+    m_head = re.match(r"^(?:نریشن|متن\s*نریشن|متن\s*کامل)\s*[:：]?\s+(.*)$", t, re.S)
+    had_nar_head = bool(m_head)
+    body = m_head.group(1).strip() if m_head else t
+
+    # Extract trailing video section if present (match last standalone marker)
+    vnote = ""
+    v_matches = list(re.finditer(r"(?:\s+|^)(?:ویدیو|ویدئو)\s*[:：]?\s+", body))
+    if v_matches:
+        vm = v_matches[-1]
+        if vm.start() > 0:
+            vnote = body[vm.end():].strip()
+            body = body[:vm.start()].strip()
+
+    # Split narration vs visual decoupage on explicit marker
+    d_match = re.search(r"(?:\s+|^)(?:تصاویر|تصویر|دکوپاژ)\s*[:：]?\s+", body)
+    if d_match and (had_nar_head or vnote):
+        nar_part = body[:d_match.start()].strip()
+        dec_part = body[d_match.end():].strip()
+        if nar_part or dec_part or vnote:
+            return nar_part, dec_part, vnote
+    if had_nar_head and vnote:
+        return body, "", vnote
+    return None
+
+
+def split_plans_narration_decoupage_offline(plans: list[dict]) -> list[dict]:
+    """Deterministic fallback splitter for labeled, flattened, or '|' / '—' separated plan text."""
+    out: list[dict] = []
+    for idx, orig in enumerate(plans):
+        nar = str(orig.get("narration") or "").strip()
+        dec = str(orig.get("decoupage_text") or "").strip()
+        vnote = str(orig.get("video_note") or "").strip()
+        if nar and not dec:
+            # Try structured multiline/standalone/inline labels first
+            parsed, _ = parse_decoupage_items(nar)
+            if len(parsed) == 1 and ((parsed[0].get("decoupage_text") or "").strip() or (parsed[0].get("video_note") or "").strip()):
+                nar = (parsed[0].get("narration") or "").strip()
+                dec = (parsed[0].get("decoupage_text") or "").strip()
+                if not vnote:
+                    vnote = (parsed[0].get("video_note") or "").strip()
+            else:
+                flat = _split_flattened_blob(nar)
+                if flat is not None:
+                    nar, dec, fn_v = flat
+                    if not vnote and fn_v:
+                        vnote = fn_v
+                else:
+                    # Try explicit separator ' | ' or ' — ' when text has two balanced parts
+                    m_sep = re.split(r"\s+(?:\||—|–)\s+", nar, maxsplit=1)
+                    if len(m_sep) == 2 and m_sep[0].strip() and m_sep[1].strip():
+                        nar, dec = m_sep[0].strip(), m_sep[1].strip()
+        out.append({
+            **orig,
+            "number": int(orig.get("number") or (idx + 1)),
+            "narration": nar,
+            "decoupage_text": dec,
+            "video_note": vnote,
+        })
+    return out
+
+
+async def split_plans_narration_decoupage_with_llm(provider, plans: list[dict]) -> list[dict]:
+    """Use LLM to separate each plan's combined text into paired narration, decoupage_text, and optional video_note."""
+    if not plans:
+        return []
+    lines = []
+    for idx, p in enumerate(plans, 1):
+        num = int(p.get("number") or idx)
+        nar = (p.get("narration") or "").strip()
+        dec = (p.get("decoupage_text") or "").strip()
+        vn = (p.get("video_note") or "").strip()
+        parts = []
+        if nar:
+            parts.append(f"نریشن: {nar}")
+        if dec:
+            parts.append(f"دکوپاژ: {dec}")
+        if vn:
+            parts.append(f"ویدیو: {vn}")
+        combined = "\n".join(parts) if parts else (p.get("frame_text") or "").strip()
+        lines.append(f"پلان {num}:\n{combined}")
+    raw = await provider.generate_text(SPLIT_NARRATION_DECOUPAGE_SYSTEM, "\n\n".join(lines))
+    parsed = extract_json(raw)
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError("خروجی تفکیک نریشن و دکوپاژ معتبر نبود.")
+    by_num: dict[int, dict] = {}
+    for idx, it in enumerate(parsed, 1):
+        if isinstance(it, dict):
+            shot_n = int(it.get("shot") or it.get("shot_number") or it.get("plan") or idx)
+            by_num[shot_n] = it
+    merged: list[dict] = []
+    for idx, orig in enumerate(plans):
+        num = int(orig.get("number") or (idx + 1))
+        it = by_num.get(num) or (parsed[idx] if idx < len(parsed) and isinstance(parsed[idx], dict) else None)
+        if not it:
+            merged.append(dict(orig))
+            continue
+        new_nar = str(it.get("narration") if it.get("narration") is not None else (orig.get("narration") or "")).strip()
+        new_dec = str(it.get("decoupage_text") if it.get("decoupage_text") is not None else (orig.get("decoupage_text") or "")).strip()
+        new_vn = str(it.get("video_note") if it.get("video_note") is not None else (orig.get("video_note") or "")).strip()
+        if not new_nar and not new_dec:
+            new_nar = str(orig.get("narration") or "").strip()
+            new_dec = str(orig.get("decoupage_text") or "").strip()
+        merged.append({
+            **orig,
+            "number": num,
+            "narration": new_nar,
+            "decoupage_text": new_dec,
+            "video_note": new_vn,
+        })
+    return merged

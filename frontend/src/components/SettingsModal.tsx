@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, Clapperboard, ExternalLink, FolderOpen, Globe, ImagePlus, Key, ListFilter, Loader2, Mail, Plus, RotateCcw, SlidersHorizontal, Sparkles, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Clapperboard, ExternalLink, FolderOpen, Globe, ImagePlus, Images, Key, Loader2, Mail, MoreHorizontal, Plus, RotateCcw, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { Account, api, Assets, ChromeProfile, DirectingStyle, EpisodeSummary, Project, ProjectStyle, Rule, Sample, Settings, VideoAccount, VideoSitePreset } from "../api";
 import { AspectRatioPicker, ChromeIcon, GeminiIcon, OpenAIIcon, VideoProviderLogo, VideoSiteLogo } from "./ProviderIcons";
 
@@ -54,6 +54,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
   const [acctKey, setAcctKey] = useState("");
   const [accountsOpen, setAccountsOpen] = useState(true);
   const [confirmDelAcctId, setConfirmDelAcctId] = useState<number | null>(null);
+  const [openAcctMenu, setOpenAcctMenu] = useState<{ id: number; top: number; left: number; openUp: boolean } | null>(null);
   const [chromeProfiles, setChromeProfiles] = useState<ChromeProfile[]>([]);
   const [chromeOpen, setChromeOpen] = useState(true);
   const [testingAll, setTestingAll] = useState(false);
@@ -89,6 +90,27 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
   useEffect(() => {
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (!openAcctMenu) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.closest(".acct-menu-popover") || target.closest(".acct-more-btn"))) return;
+      setOpenAcctMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenAcctMenu(null);
+    };
+    const onScroll = () => setOpenAcctMenu(null);
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [openAcctMenu]);
 
   useEffect(() => {
     setDraft(settings);
@@ -603,38 +625,40 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
           <nav className="settings-sidebar" aria-label="بخش‌های تنظیمات">
             {project && (
               <>
+                <div className="settings-nav-group-label">پروژه</div>
                 <button className={`settings-nav-item ${tab === "project" ? "active" : ""}`} onClick={() => setTab("project")}>
-                  <FolderOpen size={15} />
+                  <FolderOpen size={16} />
                   <span>پروژه</span>
                 </button>
                 <button className={`settings-nav-item ${tab === "assets" ? "active" : ""}`} onClick={() => setTab("assets")}>
-                  <ImagePlus size={15} />
+                  <Images size={16} />
                   <span>پرامپت و رفرنس</span>
                 </button>
                 <button className={`settings-nav-item ${tab === "learning" ? "active" : ""}`} onClick={() => setTab("learning")}>
-                  <Sparkles size={15} />
+                  <Sparkles size={16} />
                   <span>یادگیری</span>
                   {samples.length > 0 && <span className="settings-nav-badge">{samples.length}</span>}
                 </button>
                 <button className={`settings-nav-item ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
-                  <ListFilter size={15} />
+                  <ShieldCheck size={16} />
                   <span>باید / نباید</span>
                   {rules.length > 0 && <span className="settings-nav-badge">{rules.length}</span>}
                 </button>
                 <div className="settings-nav-divider" />
               </>
             )}
+            <div className="settings-nav-group-label">استودیو</div>
             <button className={`settings-nav-item ${tab === "accounts" ? "active" : ""}`} onClick={() => setTab("accounts")}>
-              <Users size={15} />
+              <Users size={16} />
               <span>اکانت‌ها</span>
               <span className="settings-nav-badge">{accounts.length}</span>
             </button>
             <button className={`settings-nav-item ${tab === "video" ? "active" : ""}`} onClick={() => setTab("video")}>
-              <Clapperboard size={15} />
+              <Clapperboard size={16} />
               <span>ویدیو</span>
             </button>
             <button className={`settings-nav-item ${tab === "general" ? "active" : ""}`} onClick={() => setTab("general")}>
-              <Globe size={15} />
+              <Globe size={16} />
               <span>سراسری</span>
             </button>
           </nav>
@@ -882,6 +906,19 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                       onChange={(e) => saveProjectPatch({ words_per_sec: Number(e.target.value) || 2.5 })}
                     />
                   </div>
+                </div>
+
+                <div className="field" style={{ marginTop: 12, marginBottom: 0 }}>
+                  <label>صوت نریشن در تایم‌لاین پریمیر</label>
+                  <select
+                    value={projDraft.premiere_audio_mode || "full"}
+                    onChange={(e) =>
+                      saveProjectPatch({ premiere_audio_mode: e.target.value as "full" | "trim_to_video" })
+                    }
+                  >
+                    <option value="full">کل صوت در ریل بماند (برش نخورد)</option>
+                    <option value="trim_to_video">صوت تا پایان آخرین تصویر برش بخورد</option>
+                  </select>
                 </div>
 
                 <div className="toggle-row" style={{ marginTop: 10, paddingBottom: 0, borderBottom: "none" }}>
@@ -1326,12 +1363,12 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                   return diff !== 0 ? diff : b.id - a.id;
                 });
                 const totalImagesAll = accounts.reduce((sum, x) => sum + (x.images_done ?? 0), 0);
-                const totalSessionAll = accounts.reduce((sum, x) => sum + (x.session_images ?? 0), 0);
-                const maxImages = Math.max(1, ...accounts.map((x) => x.images_done ?? 0));
                 const connectedCount = accounts.filter(
                   (x) => Boolean(x.enabled) && (x.kind !== "web" || x.logged_in === 1)
                 ).length;
                 const fmtTime = (iso?: string | null) => (iso ? iso.slice(11, 16) : "");
+                const menuAcct = openAcctMenu ? sortedAccounts.find((x) => x.id === openAcctMenu.id) ?? null : null;
+                const menuAcctIsActive = menuAcct ? activeAccounts[menuAcct.kind] === menuAcct.id : false;
 
                 return (
                   <div className="collapsible-card" style={{ marginBottom: 14 }}>
@@ -1340,10 +1377,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                         <Users size={15} color="var(--accent)" />
                         <strong style={{ fontSize: 13.5 }}>اکانت‌ها ({accounts.length})</strong>
                         {accounts.length > 0 && (
-                          <span className="pill" style={{ fontSize: 11 }}>
-                            {connectedCount} متصل · {totalImagesAll} کل
-                            {totalSessionAll > 0 ? ` · ${totalSessionAll} دوره` : ""}
-                          </span>
+                          <span className="acct-header-meta">{connectedCount} متصل</span>
                         )}
                       </span>
                       <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
@@ -1397,214 +1431,322 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                     </div>
 
                     {accountsOpen && (
-                      <div className="collapsible-body">
+                      <div className="collapsible-body" style={{ padding: 0, gap: 0 }}>
                         {sortedAccounts.length === 0 ? (
-                          <div className="muted" style={{ textAlign: "center", padding: 16 }}>
+                          <div className="muted" style={{ textAlign: "center", padding: 18 }}>
                             اکانتی ثبت نشده است.
                           </div>
                         ) : (
-                          <div className="accounts-list" style={{ marginBottom: 0 }}>
+                          <div className="accounts-list-modern">
                             {sortedAccounts.map((a) => {
                               const isActive = activeAccounts[a.kind] === a.id;
-                              const showEmailSub = Boolean(a.email && a.email.toLowerCase() !== a.name.toLowerCase());
                               const isConfirmingDel = confirmDelAcctId === a.id;
                               const done = a.images_done ?? 0;
                               const sess = a.session_images ?? 0;
-                              const barPct = totalImagesAll > 0 ? Math.max(done > 0 ? 4 : 0, Math.round((done / maxImages) * 100)) : 0;
+                              const todayImgs = a.today_images ?? 0;
+                              const typicalCap = a.typical_capacity ?? 15;
+                              const fillPct = a.fill_pct ?? 0;
+                              const capsuleTone: "ok" | "warn" | "bad" =
+                                a.status === "limited" ? "bad" : fillPct >= 80 ? "warn" : "ok";
+                              const capsuleTooltip = [
+                                `امروز: ${todayImgs} از ~${typicalCap} تصویر`,
+                                a.avg_daily_images ? `میانگین روزانه: ${a.avg_daily_images}` : "",
+                                a.avg_cycle_images ? `میانگین تا محدودیت: ${a.avg_cycle_images}` : "",
+                                `دوره: ${sess}`,
+                                `کل: ${done}`,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ");
                               const share = totalImagesAll > 0 ? Math.round((done / totalImagesAll) * 100) : 0;
-                              const statusBadge = a.busy ? (
-                                <span className="pill running">در حال تولید</span>
-                              ) : a.kind === "web" && a.watching_login ? (
-                                <span className="pill running">
-                                  <Loader2 size={11} className="spin" /> انتظار ورود...
-                                </span>
-                              ) : a.status === "limited" ? (
-                                <span className="pill waiting">محدود تا {fmtTime(a.cooldown_until)}</span>
-                              ) : a.status === "auth_error" ? (
-                                <span className="pill bad">خطای ورود</span>
-                              ) : a.status === "bot_check" ? (
-                                <span className="pill bad">CAPTCHA</span>
-                              ) : a.kind === "web" && !a.logged_in ? (
-                                <span className="pill warn">نیاز به ورود</span>
-                              ) : (
-                                <span className="pill ok">متصل ✓</span>
-                              );
+                              const rowTone: "running" | "warn" | "bad" | "ok" =
+                                a.busy || (a.kind === "web" && a.watching_login)
+                                  ? "running"
+                                  : a.status === "auth_error" || a.status === "bot_check"
+                                  ? "bad"
+                                  : a.status === "limited" || (a.kind === "web" && !a.logged_in)
+                                  ? "warn"
+                                  : "ok";
+                              const statusLabel = a.busy
+                                ? "در حال تولید"
+                                : a.kind === "web" && a.watching_login
+                                ? "انتظار ورود..."
+                                : a.status === "limited"
+                                ? `محدود تا ${fmtTime(a.cooldown_until)}`
+                                : a.status === "auth_error"
+                                ? "خطای ورود"
+                                : a.status === "bot_check"
+                                ? "CAPTCHA"
+                                : a.kind === "web" && !a.logged_in
+                                ? "نیاز به ورود"
+                                : "متصل";
+                              const kindLabel =
+                                a.kind === "gemini"
+                                  ? `Gemini ${a.api_key_hint || ""}`.trim()
+                                  : a.kind === "api"
+                                  ? `API ${a.api_key_hint || ""}`.trim()
+                                  : a.from_chrome
+                                  ? "وب · کروم"
+                                  : "وب ChatGPT";
+                              const metaTooltip = [
+                                a.email && a.email.toLowerCase() !== a.name.toLowerCase() ? a.email : "",
+                                `${done} تصویر کل`,
+                                `${sess} دوره`,
+                                totalImagesAll > 0 ? `سهم ${share}%` : "",
+                                a.health_score !== undefined ? `سلامت ${Math.round(a.health_score)}%` : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" · ");
+                              const isMenuOpen = openAcctMenu?.id === a.id;
 
                               return (
                                 <div
                                   key={a.id}
-                                  className={`account-card has-bar ${isActive ? "is-active" : ""} ${!a.enabled ? "is-disabled" : ""}`}
+                                  className={`account-row is-${rowTone} ${!a.enabled ? "is-disabled" : ""}`}
                                 >
-                                  <div className="account-card-row">
-                                    <div className="account-main">
-                                      <div className="account-avatar">
-                                        {a.kind === "gemini" ? <GeminiIcon size={18} /> : <OpenAIIcon size={18} />}
-                                        {a.from_chrome && (
-                                          <span className="account-chrome-badge">
-                                            <ChromeIcon size={12} />
-                                          </span>
-                                        )}
-                                      </div>
-
-                                      <div className="account-info">
-                                        <div className="account-title-row">
-                                          <span className="account-name" title={a.name}>{a.name}</span>
-                                          {statusBadge}
-                                          {isActive && (
-                                            <span className="pill ok" style={{ fontSize: 11, padding: "2px 8px" }}>
-                                              <Star size={10} /> اصلی
-                                            </span>
-                                          )}
-                                        </div>
-                                        <div className="account-sub-row">
-                                          {showEmailSub && <span className="mono" dir="ltr">{a.email}</span>}
-                                          <span className="acct-kind-tag">
-                                            {a.kind === "gemini"
-                                              ? `Gemini ${a.api_key_hint || ""}`
-                                              : a.kind === "api"
-                                              ? `API ${a.api_key_hint || ""}`
-                                              : a.from_chrome
-                                              ? "وب · کروم"
-                                              : "وب ChatGPT"}
-                                          </span>
-                                          <span className="acct-metric-pill is-total">{done} کل</span>
-                                          <span className="acct-metric-pill">{sess} دوره</span>
-                                          <span className="muted" style={{ fontSize: 11 }} dir="ltr">{share}%</span>
-                                          {a.health_score !== undefined && a.health_score < 95 && (
-                                            <span
-                                              className={`acct-health-pill ${
-                                                a.health_score >= 80 ? "ok" : a.health_score >= 60 ? "warn" : "bad"
-                                              }`}
-                                            >
-                                              سلامت {Math.round(a.health_score)}%
-                                            </span>
-                                          )}
-                                        </div>
-                                        {a.last_error && (
-                                          <div style={{ fontSize: 11.5, color: "var(--bad)", marginTop: 2 }}>{a.last_error}</div>
-                                        )}
-                                      </div>
+                                  <div className="account-main">
+                                    <div
+                                      className={`acct-capsule is-${capsuleTone}`}
+                                      title={capsuleTooltip}
+                                      aria-label={capsuleTooltip}
+                                    >
+                                      <div className="acct-capsule-fill" style={{ height: `${fillPct}%` }} />
+                                    </div>
+                                    <div className="account-avatar acct-avatar-sm">
+                                      {a.kind === "gemini" ? <GeminiIcon size={17} /> : <OpenAIIcon size={17} />}
+                                      {a.from_chrome && (
+                                        <span className="account-chrome-badge">
+                                          <ChromeIcon size={11} />
+                                        </span>
+                                      )}
                                     </div>
 
-                                    <div className="account-actions">
-                                      {isConfirmingDel ? (
-                                        <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
-                                          <button
-                                            className="sm bad-btn active"
-                                            disabled={Boolean(a.busy)}
-                                            onClick={() => {
-                                              setConfirmDelAcctId(null);
-                                              api
-                                                .delAccount(a.id)
-                                                .then(() => {
-                                                  onChanged();
-                                                  notifyModal(`اکانت «${a.name}» حذف شد.`, { ok: true });
-                                                })
-                                                .catch((e) => notifyModal(e.message, { error: true }));
-                                            }}
-                                          >
-                                            تایید حذف
-                                          </button>
-                                          <button className="sm ghost" onClick={() => setConfirmDelAcctId(null)}>
-                                            لغو
-                                          </button>
-                                        </div>
-                                      ) : (
-                                        <>
-                                          <label className="switch" title={a.enabled ? "غیرفعال کردن" : "فعال کردن"}>
-                                            <input
-                                              type="checkbox"
-                                              checked={Boolean(a.enabled)}
-                                              onChange={(e) =>
-                                                api
-                                                  .editAccount(a.id, { enabled: e.target.checked ? 1 : 0 })
-                                                  .then(onChanged)
-                                                  .catch((err) => notifyModal(err.message, { error: true }))
-                                              }
-                                            />
-                                            <span className="slider" />
-                                          </label>
-                                          {a.kind === "web" && (
-                                            <button
-                                              className={`sm ${!a.logged_in ? "primary" : ""}`}
-                                              disabled={busyLoginId === a.id}
-                                              onClick={() => {
-                                                setBusyLoginId(a.id);
-                                                api
-                                                  .loginAccount(a.id)
-                                                  .then((r) => {
-                                                    notifyModal(r.message);
-                                                    onChanged();
-                                                  })
-                                                  .catch((e) => notifyModal(e.message, { error: true }))
-                                                  .finally(() => setBusyLoginId(null));
-                                              }}
-                                            >
-                                              {busyLoginId === a.id ? <Loader2 size={13} className="spin" /> : <ExternalLink size={13} />}
-                                              {a.logged_in ? "مرورگر" : "ورود"}
-                                            </button>
+                                    <div className="account-info">
+                                      <div className="account-title-row">
+                                        <span className="account-name" title={a.name}>{a.name}</span>
+                                        <span
+                                          className={`acct-status-inline is-${rowTone}`}
+                                          title={a.last_error || undefined}
+                                        >
+                                          {rowTone === "running" ? (
+                                            <Loader2 size={11} className="spin" />
+                                          ) : (
+                                            <span className="acct-status-dot" />
                                           )}
-                                          <button
-                                            className="sm"
-                                            disabled={busyTestId === a.id}
-                                            onClick={() => {
-                                              setBusyTestId(a.id);
-                                              api
-                                                .testAccount(a.id)
-                                                .then((r) => {
-                                                  notifyModal(r.message, { ok: true });
-                                                  onChanged();
-                                                })
-                                                .catch((e) => {
-                                                  notifyModal(e.message, { error: true });
-                                                  onChanged();
-                                                })
-                                                .finally(() => setBusyTestId(null));
-                                            }}
-                                          >
-                                            {busyTestId === a.id ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-                                            تست
-                                          </button>
-                                          {!isActive && (
-                                            <button
-                                              className="sm ghost"
-                                              onClick={() => api.activateAccount(a.id).then(onChanged)}
-                                              title="اکانت اصلی"
-                                            >
-                                              <Star size={13} />
-                                            </button>
-                                          )}
-                                          {a.status !== "ok" && (
-                                            <button
-                                              className="sm ghost"
-                                              onClick={() => api.editAccount(a.id, { reset: true }).then(onChanged)}
-                                              title="رفع محدودیت"
-                                            >
-                                              <RotateCcw size={13} />
-                                            </button>
-                                          )}
-                                          <button
-                                            className="sm ghost"
-                                            style={{ color: "var(--bad)" }}
-                                            disabled={Boolean(a.busy)}
-                                            onClick={() => setConfirmDelAcctId(a.id)}
-                                            title="حذف"
-                                          >
-                                            <Trash2 size={14} />
-                                          </button>
-                                        </>
-                                      )}
+                                          {statusLabel}
+                                        </span>
+                                        {isActive && (
+                                          <span className="acct-primary-tag">
+                                            <Star size={10} /> اصلی
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="account-meta-line" title={metaTooltip || undefined}>
+                                        <span>{kindLabel}</span>
+                                        {todayImgs > 0 ? (
+                                          <>
+                                            <span className="acct-meta-sep">·</span>
+                                            <span>{todayImgs} امروز</span>
+                                          </>
+                                        ) : done > 0 ? (
+                                          <>
+                                            <span className="acct-meta-sep">·</span>
+                                            <span>{done} تصویر</span>
+                                          </>
+                                        ) : null}
+                                      </div>
                                     </div>
                                   </div>
 
-                                  <div className="account-share-bar">
-                                    <div className="account-share-fill" style={{ width: `${barPct}%` }} />
+                                  <div className="account-actions">
+                                    {isConfirmingDel ? (
+                                      <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+                                        <button
+                                          className="sm bad-btn active"
+                                          disabled={Boolean(a.busy)}
+                                          onClick={() => {
+                                            setConfirmDelAcctId(null);
+                                            api
+                                              .delAccount(a.id)
+                                              .then(() => {
+                                                onChanged();
+                                                notifyModal(`اکانت «${a.name}» حذف شد.`, { ok: true });
+                                              })
+                                              .catch((e) => notifyModal(e.message, { error: true }));
+                                          }}
+                                        >
+                                          تایید حذف
+                                        </button>
+                                        <button className="sm ghost" onClick={() => setConfirmDelAcctId(null)}>
+                                          لغو
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <>
+                                        {a.kind === "web" && !a.logged_in && (
+                                          <button
+                                            className="sm primary"
+                                            disabled={busyLoginId === a.id}
+                                            onClick={() => {
+                                              setBusyLoginId(a.id);
+                                              api
+                                                .loginAccount(a.id)
+                                                .then((r) => {
+                                                  notifyModal(r.message);
+                                                  onChanged();
+                                                })
+                                                .catch((e) => notifyModal(e.message, { error: true }))
+                                                .finally(() => setBusyLoginId(null));
+                                            }}
+                                          >
+                                            {busyLoginId === a.id ? <Loader2 size={13} className="spin" /> : <ExternalLink size={13} />}
+                                            ورود
+                                          </button>
+                                        )}
+                                        <label className="switch" title={a.enabled ? "غیرفعال کردن" : "فعال کردن"}>
+                                          <input
+                                            type="checkbox"
+                                            checked={Boolean(a.enabled)}
+                                            onChange={(e) =>
+                                              api
+                                                .editAccount(a.id, { enabled: e.target.checked ? 1 : 0 })
+                                                .then(onChanged)
+                                                .catch((err) => notifyModal(err.message, { error: true }))
+                                            }
+                                          />
+                                          <span className="slider" />
+                                        </label>
+                                        <button
+                                          type="button"
+                                          className={`acct-more-btn ${isMenuOpen ? "open" : ""}`}
+                                          aria-label="عملیات بیشتر"
+                                          aria-expanded={isMenuOpen}
+                                          onClick={(e) => {
+                                            if (isMenuOpen) {
+                                              setOpenAcctMenu(null);
+                                              return;
+                                            }
+                                            const rect = e.currentTarget.getBoundingClientRect();
+                                            const openUp = rect.bottom + 210 > window.innerHeight;
+                                            setOpenAcctMenu({
+                                              id: a.id,
+                                              top: openUp ? rect.top - 6 : rect.bottom + 6,
+                                              left: Math.max(12, Math.min(rect.left, window.innerWidth - 196)),
+                                              openUp,
+                                            });
+                                          }}
+                                        >
+                                          <MoreHorizontal size={16} />
+                                        </button>
+                                      </>
+                                    )}
                                   </div>
                                 </div>
                               );
                             })}
                           </div>
                         )}
+                      </div>
+                    )}
+
+                    {openAcctMenu && menuAcct && (
+                      <div
+                        className="acct-menu-popover"
+                        style={{
+                          top: openAcctMenu.top,
+                          left: openAcctMenu.left,
+                          transform: openAcctMenu.openUp ? "translateY(-100%)" : undefined,
+                        }}
+                      >
+                        {menuAcct.kind === "web" && (
+                          <button
+                            type="button"
+                            className="acct-menu-item"
+                            disabled={busyLoginId === menuAcct.id}
+                            onClick={() => {
+                              const target = menuAcct;
+                              setOpenAcctMenu(null);
+                              setBusyLoginId(target.id);
+                              api
+                                .loginAccount(target.id)
+                                .then((r) => {
+                                  notifyModal(r.message);
+                                  onChanged();
+                                })
+                                .catch((e) => notifyModal(e.message, { error: true }))
+                                .finally(() => setBusyLoginId(null));
+                            }}
+                          >
+                            {busyLoginId === menuAcct.id ? <Loader2 size={14} className="spin" /> : <ExternalLink size={14} />}
+                            <span>{menuAcct.logged_in ? "باز کردن مرورگر" : "ورود به اکانت"}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="acct-menu-item"
+                          disabled={busyTestId === menuAcct.id}
+                          onClick={() => {
+                            const target = menuAcct;
+                            setOpenAcctMenu(null);
+                            setBusyTestId(target.id);
+                            api
+                              .testAccount(target.id)
+                              .then((r) => {
+                                notifyModal(r.message, { ok: true });
+                                onChanged();
+                              })
+                              .catch((e) => {
+                                notifyModal(e.message, { error: true });
+                                onChanged();
+                              })
+                              .finally(() => setBusyTestId(null));
+                          }}
+                        >
+                          {busyTestId === menuAcct.id ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
+                          <span>تست اتصال</span>
+                        </button>
+                        {!menuAcctIsActive && (
+                          <button
+                            type="button"
+                            className="acct-menu-item"
+                            onClick={() => {
+                              const id = menuAcct.id;
+                              setOpenAcctMenu(null);
+                              api.activateAccount(id).then(onChanged);
+                            }}
+                          >
+                            <Star size={14} />
+                            <span>انتخاب به‌عنوان اصلی</span>
+                          </button>
+                        )}
+                        {menuAcct.status !== "ok" && (
+                          <button
+                            type="button"
+                            className="acct-menu-item"
+                            onClick={() => {
+                              const id = menuAcct.id;
+                              setOpenAcctMenu(null);
+                              api.editAccount(id, { reset: true }).then(onChanged);
+                            }}
+                          >
+                            <RotateCcw size={14} />
+                            <span>ریست وضعیت</span>
+                          </button>
+                        )}
+                        <div className="acct-menu-sep" />
+                        <button
+                          type="button"
+                          className="acct-menu-item danger"
+                          disabled={Boolean(menuAcct.busy)}
+                          onClick={() => {
+                            const id = menuAcct.id;
+                            setOpenAcctMenu(null);
+                            setConfirmDelAcctId(id);
+                          }}
+                        >
+                          <Trash2 size={14} />
+                          <span>حذف اکانت</span>
+                        </button>
                       </div>
                     )}
                   </div>

@@ -134,12 +134,16 @@ function ImageCard({
     }
   }
 
-  async function regen() {
+  async function regen(fixHint?: string) {
     setBusy(true);
     try {
-      await api.regenerateImage(img.id);
+      await api.regenerateImage(img.id, fixHint);
       onRefresh();
-      onNotify(`تصویر ${img.idx} پلان ${planNum} در صف تولید مجدد قرار گرفت.`);
+      onNotify(
+        fixHint
+          ? `تصویر ${img.idx} پلان ${planNum} با اصلاحیه QA در صف تولید مجدد قرار گرفت.`
+          : `تصویر ${img.idx} پلان ${planNum} در صف تولید مجدد قرار گرفت.`
+      );
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -152,7 +156,12 @@ function ImageCard({
     try {
       const r = await api.runImageQa(img.id);
       onRefresh();
-      onNotify(`ارزیابی کیفیت تصویر ${img.idx}: ${r.qa.score}/10 — ${r.qa.notes}`);
+      const isLocal = !r.qa.provider || r.qa.provider === "local_tech";
+      onNotify(
+        isLocal
+          ? `بررسی فنی تصویر ${img.idx}: ${r.qa.score >= 7.5 ? "سالم ✓" : "هشدار !"} — ${r.qa.notes}`
+          : `ارزیابی کیفیت تصویر ${img.idx}: ${r.qa.score}/10 — ${r.qa.notes}`
+      );
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -162,6 +171,10 @@ function ImageCard({
 
   const qaScore = img.qa_score;
   const qaCls = qaScore == null ? "" : qaScore >= 7.5 ? "ok" : qaScore >= 6 ? "warn" : "bad";
+  const isLocalTechQa = !img.qa_provider || img.qa_provider === "local_tech";
+  const qaBadgeText =
+    qaScore == null ? "" : isLocalTechQa ? (qaScore >= 7.5 ? "فنی ✓" : "فنی !") : `QA ${qaScore}/10`;
+  const hasQaFix = img.status === "done" && Boolean(img.qa_fix_hint) && qaScore != null && qaScore < 7.5;
 
   return (
     <div className={`img-card ${img.review}`}>
@@ -180,14 +193,14 @@ function ImageCard({
             {qaScore != null && (
               <span
                 className={`qa-badge ${qaCls}`}
-                dir="ltr"
+                dir={isLocalTechQa ? "rtl" : "ltr"}
                 title={img.qa_notes || `Visual QA (${img.qa_provider || "local"})`}
                 onClick={(e) => {
                   e.stopPropagation();
                   runQaCheck();
                 }}
               >
-                QA {qaScore}/10
+                {qaBadgeText}
               </span>
             )}
           </>
@@ -242,10 +255,21 @@ function ImageCard({
                 <Sparkles size={12.5} /> QA
               </button>
             )}
+            {hasQaFix && (
+              <button
+                className="sm"
+                disabled={busy || img.status === "running"}
+                onClick={() => regen(img.qa_fix_hint)}
+                title={img.qa_notes || img.qa_fix_hint}
+                style={{ minHeight: 30, padding: "0 8px", fontSize: 11.5 }}
+              >
+                <Sparkles size={12.5} /> اصلاح و بازتولید
+              </button>
+            )}
             <button
               className="sm"
               disabled={busy || img.status === "running"}
-              onClick={regen}
+              onClick={() => regen()}
               title="تولید مجدد این تصویر"
             >
               <RefreshCw size={13} /> تولید مجدد
@@ -660,7 +684,10 @@ export function Gallery({
 
   function getPlanPromptText(p: Plan): string {
     if (p.id && videoPrompts[p.id] !== undefined) return videoPrompts[p.id];
-    return p.prompt_en || p.frame_text || "";
+    const base = (p.prompt_en || p.frame_text || "").trim();
+    const vnote = (p.video_note || "").trim();
+    if (base && vnote) return `${base} — ${vnote}`;
+    return vnote || base;
   }
 
   function getBestRefImage(p: Plan): PlanImage | undefined {
@@ -966,6 +993,18 @@ export function Gallery({
             <span>{queue.message}</span>
             <button className="sm primary" onClick={() => api.resumeQueue().then(onRefresh)}>
               ادامه صف
+            </button>
+          </div>
+        )}
+
+        {currentStage === 3 && episode.status === "done" && doneCount > 0 && onChangeStage && (
+          <div className="banner ok" style={{ marginTop: 12 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <Check size={16} />
+              <span>همه تصاویر این قسمت آماده شد ({doneCount} تصویر). پس از بازبینی می‌توانید به مرحله بعد بروید.</span>
+            </div>
+            <button className="sm primary" onClick={() => onChangeStage(4)}>
+              <Film size={14} /> رفتن به مرحله ۴: تایم‌لاین پریمیر ←
             </button>
           </div>
         )}
@@ -1656,6 +1695,12 @@ export function Gallery({
                     </span>
                   )}
                 </div>
+
+                {(p.video_note || "").trim() && (
+                  <div className="muted" style={{ fontSize: 11.5, marginBottom: 6, whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
+                    <strong>یادداشت ویدیو از دکوپاژ:</strong> {p.video_note}
+                  </div>
+                )}
 
                 <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
                   <input

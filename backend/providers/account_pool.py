@@ -115,7 +115,64 @@ def parse_retry_after_sec(text: str) -> int | None:
 
 
 
+def record_account_image_done(acct_id: int) -> None:
+    day = datetime.now().strftime("%Y-%m-%d")
+    db.ex(
+        "INSERT INTO account_daily_stats(account_id, day, images_count) VALUES(?,?,1) "
+        "ON CONFLICT(account_id, day) DO UPDATE SET images_count=images_count+1",
+        (acct_id, day),
+    )
+
+
+def account_usage_stats(a: dict) -> dict:
+    aid = int(a["id"])
+    today = datetime.now().strftime("%Y-%m-%d")
+    daily_rows = db.q("SELECT day, images_count FROM account_daily_stats WHERE account_id=?", (aid,))
+    today_map = {str(r["day"]): int(r["images_count"] or 0) for r in daily_rows}
+    if today not in today_map:
+        fb = db.one(
+            "SELECT COUNT(*) AS n FROM images WHERE account_id=? AND status='done' AND substr(updated_at,1,10)=?",
+            (aid, today),
+        )
+        fallback_today = int((fb or {}).get("n") or 0)
+    else:
+        fallback_today = 0
+    today_images = today_map.get(today, fallback_today)
+    active_counts = [int(r["images_count"] or 0) for r in daily_rows if int(r["images_count"] or 0) > 0]
+    if today not in today_map and today_images > 0:
+        active_counts.append(today_images)
+    avg_daily = round(sum(active_counts) / len(active_counts), 1) if active_counts else 0.0
+    avg_cycle = float(a.get("avg_cycle_images") or 0.0)
+    cycle_samples = int(a.get("cycle_samples") or 0)
+    if len(active_counts) >= 2:
+        typical_capacity = max(1, round(avg_daily))
+    elif cycle_samples > 0 and avg_cycle > 0:
+        typical_capacity = max(1, round(avg_cycle))
+    else:
+        typical_capacity = max(15, today_images)
+    fill_pct = 0 if today_images <= 0 else min(100, max(12, round((today_images / typical_capacity) * 100)))
+    return {
+        "today_images": today_images,
+        "avg_daily_images": avg_daily,
+        "avg_cycle_images": round(avg_cycle, 1),
+        "typical_capacity": typical_capacity,
+        "fill_pct": fill_pct,
+    }
+
+
 def mark_rate_limited(acct_id: int, minutes: int, err: str, retry_after_sec: int | None = None) -> datetime:
+    row = db.one("SELECT session_images, avg_cycle_images, cycle_samples FROM accounts WHERE id=?", (acct_id,))
+    if row:
+        sess = int(row.get("session_images") or 0)
+        if sess > 0:
+            prev_avg = float(row.get("avg_cycle_images") or 0.0)
+            prev_samples = int(row.get("cycle_samples") or 0)
+            new_samples = prev_samples + 1
+            new_avg = round(((prev_avg * prev_samples) + sess) / new_samples, 1)
+            db.ex(
+                "UPDATE accounts SET avg_cycle_images=?, cycle_samples=? WHERE id=?",
+                (new_avg, new_samples, acct_id),
+            )
     sec = retry_after_sec if (retry_after_sec and retry_after_sec > 0) else parse_retry_after_sec(err)
     delta = timedelta(seconds=sec) if sec else timedelta(minutes=minutes)
     until_dt = datetime.now() + delta

@@ -145,6 +145,12 @@ CREATE TABLE IF NOT EXISTS episode_characters (
   path TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS account_daily_stats (
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  images_count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, day)
+);
 """
 
 MIGRATIONS = [
@@ -189,6 +195,14 @@ MIGRATIONS = [
     ("accounts", "avg_gen_sec", "REAL NOT NULL DEFAULT 0"),
     ("episodes", "audio_align_status", "TEXT NOT NULL DEFAULT ''"),
     ("episodes", "audio_align_error", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "premiere_audio_mode", "TEXT NOT NULL DEFAULT 'full'"),
+    ("accounts", "avg_cycle_images", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "cycle_samples", "INTEGER NOT NULL DEFAULT 0"),
+    ("images", "qa_fix_hint", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "regen_hint", "TEXT NOT NULL DEFAULT ''"),
+    ("plans", "decoupage_text", "TEXT NOT NULL DEFAULT ''"),
+    ("plans", "video_note", "TEXT NOT NULL DEFAULT ''"),
+    ("plans", "selected_decoupages", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -240,7 +254,9 @@ def conn() -> sqlite3.Connection:
                       source TEXT NOT NULL DEFAULT '',
                       fail_count INTEGER NOT NULL DEFAULT 0,
                       success_streak INTEGER NOT NULL DEFAULT 0,
-                      avg_gen_sec REAL NOT NULL DEFAULT 0
+                      avg_gen_sec REAL NOT NULL DEFAULT 0,
+                      avg_cycle_images REAL NOT NULL DEFAULT 0,
+                      cycle_samples INTEGER NOT NULL DEFAULT 0
                     );
                     INSERT INTO accounts_new({col_list}) SELECT {col_list} FROM accounts;
                     DROP TABLE accounts;

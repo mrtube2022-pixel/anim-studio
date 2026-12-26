@@ -104,6 +104,7 @@ export interface Project {
   directing_style?: DirectingStyle;
   text_provider?: string | null;
   image_provider?: string | null;
+  premiere_audio_mode?: "full" | "trim_to_video";
   cover_url?: string | null;
   cover_source?: "custom" | "latest_image" | "ref" | "none";
   sample_count?: number;
@@ -201,6 +202,11 @@ export interface Account {
   fail_count?: number;
   success_streak?: number;
   avg_gen_sec?: number;
+  today_images?: number;
+  avg_daily_images?: number;
+  avg_cycle_images?: number;
+  typical_capacity?: number;
+  fill_pct?: number;
 }
 
 export interface Rule {
@@ -226,6 +232,7 @@ export interface PlanImage {
   qa_score?: number | null;
   qa_notes?: string;
   qa_provider?: string;
+  qa_fix_hint?: string;
   qa_retries?: number;
 }
 
@@ -253,6 +260,9 @@ export interface Plan {
   start_sec: number | null;
   end_sec: number | null;
   narration: string;
+  decoupage_text?: string;
+  video_note?: string;
+  selected_decoupages?: string;
   mood: string;
   director_note?: string;
   is_contrast?: number;
@@ -605,12 +615,30 @@ export const api = {
     req(`/api/episodes/${id}${files ? "?files=1" : ""}`, { method: "DELETE" }),
   decoupageTxtUrl: (id: number) => `/api/episodes/${id}/decoupage.txt`,
   openFolder: (id: number) => req<{ ok: boolean; folder: string }>(`/api/open_folder/${id}`, { method: "POST" }),
+  extractDocxText: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ text: string; filename: string }>("/api/text/extract_docx", { method: "POST", body: fd });
+  },
+  cleanScriptText: (text: string, mode: "direct" | "narration", project_id?: number) =>
+    req<{ text: string; used_llm: boolean }>("/api/text/clean", json("POST", { text, mode, project_id })),
+  splitNarrationDecoupage: (eid: number) =>
+    req<{ episode: Episode; used_llm: boolean }>(`/api/episodes/${eid}/split_narration_decoupage`, { method: "POST" }),
 
   previewPrompt: (frame: string, projectId = 1) =>
     req<{ prompt: string }>(`/api/preview_prompt?frame=${encodeURIComponent(frame)}&project_id=${projectId}`),
   updatePlan: (
     planId: number,
-    body: { narration?: string; frame_text?: string; prompt_en?: string; mood?: string; regenerate?: boolean }
+    body: {
+      narration?: string;
+      decoupage_text?: string;
+      video_note?: string;
+      selected_decoupages?: string;
+      frame_text?: string;
+      prompt_en?: string;
+      mood?: string;
+      regenerate?: boolean;
+    }
   ) => req<Episode>(`/api/plans/${planId}`, json("PUT", body)),
   listEpisodeCharacters: (eid: number) => req<EpisodeCharacter[]>(`/api/episodes/${eid}/characters`),
   uploadEpisodeCharacter: (eid: number, file: File, opts: { name: string; tag?: string; description?: string }) => {
@@ -649,7 +677,8 @@ export const api = {
       `/api/images/${id}/review`,
       json("POST", { review, comment })
     ),
-  regenerateImage: (id: number) => req(`/api/images/${id}/regenerate`, { method: "POST" }),
+  regenerateImage: (id: number, fix_hint?: string) =>
+    req(`/api/images/${id}/regenerate`, fix_hint ? json("POST", { fix_hint }) : { method: "POST" }),
 
   getQueue: () => req<QueueStatus>("/api/queue"),
   pauseQueue: () => req<QueueStatus>("/api/queue/pause", { method: "POST" }),

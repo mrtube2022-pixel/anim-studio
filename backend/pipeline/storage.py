@@ -259,6 +259,10 @@ def render_decoupage_txt(episode: dict, plans: list[dict]) -> str:
             a, b = text_range(p["narration"])
             lines.append(f"بازه متن: از «{a} …» تا «… {b}»")
             lines.append(f"متن کامل: {p['narration']}")
+        if p.get("decoupage_text"):
+            lines.append(f"دکوپاژ: {p['decoupage_text']}")
+        if p.get("video_note"):
+            lines.append(f"ویدیو: {p['video_note']}")
         if p.get("mood"):
             lines.append(f"حالت: {p['mood']}")
         if p.get("is_contrast") or p.get("director_note"):
