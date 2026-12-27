@@ -49,6 +49,7 @@ export interface Settings {
   words_per_sec: number;
   parallel_workers: number;
   web_use_chatgpt_projects?: boolean;
+  web_reuse_refs_in_chat?: boolean;
   free_stage_testing?: boolean;
   qa_enabled?: boolean;
   qa_auto_regen?: boolean;
@@ -233,6 +234,7 @@ export interface PlanImage {
   qa_notes?: string;
   qa_provider?: string;
   qa_fix_hint?: string;
+  regen_hint?: string;
   qa_retries?: number;
 }
 
@@ -740,13 +742,27 @@ export const api = {
     ),
   buildVisualBible: (eid: number) =>
     req<Episode>(`/api/episodes/${eid}/visual_bible`, { method: "POST" }),
-  reviewImage: (id: number, review: "approved" | "rejected" | "pending", comment: string) =>
-    req<{ ok: boolean; rule_id?: number | null; learned?: boolean; mcp_synced?: boolean }>(
+  resetChatSync: (projectId = 1) =>
+    req<{ ok: boolean; cleared: number }>(`/api/assets/reset_chat_sync?project_id=${projectId}`, { method: "POST" }),
+  reviewImage: (
+    id: number,
+    review: "approved" | "rejected" | "pending",
+    comment: string,
+    opts?: { regenerate?: boolean; save_as_rule?: boolean; edit_current_image?: boolean }
+  ) =>
+    req<{ ok: boolean; rule_id?: number | null; learned?: boolean; mcp_synced?: boolean; regenerating?: boolean; fix_hint?: string }>(
       `/api/images/${id}/review`,
-      json("POST", { review, comment })
+      json("POST", { review, comment, ...(opts || {}) })
     ),
-  regenerateImage: (id: number, fix_hint?: string) =>
-    req(`/api/images/${id}/regenerate`, fix_hint ? json("POST", { fix_hint }) : { method: "POST" }),
+  regenerateImage: (id: number, fix_hint?: string, user_feedback?: string) =>
+    req(
+      `/api/images/${id}/regenerate`,
+      user_feedback
+        ? json("POST", { user_feedback })
+        : fix_hint
+        ? json("POST", { fix_hint })
+        : { method: "POST" }
+    ),
 
   getQueue: () => req<QueueStatus>("/api/queue"),
   pauseQueue: () => req<QueueStatus>("/api/queue/pause", { method: "POST" }),

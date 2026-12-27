@@ -9,6 +9,10 @@ class ProviderError(Exception):
     """Generic, retryable failure."""
 
 
+class PolicyRefusalError(ProviderError):
+    """Non-retryable content/safety policy refusal."""
+
+
 class RateLimitError(ProviderError):
     """Account hit a usage/rate limit → switch account or wait."""
 

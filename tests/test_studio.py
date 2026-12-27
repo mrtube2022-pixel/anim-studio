@@ -470,8 +470,8 @@ class AnimStudioHardeningTests(unittest.TestCase):
             out_img = Path(self._tmp.name) / "gem_out.png"
             saved = asyncio.run(prov.generate_image("scene prompt", [str(ref_file)], out_img))
             self.assertTrue(saved.is_file())
-            im = Image.open(saved)
-            self.assertAlmostEqual(im.width / im.height, 16 / 9, delta=0.05)
+            with Image.open(saved) as im:
+                self.assertAlmostEqual(im.width / im.height, 16 / 9, delta=0.05)
             self.assertEqual(captured_calls[1]["response_format"]["image_size"], "2K")
             self.assertEqual(captured_calls[1]["model"], "gemini-nano-banana-2.1")
 

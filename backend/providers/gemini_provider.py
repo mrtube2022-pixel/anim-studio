@@ -138,9 +138,21 @@ class GeminiAPIProvider(ChatGPTProvider):
             image_size = "1K"
 
         valid_refs = [Path(p) for p in (ref_paths or []) if p and Path(p).is_file()]
-        parts: list[dict] = [self._encode_image_part(p) for p in valid_refs]
-        parts.append({"type": "text", "text": prompt})
-        inp: str | list[dict] = parts if valid_refs else prompt
+        edit_src_raw = str(self.settings.get("edit_source_path") or "").strip()
+        edit_src_path = Path(edit_src_raw) if edit_src_raw else None
+        eff_prompt = prompt
+        if edit_src_path and edit_src_path.is_file():
+            ordered_refs = [edit_src_path] + [p for p in valid_refs if str(p) != str(edit_src_path)]
+            eff_prompt = (
+                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout, characters, "
+                "and art style and apply ONLY the requested corrections]\n"
+                + prompt
+            )
+        else:
+            ordered_refs = valid_refs
+        parts: list[dict] = [self._encode_image_part(p) for p in ordered_refs]
+        parts.append({"type": "text", "text": eff_prompt})
+        inp: str | list[dict] = parts if ordered_refs else eff_prompt
 
         tw = int(self.settings.get("target_width") or 1920)
         th = int(self.settings.get("target_height") or 1080)

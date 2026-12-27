@@ -745,7 +745,7 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
         if hist_ctx:
             system += f"\n\n{hist_ctx[:5000]}"
 
-    rb = rules_block("decoupage", limit, project_id=project_id)
+    rb = rules_block("decoupage", limit, project_id=project_id, query_text=narration)
     if rb:
         system += f"\n\nقوانین آموخته‌شده از بازخورد کاربر:\n{rb}"
     user_msg = f"نریشن:\n{narration.strip()}"
@@ -1042,11 +1042,11 @@ def build_prompt_gen_prompt(
             f"{visual_bible.strip()[:2000]}"
         )
 
+    query_txt = " ".join(
+        f"{p.get('narration') or ''} {p.get('decoupage_text') or ''} {p.get('frame_text') or ''} {p.get('prompt_en') or ''}"
+        for p in plans[:25]
+    )
     if style_key == "smart":
-        query_txt = " ".join(
-            f"{p.get('narration') or ''} {p.get('decoupage_text') or ''} {p.get('frame_text') or ''}"
-            for p in plans[:25]
-        )
         hist_ctx = _collect_project_history_context(
             project_id,
             exclude_episode_id=exclude_episode_id,
@@ -1055,8 +1055,8 @@ def build_prompt_gen_prompt(
         if hist_ctx:
             system += f"\n\n{hist_ctx[:4500]}"
 
-    rb_dec = rules_block("decoupage", limit, project_id=project_id)
-    rb_img = rules_block("image", limit, project_id=project_id)
+    rb_dec = rules_block("decoupage", limit, project_id=project_id, query_text=query_txt)
+    rb_img = rules_block("image", limit, project_id=project_id, query_text=query_txt)
     rules_parts = [x for x in (rb_dec, rb_img) if x]
     if rules_parts:
         system += "\n\nقوانین پروژه:\n" + "\n".join(rules_parts)
@@ -1198,6 +1198,7 @@ async def generate_prompts_for_plans(
             "selected_decoupages": "",
             "mood": str(it.get("mood") or orig.get("mood") or "").strip(),
             "contrast": bool(it.get("contrast") or it.get("is_contrast")),
+            "is_contrast": 1 if (it.get("contrast") or it.get("is_contrast")) else 0,
             "director_note": str(it.get("director_note") or orig.get("director_note") or "").strip(),
             "frame_text": p_fa,
             "prompt_en": p_en,
@@ -1205,7 +1206,11 @@ async def generate_prompts_for_plans(
     if run_critic and len(merged) >= 2:
         try:
             merged = await critique_and_refine_prompts(
-                provider, merged, visual_bible=visual_bible, characters=characters
+                provider,
+                merged,
+                visual_bible=visual_bible,
+                characters=characters,
+                series_context=series_context,
             )
         except Exception:
             pass
@@ -1276,17 +1281,18 @@ async def critique_and_refine_prompts(
     plans: list[dict],
     visual_bible: str = "",
     characters: list[dict] | None = None,
+    series_context: str = "",
 ) -> list[dict]:
     """Second-pass critic that improves camera variety, character tags, and visual continuity."""
     if not plans:
         return plans
-    user_parts: list[str] = []
+    system = DIRECTOR_CRITIC_SYSTEM
     if (series_context or "").strip():
         system += (
             "\n\nزمینه داستانی مجموعه (برای پیوستگی همه قسمت‌ها):\n"
             f"{series_context.strip()[:1200]}"
         )
-
+    user_parts: list[str] = []
     if (visual_bible or "").strip():
         user_parts.append(f"شناسنامه بصری قسمت:\n{visual_bible.strip()[:1800]}")
     if characters:
@@ -1304,7 +1310,7 @@ async def critique_and_refine_prompts(
         )
     user_parts.append("پرامپت‌های فعلی برای بازبینی:\n" + "\n".join(lines))
 
-    raw = await provider.generate_text(DIRECTOR_CRITIC_SYSTEM, "\n\n".join(user_parts))
+    raw = await provider.generate_text(system, "\n\n".join(user_parts))
     parsed = extract_json(raw)
     if not isinstance(parsed, list) or not parsed:
         return plans
@@ -1320,9 +1326,17 @@ async def critique_and_refine_prompts(
         if not it:
             refined.append(orig)
             continue
+        if "contrast" in it:
+            contrast_val = bool(it.get("contrast"))
+        elif "is_contrast" in it:
+            contrast_val = bool(it.get("is_contrast"))
+        else:
+            contrast_val = bool(orig.get("contrast") or orig.get("is_contrast"))
         refined.append({
             **orig,
             "mood": str(it.get("mood") or orig.get("mood") or "").strip(),
+            "contrast": contrast_val,
+            "is_contrast": 1 if contrast_val else 0,
             "director_note": str(it.get("director_note") or orig.get("director_note") or "").strip(),
             "frame_text": str(it.get("prompt_fa") or orig.get("frame_text") or "").strip(),
             "prompt_en": str(it.get("prompt_en") or orig.get("prompt_en") or "").strip(),

@@ -22,6 +22,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from pathlib import Path
 
 import httpx
 
-from .base import AuthError, BotCheckError, ChatGPTProvider, ProviderError, RateLimitError
+from .base import AuthError, BotCheckError, ChatGPTProvider, PolicyRefusalError, ProviderError, RateLimitError
 from ..config import DATA_DIR, PROFILES_DIR, ROOT
 from ..imaging import finalize_image
 
@@ -48,22 +49,25 @@ def load_selectors() -> dict:
 
 def pick_mention_index(texts: list[str | None], fname: str) -> int:
     """Choose the @-menu entry for `fname`. `None` marks a hidden/unreadable item.
-    Priority: full filename > exact stem token > stem substring. Returns -1 if none."""
-    fname_l = fname.lower()
-    stem_l = Path(fname).stem.lower()
+    Strict token/boundary matching only (no raw substring fallback) to avoid false hits
+    against unrelated files or GPTs in ChatGPT's @ menu.
+    Priority: exact filename token > exact stem token. Returns -1 if none."""
+    fname_l = (fname or "").strip().lower()
+    stem_l = Path(fname_l).stem.lower()
+    if not fname_l or not stem_l:
+        return -1
+    fname_re = re.compile(rf"(?<![\w.-]){re.escape(fname_l)}(?![\w.-])")
+    stem_re = re.compile(rf"(?<![\w.-]){re.escape(stem_l)}(?![\w.-])")
     exact_stem = -1
-    substr = -1
     for i, raw in enumerate(texts):
         if raw is None:
             continue
         t = raw.lower()
-        if fname_l in t:
+        if fname_re.search(t):
             return i
-        if exact_stem < 0 and stem_l in t.replace("\n", " ").split():
+        if exact_stem < 0 and stem_re.search(t):
             exact_stem = i
-        if substr < 0 and stem_l in t:
-            substr = i
-    return exact_stem if exact_stem >= 0 else substr
+    return exact_stem
 
 
 def find_browser_executable(preferred: str = "chrome") -> str | None:
@@ -574,6 +578,47 @@ class WebProvider(ChatGPTProvider):
         except Exception:
             return ""
 
+    def _match_policy_refusal(self, text: str) -> str | None:
+        low = (text or "").lower()
+        if not low.strip():
+            return None
+        markers = self.sel.get("policy_refusal_markers") or [
+            "content policy",
+            "usage policies",
+            "safety guidelines",
+            "content guidelines",
+            "violates our",
+            "against our policies",
+            "doesn't follow our content",
+            "does not follow our content",
+            "can't generate this image",
+            "cannot generate this image",
+            "unable to generate this image",
+            "can't create this image",
+            "cannot create this image",
+            "unable to create this image",
+            "i can't fulfill this request",
+            "i cannot fulfill this request",
+            "سیاست محتوا",
+            "سیاست‌های محتوا",
+            "قوانین محتوا",
+            "خط‌مشی محتوا",
+            "قوانین ایمنی ما",
+            "سیاست‌های ایمنی",
+            "خط‌مشی ایمنی",
+            "مغایر با قوانین محتوا",
+            "مغایر با قوانین ما",
+            "مغایر با خط‌مشی",
+            "قادر به ساخت این تصویر نیستم",
+            "نمی‌توانم این تصویر را بسازم",
+            "امکان ساخت این تصویر وجود ندارد",
+        ]
+        for s in markers:
+            idx = low.find(s.lower())
+            if idx != -1:
+                return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+        return None
+
     def _match_rate_limit(self, text: str) -> str | None:
         low = (text or "").lower()
         for s in self.sel["rate_limit_markers"]:
@@ -582,7 +627,7 @@ class WebProvider(ChatGPTProvider):
                 return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
         return None
 
-    async def _check_blockers(self, page):
+    async def _check_blockers(self, page, *, check_policy_refusal: bool = True):
         if page.is_closed():
             raise ProviderError("پنجره یا تب مرورگر بسته شد. لطفاً هنگام اجرای صف پنجره کروم را نبندید.")
         cur_url = (page.url or "").lower()
@@ -601,6 +646,14 @@ class WebProvider(ChatGPTProvider):
                 raise BotCheckError("ChatGPT تأیید انسانی (CAPTCHA) خواست. لطفاً در پنجره مرورگر دستی انجام دهید.")
         if await page.locator(self.sel["login_button"]).count() and not await page.locator(self.sel["prompt_box"]).count():
             raise AuthError("این پروفایل وارد ChatGPT نشده است. از تنظیمات ← اکانت‌ها دکمه «ورود دستی» را بزنید و یک‌بار وارد شوید.")
+        # Check policy refusal in latest assistant reply BEFORE rate-limit markers so Persian
+        # policy refusals never trigger 30m rate-limit cooldowns across accounts.
+        # Skip during text/decoupage generation where valid story JSON may discuss rules/policies.
+        if check_policy_refusal:
+            last_reply = await self._extract_last_assistant_text(page)
+            refusal = self._match_policy_refusal(last_reply)
+            if refusal:
+                raise PolicyRefusalError(f"رد درخواست به دلیل قوانین محتوا: {refusal}")
         # Scan only alerts/toasts and the latest assistant message (never user prompt or old sidebar)
         scoped = await self._alert_and_last_reply_text(page)
         snippet = self._match_rate_limit(scoped)
@@ -670,7 +723,7 @@ class WebProvider(ChatGPTProvider):
         await page.wait_for_timeout(2000)
         deadline = time.time() + 45
         while time.time() < deadline:
-            await self._check_blockers(page)
+            await self._check_blockers(page, check_policy_refusal=False)
             uploading = await page.evaluate(
                 """() => {
                     const form = document.querySelector('form');
@@ -741,7 +794,7 @@ class WebProvider(ChatGPTProvider):
         clicked = False
         deadline = time.time() + 90
         while time.time() < deadline:
-            await self._check_blockers(page)
+            await self._check_blockers(page, check_policy_refusal=False)
             if await send.count() and await send.is_enabled():
                 await send.click()
                 clicked = True
@@ -775,7 +828,7 @@ class WebProvider(ChatGPTProvider):
         start_t = time.time()
         await page.wait_for_timeout(1500)
         while time.time() < deadline:
-            await self._check_blockers(page)
+            await self._check_blockers(page, check_policy_refusal=False)
             has_stop = await page.locator(self.sel["stop_button"]).count() > 0
             if has_stop:
                 saw_stop = True
@@ -802,29 +855,46 @@ class WebProvider(ChatGPTProvider):
         dbg = await self._save_debug_screenshot(page, "text_timeout")
         raise ProviderError("پاسخ ChatGPT در زمان مقرر تمام نشد" + (f" (اسکرین‌شات: {dbg})" if dbg else ""))
 
-    async def _find_generated_image(self, page) -> dict | None:
+    async def _find_generated_image(
+        self,
+        page,
+        exclude_srcs: set[str] | None = None,
+        min_asst_count: int = 0,
+    ) -> dict | None:
         try:
             return await page.evaluate(
-                """() => {
+                """(opts) => {
+                    const excluded = new Set(opts.exclude || []);
+                    const minAsst = Number(opts.minAsst || 0);
+                    const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]';
+                    const asstNodes = minAsst > 0 ? Array.from(document.querySelectorAll(asstSel)) : [];
+                    const oldAsst = minAsst > 0 ? new Set(asstNodes.slice(0, minAsst)) : new Set();
                     const imgs = Array.from(document.querySelectorAll('img'));
                     let last = null;
                     for (const img of imgs) {
                         if (img.closest('[data-message-author-role="user"], [data-user-message-bubble="true"], [data-content-search-unit-key$=":user"]')) continue;
+                        const curSrc = img.currentSrc || img.src || '';
+                        if (!curSrc || excluded.has(curSrc) || (img.src && excluded.has(img.src))) continue;
+                        if (oldAsst.size > 0) {
+                            const owner = img.closest(asstSel);
+                            if (owner && oldAsst.has(owner)) continue;
+                        }
                         if (!img.complete || img.naturalWidth < 256 || img.naturalHeight < 256) continue;
                         const rect = img.getBoundingClientRect();
                         const st = getComputedStyle(img);
                         if (rect.width < 100 || rect.height < 100 || parseFloat(st.opacity || '1') < 0.9 || st.visibility === 'hidden') continue;
                         const blurMatch = (st.filter || '').match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
                         if (blurMatch && parseFloat(blurMatch[1]) > 1) continue;
-                        const inAsst = !!img.closest('[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]');
+                        const inAsst = !!img.closest(asstSel);
                         const altOk = /generated|image|تصویر|dalle/i.test(img.alt || '');
-                        const srcOk = /oaiusercontent|estuary\\/content|^blob:/i.test(img.src || '');
+                        const srcOk = /oaiusercontent|estuary\\/content|^blob:/i.test(curSrc);
                         if (inAsst || altOk || srcOk) {
-                            last = { src: img.currentSrc || img.src, width: img.naturalWidth, height: img.naturalHeight };
+                            last = { src: curSrc, width: img.naturalWidth, height: img.naturalHeight };
                         }
                     }
                     return last;
-                }"""
+                }""",
+                {"exclude": list(exclude_srcs or []), "minAsst": int(min_asst_count or 0)},
             )
         except Exception:
             return None
@@ -873,242 +943,72 @@ class WebProvider(ChatGPTProvider):
             except Exception:
                 pass
 
-    async def _open_or_create_chatgpt_project(self, page, project_name: str, existing_url: str | None = None) -> str:
-        """Navigate to an existing ChatGPT Project or create one named `project_name`."""
-        from .. import db as _db
-
-        def _is_project_url(u: str) -> bool:
-            low = (u or "").lower()
-            return ("/g/g-p-" in low) or ("/project" in low)
-
-        if existing_url:
-            await page.goto(existing_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(1500)
-            await self._check_blockers(page)
-            if _is_project_url(page.url) and await page.locator(self.sel["prompt_box"]).count():
-                return page.url
-
-        # Look for an existing project link in the sidebar matching project_name
+    async def _move_caret_to_end(self, box) -> None:
         try:
-            proj_link = page.locator(f"nav a:has-text({json.dumps(project_name)}), aside a:has-text({json.dumps(project_name)})").first
-            if await proj_link.count():
-                await proj_link.click()
-                await page.wait_for_timeout(1800)
-                await self._check_blockers(page)
-                if _is_project_url(page.url):
-                    return page.url
+            await box.evaluate(
+                """(el) => {
+                    el.focus();
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    range.collapse(false);
+                    const sel = window.getSelection();
+                    if (sel) {
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                    }
+                }"""
+            )
         except Exception:
-            pass
-
-        # Click "New project" button in sidebar
-        new_btn_sel = self.sel.get(
-            "projects_new_button",
-            "button:has-text('New project'), [data-testid*='new-project'], a:has-text('New project')",
-        )
-        new_btn = page.locator(new_btn_sel).first
-        if not await new_btn.count():
-            raise _ProjectMentionFallback("گزینه ساخت پروژه (Projects) در این اکانت ChatGPT یافت نشد")
-        await new_btn.click()
-        await page.wait_for_timeout(1000)
-
-        inp_sel = self.sel.get(
-            "projects_modal_input",
-            "[role='dialog'] input[type='text'], [role='dialog'] input:not([type='hidden']):not([type='file'])",
-        )
-        inp = page.locator(inp_sel).first
-        if not await inp.count():
-            raise _ProjectMentionFallback("فیلد نام پروژه در پنجره ChatGPT باز نشد")
-        await inp.fill(project_name)
-        await page.wait_for_timeout(300)
-
-        sub_sel = self.sel.get(
-            "projects_modal_submit",
-            "[role='dialog'] button:has-text('Create project'), [role='dialog'] button:has-text('Create'), [role='dialog'] button[type='submit']",
-        )
-        sub = page.locator(sub_sel).first
-        if await sub.count():
-            await sub.click()
-        else:
-            await page.keyboard.press("Enter")
-
-        deadline = time.time() + 18
-        while time.time() < deadline:
-            await self._check_blockers(page)
-            if _is_project_url(page.url):
-                await page.wait_for_timeout(1200)
-                return page.url
-            await page.wait_for_timeout(600)
-        raise _ProjectMentionFallback("ساخت پروژه در ChatGPT تکمیل نشد")
-
-    async def _upload_project_files(self, page, staged_paths: list[Path], clear_old: bool = False) -> None:
-        """Open Project Files panel/modal inside a ChatGPT Project and upload English-named refs."""
-        files_btn_sel = self.sel.get(
-            "project_files_button",
-            "button:has-text('Project files'), button:has-text('Add files'), button:has-text('Files'), [data-testid*='project-files']",
-        )
-        btn = page.locator(files_btn_sel).first
-        if not await btn.count():
-            raise _ProjectMentionFallback("دکمه آپلود فایل‌های پروژه (Project files) در ChatGPT پیدا نشد")
-        await btn.click()
-        await page.wait_for_timeout(1000)
-
-        if clear_old:
             try:
-                # Best-effort removal of previously uploaded files in project modal when refs changed
-                for _ in range(10):
-                    del_btn = page.locator("[role='dialog'] button[aria-label*='Remove'], [role='dialog'] button[aria-label*='Delete']").first
-                    if not await del_btn.count():
-                        break
-                    await del_btn.click()
-                    await page.wait_for_timeout(500)
+                await box.click()
             except Exception:
                 pass
 
-        inp_sel = self.sel.get("project_files_input", "[role='dialog'] input[type='file'], input[type='file']")
-        inp = page.locator(inp_sel).first
-        valid = [str(p) for p in staged_paths if p.is_file()]
-        if await inp.count():
-            await self._set_input_files(page, inp, valid)
-        else:
-            add_btn = page.locator("[role='dialog'] button:has-text('Add files'), [role='dialog'] button:has-text('Upload')").first
-            if not await add_btn.count():
-                raise _ProjectMentionFallback("ورودی آپلود فایل‌های پروژه در ChatGPT پیدا نشد")
-            async with page.expect_file_chooser(timeout=5000) as fc_info:
-                await add_btn.click()
-            fc = await fc_info.value
-            await fc.set_files(valid)
-
-        # Wait for uploads to complete
-        await page.wait_for_timeout(2000)
-        deadline = time.time() + 45
-        while time.time() < deadline:
-            await self._check_blockers(page)
-            busy = await page.evaluate(
-                """() => {
-                    const dlg = document.querySelector('[role="dialog"]') || document.body;
-                    return !!dlg.querySelector('[role="progressbar"], [aria-busy="true"], .animate-spin');
-                }"""
-            )
-            if not busy:
-                break
-            await page.wait_for_timeout(1000)
-        await page.wait_for_timeout(800)
-        try:
-            await page.keyboard.press("Escape")
-            await page.wait_for_timeout(500)
-        except Exception:
-            pass
-
-    async def _ensure_chatgpt_project_and_refs(
-        self,
-        page,
-        project_id: int,
-        project_name: str,
-        staged_paths: list[Path],
-        filenames: list[str],
-        refs_hash: str,
-    ) -> str:
-        """Ensure this ChatGPT account has a Project with up-to-date English-named refs (uploading only if changed)."""
-        from .. import db as _db
-
-        aid = int(self.account["id"])
-        sync_row = _db.one(
-            "SELECT * FROM chatgpt_project_sync WHERE account_id=? AND project_id=?",
-            (aid, int(project_id)),
-        )
-        existing_url = (sync_row or {}).get("chatgpt_project_url") or None
-        saved_hash = (sync_row or {}).get("refs_hash") or ""
-
-        if existing_url and saved_hash == refs_hash and refs_hash:
-            # Refs unchanged: jump straight into the ChatGPT Project without re-uploading
-            proj_url = await self._open_or_create_chatgpt_project(page, project_name, existing_url=existing_url)
-            if proj_url == existing_url:
-                self._log_project_note(
-                    f"استفاده مجدد از رفرنس‌های پروژه «{project_name}» بدون آپلود مجدد ({', '.join(filenames)})"
-                )
-                return proj_url
-            # Saved project URL was missing/deleted on ChatGPT and a fresh project was created: upload refs into it
-            await self._upload_project_files(page, staged_paths, clear_old=False)
-            _db.ex(
-                "INSERT INTO chatgpt_project_sync("
-                "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error"
-                ") VALUES(?,?,?,?,?,?,1,?,NULL) "
-                "ON CONFLICT(account_id, project_id) DO UPDATE SET "
-                "chatgpt_project_url=excluded.chatgpt_project_url, "
-                "chatgpt_project_name=excluded.chatgpt_project_name, "
-                "refs_hash=excluded.refs_hash, "
-                "ref_filenames=excluded.ref_filenames, "
-                "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL",
-                (aid, int(project_id), proj_url, project_name, refs_hash, json.dumps(filenames, ensure_ascii=False), _db.now()),
-            )
-            self._log_project_note(
-                f"پروژه قبلی «{project_name}» یافت نشد؛ پروژه جدید در ChatGPT ساخته و رفرنس‌ها ({', '.join(filenames)}) همگام‌سازی شد."
-            )
-            return proj_url
-
-        # First upload or refs changed -> open/create ChatGPT Project and sync files once
-        proj_url = await self._open_or_create_chatgpt_project(page, project_name, existing_url=existing_url)
-        await self._upload_project_files(page, staged_paths, clear_old=bool(sync_row))
-        _db.ex(
-            "INSERT INTO chatgpt_project_sync("
-            "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error"
-            ") VALUES(?,?,?,?,?,?,1,?,NULL) "
-            "ON CONFLICT(account_id, project_id) DO UPDATE SET "
-            "chatgpt_project_url=excluded.chatgpt_project_url, "
-            "chatgpt_project_name=excluded.chatgpt_project_name, "
-            "refs_hash=excluded.refs_hash, "
-            "ref_filenames=excluded.ref_filenames, "
-            "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL",
-            (aid, int(project_id), proj_url, project_name, refs_hash, json.dumps(filenames, ensure_ascii=False), _db.now()),
-        )
-        self._log_project_note(
-            f"رفرنس‌های پروژه «{project_name}» با نام انگلیسی ({', '.join(filenames)}) در پروژه ChatGPT اکانت «{self.account['name']}» همگام‌سازی شد."
-        )
-        return proj_url
-
-    def _project_recently_failed(self, project_id: int, cooldown_sec: int = 600) -> bool:
-        """True if the Project/@ flow failed for this account within `cooldown_sec`,
-        so following images go straight to direct upload instead of re-failing slowly."""
-        from datetime import datetime
-        from .. import db as _db
-
-        try:
-            row = _db.one(
-                "SELECT supported, last_synced_at FROM chatgpt_project_sync WHERE account_id=? AND project_id=?",
-                (int(self.account["id"]), project_id),
-            )
-            if not row or row.get("supported") != 0 or not row.get("last_synced_at"):
-                return False
-            age = (datetime.now() - datetime.fromisoformat(row["last_synced_at"])).total_seconds()
-            return 0 <= age < cooldown_sec
-        except Exception:
-            return False
-
-    async def _send_with_mentions(self, page, text: str, filenames: list[str]) -> None:
-        """Type @ mentions for each English-named project file, then paste prompt and send."""
-        box = page.locator(self.sel["prompt_box"]).first
-        if not await box.count():
-            raise _ProjectMentionFallback("کادر پرامپت داخل پروژه ChatGPT پیدا نشد")
-        await box.click()
-        await page.wait_for_timeout(200)
-        await page.keyboard.press("Control+A")
-        await page.keyboard.press("Backspace")
-
+    async def _try_mention_file(self, page, box, fname: str, timeout_sec: float = 4.5) -> bool:
+        """Type @<stem> into the prompt box, inspect ChatGPT's mention popover for `fname`,
+        click the matching option if present, or cleanly erase only the typed @<stem>."""
+        stem = Path(fname).stem
         pop_sel = self.sel.get(
             "mention_popover_items",
-            "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], [data-testid*='mention'] button",
+            "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], "
+            "[data-radix-popper-content-wrapper] [role='option'], [data-radix-popper-content-wrapper] button, "
+            "[data-testid*='mention'] button, [data-testid*='typeahead'] [role='option'], [cmdk-item]",
         )
-        for fname in filenames:
-            stem = Path(fname).stem
-            await page.keyboard.type(f"@{stem}", delay=25)
-            matched = False
-            deadline = time.time() + 4.0
-            while time.time() < deadline:
-                items = page.locator(pop_sel)
+        await self._move_caret_to_end(box)
+        await page.keyboard.type("@", delay=20)
+        await page.wait_for_timeout(250)
+        if stem:
+            await page.keyboard.type(stem, delay=25)
+
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            items = page.locator(pop_sel)
+            cnt = 0
+            try:
                 cnt = await items.count()
-                if cnt > 0:
-                    texts: list[str | None] = []
-                    for i in range(min(cnt, 15)):
+            except Exception:
+                cnt = 0
+            if cnt > 0:
+                texts: list[str | None] = []
+                try:
+                    raw_texts = await items.evaluate_all(
+                        """els => els.slice(0, 20).map(el => {
+                            const r = el.getBoundingClientRect();
+                            const st = getComputedStyle(el);
+                            if (r.width === 0 || r.height === 0 || st.visibility === 'hidden' || st.display === 'none') return null;
+                            const img = el.querySelector('img');
+                            return [
+                                el.innerText || '',
+                                el.getAttribute('title') || '',
+                                el.getAttribute('aria-label') || '',
+                                img ? (img.getAttribute('alt') || '') : ''
+                            ].join(' ').trim();
+                        })"""
+                    )
+                    if isinstance(raw_texts, list):
+                        texts = raw_texts
+                except Exception:
+                    for i in range(min(cnt, 20)):
                         item = items.nth(i)
                         try:
                             if not await item.is_visible():
@@ -1117,19 +1017,125 @@ class WebProvider(ChatGPTProvider):
                             texts.append(await item.inner_text())
                         except Exception:
                             texts.append(None)
-                    chosen_idx = pick_mention_index(texts, fname)
-                    if chosen_idx >= 0:
+                chosen_idx = pick_mention_index(texts, fname)
+                if chosen_idx >= 0:
+                    try:
                         await items.nth(chosen_idx).click()
-                        matched = True
-                        break
-                await page.wait_for_timeout(250)
-            if not matched:
-                raise _ProjectMentionFallback(f"انتخاب فایل {fname} از منوی @ در ChatGPT ممکن نشد")
-            await page.keyboard.type(" ", delay=15)
-            await page.wait_for_timeout(200)
+                        await page.wait_for_timeout(150)
+                        await page.keyboard.type(" ", delay=15)
+                        return True
+                    except Exception:
+                        pass
+            await page.wait_for_timeout(250)
 
-        norm_text = text.replace("\r\n", "\n")
+        # Dismiss popover and cleanly remove ONLY the trailing `@<stem>` text range
+        # in ProseMirror/DOM (handles split text nodes & preserves earlier mention chips),
+        # using native execCommand('delete') so ProseMirror updates its internal EditorState,
+        # and falling back to Backspaces if the trailing `@<stem>` remains.
+        try:
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(100)
+        except Exception:
+            pass
+        erased_dom = False
+        try:
+            erased_dom = bool(
+                await box.evaluate(
+                    """(el, target) => {
+                        if (!target) return false;
+                        el.focus();
+                        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                        const nodes = [];
+                        let n;
+                        while ((n = walker.nextNode())) {
+                            if (n.nodeValue) nodes.push(n);
+                        }
+                        if (!nodes.length) return false;
+                        let acc = '';
+                        let startNode = null;
+                        let startOffset = 0;
+                        let endNode = null;
+                        let endOffset = 0;
+                        for (let i = nodes.length - 1; i >= 0; i--) {
+                            const node = nodes[i];
+                            const val = node.nodeValue || '';
+                            if (!endNode) {
+                                const trimmed = val.replace(/\\s+$/, '');
+                                if (!trimmed) continue;
+                                endNode = node;
+                                endOffset = trimmed.length;
+                                acc = trimmed;
+                            } else {
+                                acc = val + acc;
+                            }
+                            if (acc.endsWith(target)) {
+                                const extra = acc.length - target.length;
+                                startNode = node;
+                                startOffset = extra;
+                                break;
+                            }
+                            if (acc.length >= target.length) break;
+                        }
+                        if (!startNode || !endNode) return false;
+                        const range = document.createRange();
+                        range.setStart(startNode, startOffset);
+                        range.setEnd(endNode, endOffset);
+                        const sel = window.getSelection();
+                        if (sel) {
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }
+                        let deleted = false;
+                        try {
+                            deleted = Boolean(document.execCommand && document.execCommand('delete', false));
+                        } catch (e) {
+                            deleted = false;
+                        }
+                        const afterExec = (el.innerText || el.textContent || '').trimEnd();
+                        if (deleted && !afterExec.endsWith(target)) {
+                            return true;
+                        }
+                        range.deleteContents();
+                        if (sel) {
+                            sel.removeAllRanges();
+                            range.collapse(true);
+                            sel.addRange(range);
+                        }
+                        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                        const afterFallback = (el.innerText || el.textContent || '').trimEnd();
+                        return !afterFallback.endsWith(target);
+                    }""",
+                    f"@{stem}",
+                )
+            )
+            if erased_dom:
+                await page.wait_for_timeout(80)
+        except Exception:
+            erased_dom = False
+        if not erased_dom:
+            try:
+                await self._move_caret_to_end(box)
+                for _ in range(len(stem) + 1):
+                    await page.keyboard.press("Backspace")
+                await page.wait_for_timeout(100)
+            except Exception:
+                pass
+        return False
+
+    async def _send_after_mentions(
+        self,
+        page,
+        box,
+        text: str,
+        extra_files: list[str] | None = None,
+    ) -> None:
+        """Upload any missing files without clearing existing @ mention chips, append prompt, and send."""
+        if extra_files:
+            await self._upload_files(page, extra_files)
+
+        await self._move_caret_to_end(box)
         await page.keyboard.press("Shift+Enter")
+        norm_text = text.replace("\r\n", "\n")
         try:
             before_paste_len = len((await box.inner_text()).strip())
         except Exception:
@@ -1166,9 +1172,9 @@ class WebProvider(ChatGPTProvider):
         before_user = await page.locator(user_sel).count()
         send = page.locator(self.sel["send_button"]).first
         clicked = False
-        deadline = time.time() + 60
+        deadline = time.time() + 90
         while time.time() < deadline:
-            await self._check_blockers(page)
+            await self._check_blockers(page, check_policy_refusal=False)
             if await send.count() and await send.is_enabled():
                 await send.click()
                 clicked = True
@@ -1204,173 +1210,192 @@ class WebProvider(ChatGPTProvider):
         project_id = self.settings.get("project_id")
         project_name = (self.settings.get("project_name") or "").strip()
         english_slug = (self.settings.get("english_slug") or "").strip()
-        want_projects = bool(self.settings.get("web_use_chatgpt_projects", True))
-        use_projects = want_projects and bool(project_id) and bool(ref_paths)
-        use_chat_mentions = (
+
+        # One-off edit target for image-to-image corrections: bypasses prepare_named_extra_refs,
+        # @-probing, and uploaded_extra_refs while still reusing base/character refs via @.
+        edit_src_raw = str(self.settings.get("edit_source_path") or "").strip()
+        one_off_uploads = [edit_src_raw] if (edit_src_raw and Path(edit_src_raw).is_file()) else []
+        if one_off_uploads:
+            edit_fname = Path(edit_src_raw).name
+            full_prompt = (
+                f"[EDIT TARGET: The directly attached current draft image ({edit_fname}) is the image to modify — "
+                "keep its layout, characters, and art style and apply ONLY the requested corrections; "
+                "use the other reference images only for style and character consistency.]\n"
+                + full_prompt
+            )
+
+        raw_base = list(self.settings.get("base_ref_paths") or ref_paths or [])
+        base_refs = [str(p) for p in raw_base if p and Path(p).is_file()]
+        base_set = set(base_refs)
+        raw_extra_items = list(self.settings.get("extra_ref_items") or [])
+        extra_items: list[dict] = []
+        seen_extra: set[str] = set()
+        for it in raw_extra_items:
+            p_str = str((it or {}).get("path") or "").strip()
+            if p_str and p_str not in base_set and p_str not in seen_extra and Path(p_str).is_file():
+                seen_extra.add(p_str)
+                extra_items.append({"path": p_str, "tag": str((it or {}).get("tag") or "")})
+        if not extra_items:
+            for ep in (self.settings.get("extra_ref_paths") or []):
+                p_str = str(ep).strip()
+                if p_str and p_str not in base_set and p_str not in seen_extra and Path(p_str).is_file():
+                    seen_extra.add(p_str)
+                    extra_items.append({"path": p_str, "tag": Path(p_str).stem})
+
+        use_mentions = (
             bool(self.settings.get("web_reuse_refs_in_chat", True))
             and bool(project_id)
-            and bool(ref_paths)
+            and bool(base_refs or extra_items)
         )
-        if use_projects:
-            pid_int = int(project_id)
-            aid_int = int(self.account["id"])
-            if self._project_recently_failed(pid_int):
-                use_projects = False  # skip a flow that just failed; retry after the cooldown
-            elif use_chat_mentions:
-                try:
-                    existing_sync = _db.one(
-                        "SELECT supported, chatgpt_project_url, refs_hash FROM chatgpt_project_sync "
-                        "WHERE account_id=? AND project_id=?",
-                        (aid_int, pid_int),
-                    )
-                    if (
-                        existing_sync
-                        and int(existing_sync.get("supported") or 0) == 1
-                        and not (existing_sync.get("chatgpt_project_url") or "").strip()
-                        and bool((existing_sync.get("refs_hash") or "").strip())
-                    ):
-                        use_projects = False
-                except Exception:
-                    pass
 
         async with self._lock():
-            # Image generation is disabled in Temporary Chat on ChatGPT; always open a fresh regular chat.
-            page = await self._new_chat(temporary=False)  # independent tab per image
+            # Always open a fresh, independent regular chat for every image.
+            page = await self._new_chat(temporary=False)
             try:
-                sent_via_project = False
-                staged_paths: list[Path] = []
-                filenames: list[str] = []
-                refs_hash = ""
-                if use_projects:
-                    staged_paths, filenames, refs_hash = skill_loader.prepare_named_refs(
-                        int(project_id), ref_paths=ref_paths, english_slug=english_slug
-                    )
-                    if staged_paths and filenames:
-                        proj_ready = False
-                        try:
-                            await self._ensure_chatgpt_project_and_refs(
-                                page,
-                                int(project_id),
-                                project_name or english_slug or f"Project {project_id}",
-                                staged_paths,
-                                filenames,
-                                refs_hash,
-                            )
-                            proj_ready = True
-                        except (AuthError, BotCheckError, RateLimitError):
-                            raise
-                        except Exception as proj_err:
-                            reason = str(proj_err)[:260]
-                            if use_chat_mentions:
-                                self._log_project_note(
-                                    f"پروژه ChatGPT در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ سوئیچ خودکار به استفاده مجدد با @ در چت معمولی."
-                                )
-                            else:
-                                self._log_project_note(
-                                    f"پروژه/@ در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
-                                )
-                                try:
-                                    _db.ex(
-                                        "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error,last_synced_at) VALUES(?,?,0,?,?) "
-                                        "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error, last_synced_at=excluded.last_synced_at",
-                                        (int(self.account["id"]), int(project_id), reason, _db.now()),
-                                    )
-                                except Exception:
-                                    pass
-                            await self._safe_close_page(page)
-                            page = await self._new_chat(temporary=False)
-                        if proj_ready:
-                            try:
-                                await self._send_with_mentions(page, full_prompt, filenames)
-                                sent_via_project = True
-                            except (AuthError, BotCheckError, RateLimitError):
-                                raise
-                            except Exception as mention_err:
-                                reason = str(mention_err)[:260]
-                                use_chat_mentions = False
-                                self._log_project_note(
-                                    f"پروژه/@ در اکانت «{self.account['name']}» در دسترس نبود ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
-                                )
-                                try:
-                                    _db.ex(
-                                        "INSERT INTO chatgpt_project_sync(account_id,project_id,supported,last_error,last_synced_at) VALUES(?,?,0,?,?) "
-                                        "ON CONFLICT(account_id,project_id) DO UPDATE SET supported=0, last_error=excluded.last_error, last_synced_at=excluded.last_synced_at",
-                                        (int(self.account["id"]), int(project_id), reason, _db.now()),
-                                    )
-                                except Exception:
-                                    pass
-                                await self._safe_close_page(page)
-                                page = await self._new_chat(temporary=False)
-                if not sent_via_project and use_chat_mentions:
-                    if not staged_paths or not filenames:
-                        staged_paths, filenames, refs_hash = skill_loader.prepare_named_refs(
-                            int(project_id), ref_paths=ref_paths, english_slug=english_slug
-                        )
-                    if staged_paths and filenames:
-                        aid = int(self.account["id"])
-                        pid = int(project_id)
-                        sync_row = _db.one(
-                            "SELECT * FROM chatgpt_project_sync WHERE account_id=? AND project_id=?",
-                            (aid, pid),
-                        )
-                        saved_hash = (sync_row or {}).get("refs_hash") or ""
-                        if saved_hash == refs_hash and refs_hash:
-                            if not self._project_recently_failed(pid):
-                                try:
-                                    await self._send_with_mentions(page, full_prompt, filenames)
-                                    sent_via_project = True
-                                    self._log_project_note(
-                                        f"استفاده مجدد از رفرنس‌ها در چت معمولی بدون آپلود مجدد ({', '.join(filenames)})"
-                                    )
-                                except (AuthError, BotCheckError, RateLimitError):
-                                    raise
-                                except Exception as mention_err:
-                                    reason = str(mention_err)[:260]
-                                    self._log_project_note(
-                                        f"فراخوانی @ در چت معمولی اکانت «{self.account['name']}» ممکن نشد ({reason})؛ بازگشت خودکار به آپلود مستقیم رفرنس."
-                                    )
-                                    try:
-                                        _db.ex(
-                                            "UPDATE chatgpt_project_sync SET supported=0, last_error=?, last_synced_at=? "
-                                            "WHERE account_id=? AND project_id=?",
-                                            (reason, _db.now(), aid, pid),
-                                        )
-                                    except Exception:
-                                        pass
-                                    await self._safe_close_page(page)
-                                    page = await self._new_chat(temporary=False)
-                        else:
-                            await self._send(page, full_prompt, [str(p) for p in staged_paths])
-                            try:
-                                _db.ex(
-                                    "INSERT INTO chatgpt_project_sync("
-                                    "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error"
-                                    ") VALUES(?,?,'',?,?,?,1,?,NULL) "
-                                    "ON CONFLICT(account_id, project_id) DO UPDATE SET "
-                                    "chatgpt_project_url='', "
-                                    "chatgpt_project_name=excluded.chatgpt_project_name, "
-                                    "refs_hash=excluded.refs_hash, "
-                                    "ref_filenames=excluded.ref_filenames, "
-                                    "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL",
-                                    (
-                                        aid,
-                                        pid,
-                                        project_name or english_slug or f"Project {pid}",
-                                        refs_hash,
-                                        json.dumps(filenames, ensure_ascii=False),
-                                        _db.now(),
-                                    ),
-                                )
-                            except Exception:
-                                pass
-                            self._log_project_note(
-                                f"رفرنس‌های پروژه با نام انگلیسی ({', '.join(filenames)}) در چت معمولی اکانت «{self.account['name']}» آپلود شد؛ تصاویر بعدی با @ فراخوانی می‌شوند."
-                            )
-                            sent_via_project = True
+                aid = int(self.account["id"])
+                pid = int(project_id) if project_id else 0
+                staged_base: list[Path] = []
+                base_names: list[str] = []
+                extra_names: list[str] = []
+                base_hash = ""
+                needed: list[tuple[Path, str]] = []
 
-                if not sent_via_project:
-                    upload_list = [str(p) for p in staged_paths] if staged_paths else ref_paths
-                    await self._send(page, full_prompt, upload_list)
+                if project_id and (base_refs or extra_items):
+                    if base_refs:
+                        staged_base, base_names, base_hash = skill_loader.prepare_named_refs(
+                            pid, ref_paths=base_refs, english_slug=english_slug
+                        )
+                        needed.extend(zip(staged_base, base_names))
+                    if extra_items:
+                        staged_extras, extra_names = skill_loader.prepare_named_extra_refs(
+                            pid, extra_items, english_slug=english_slug
+                        )
+                        needed.extend(zip(staged_extras, extra_names))
+
+                if use_mentions and needed:
+                    sync_row = _db.one(
+                        "SELECT refs_hash, ref_filenames, uploaded_extra_refs "
+                        "FROM chatgpt_project_sync WHERE account_id=? AND project_id=?",
+                        (aid, pid),
+                    )
+                    known_base_names: set[str] = set()
+                    known_extra_map: dict[str, str] = {}
+                    if sync_row:
+                        try:
+                            raw_bf = json.loads(sync_row.get("ref_filenames") or "[]")
+                            if isinstance(raw_bf, list):
+                                known_base_names = {str(x) for x in raw_bf if x}
+                        except Exception:
+                            known_base_names = set()
+                        try:
+                            raw_ex = json.loads(sync_row.get("uploaded_extra_refs") or "{}")
+                            if isinstance(raw_ex, dict):
+                                known_extra_map = {str(k): str(v) for k, v in raw_ex.items() if k}
+                        except Exception:
+                            known_extra_map = {}
+
+                    base_name_set = set(base_names)
+                    to_probe = [
+                        (sp, fn)
+                        for sp, fn in needed
+                        if (fn in known_base_names if fn in base_name_set else fn in known_extra_map)
+                    ]
+
+                    mentioned_names: list[str] = []
+                    missing_paths: list[str] = []
+                    box = None
+                    if to_probe:
+                        box = page.locator(self.sel["prompt_box"]).first
+                        await box.click()
+                        await page.wait_for_timeout(150)
+                        await page.keyboard.press("Control+A")
+                        await page.keyboard.press("Backspace")
+
+                    probe_idx = 0
+                    for staged_path, fname in needed:
+                        already_uploaded = (
+                            (fname in known_base_names)
+                            if fname in base_name_set
+                            else (fname in known_extra_map)
+                        )
+                        if not already_uploaded:
+                            # Never uploaded on this account yet (or content hash changed) -> skip wasteful @ probe
+                            missing_paths.append(str(staged_path))
+                            continue
+                        found_m = await self._try_mention_file(
+                            page,
+                            box,
+                            fname,
+                            timeout_sec=5.0 if probe_idx == 0 else 3.5,
+                        )
+                        probe_idx += 1
+                        if found_m:
+                            mentioned_names.append(fname)
+                        else:
+                            missing_paths.append(str(staged_path))
+
+                    all_uploads = one_off_uploads + missing_paths
+                    if mentioned_names:
+                        await self._send_after_mentions(
+                            page,
+                            box,
+                            full_prompt,
+                            extra_files=all_uploads or None,
+                        )
+                    else:
+                        await self._send(page, full_prompt, all_uploads or None)
+
+                    # Record uploaded base filenames + extra ref hashes so future chats reuse via @ with 0 uploads
+                    # (never record one-off edit_source_path files).
+                    now_ts = _db.now()
+                    merged_base_names = sorted(known_base_names | set(base_names)) if base_names else sorted(known_base_names)
+                    for en in extra_names:
+                        known_extra_map[en] = now_ts
+                    # Cap stored extra refs map so JSON stays compact over long projects
+                    if len(known_extra_map) > 200:
+                        for old_k in sorted(known_extra_map, key=lambda k: known_extra_map[k])[:-200]:
+                            known_extra_map.pop(old_k, None)
+                    try:
+                        _db.ex(
+                            "INSERT INTO chatgpt_project_sync("
+                            "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error, uploaded_extra_refs"
+                            ") VALUES(?,?,'',?,?,?,1,?,NULL,?) "
+                            "ON CONFLICT(account_id, project_id) DO UPDATE SET "
+                            "chatgpt_project_url='', "
+                            "chatgpt_project_name=excluded.chatgpt_project_name, "
+                            "refs_hash=CASE WHEN excluded.refs_hash!='' THEN excluded.refs_hash ELSE chatgpt_project_sync.refs_hash END, "
+                            "ref_filenames=excluded.ref_filenames, "
+                            "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL, "
+                            "uploaded_extra_refs=excluded.uploaded_extra_refs",
+                            (
+                                aid,
+                                pid,
+                                project_name or english_slug or f"Project {pid}",
+                                base_hash,
+                                json.dumps(merged_base_names, ensure_ascii=False),
+                                now_ts,
+                                json.dumps(known_extra_map, ensure_ascii=False),
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+                    if mentioned_names and not missing_paths:
+                        self._log_project_note(
+                            f"چت جدید اکانت «{self.account['name']}»: هر {len(mentioned_names)} رفرنس با @ فراخوانی شد (۰ آپلود)."
+                        )
+                    elif mentioned_names and missing_paths:
+                        self._log_project_note(
+                            f"چت جدید اکانت «{self.account['name']}»: {len(mentioned_names)} رفرنس با @ فراخوانی شد و فقط {len(missing_paths)} فایل جدید آپلود شد."
+                        )
+                    else:
+                        self._log_project_note(
+                            f"چت جدید اکانت «{self.account['name']}»: {len(missing_paths)} فایل رفرنس آپلود شد (تصاویر بعدی با @ بررسی می‌شوند)."
+                        )
+                else:
+                    upload_list = [str(p) for p, _ in needed] if needed else list(ref_paths or [])
+                    all_uploads = one_off_uploads + upload_list
+                    await self._send(page, full_prompt, all_uploads or None)
 
                 deadline = time.time() + timeout
                 last_src, stable_since = None, 0.0
@@ -1402,10 +1427,14 @@ class WebProvider(ChatGPTProvider):
                             continue
                         reply = await self._extract_last_assistant_text(page)
                         if not streaming and reply.strip():
+                            # Fail fast on content policy refusal (no 20s wait or blind retries)
+                            refusal = self._match_policy_refusal(reply)
+                            if refusal:
+                                raise PolicyRefusalError(f"رد درخواست به دلیل قوانین محتوا: {refusal}")
+                            if self._match_rate_limit(reply):
+                                raise RateLimitError(f"محدودیت ChatGPT: {reply[:220]}")
                             finished_no_img_since = finished_no_img_since or time.time()
                             if time.time() - finished_no_img_since > 20:
-                                if self._match_rate_limit(reply):
-                                    raise RateLimitError(f"محدودیت ChatGPT: {reply[:220]}")
                                 dbg = await self._save_debug_screenshot(page, "no_image")
                                 raise ProviderError(
                                     f"پاسخ ChatGPT بدون تصویر تمام شد: {reply[:240]}" + (f" (اسکرین‌شات: {dbg})" if dbg else "")
@@ -1415,7 +1444,7 @@ class WebProvider(ChatGPTProvider):
                     await page.wait_for_timeout(2000)
                 dbg = await self._save_debug_screenshot(page, "image_timeout")
                 raise ProviderError("تصویر در زمان مقرر ساخته نشد" + (f" (اسکرین‌شات: {dbg})" if dbg else ""))
-            except (AuthError, BotCheckError, RateLimitError, ProviderError):
+            except (AuthError, BotCheckError, RateLimitError, PolicyRefusalError, ProviderError):
                 raise
             except Exception as e:
                 if self._is_disconnect_err(e):
@@ -1426,41 +1455,62 @@ class WebProvider(ChatGPTProvider):
                 await self._safe_close_page(page)
 
     async def _fetch(self, page, src: str) -> bytes:
-        # First try in-page fetch with browser cookies (handles blob:, data:, and authenticated estuary/content URLs)
-        try:
-            b64 = await page.evaluate(
-                """async (u) => {
-                    const res = await fetch(u, { credentials: 'include' });
-                    if (!res.ok) throw new Error('HTTP ' + res.status);
-                    const b = await res.blob();
-                    return await new Promise((resolve, reject) => {
-                        const fr = new FileReader();
-                        fr.onload = () => resolve(String(fr.result).split(',')[1]);
-                        fr.onerror = () => reject(new Error('FileReader error'));
-                        fr.readAsDataURL(b);
-                    });
-                }""",
-                src,
-            )
-            if b64:
-                return base64.b64decode(b64)
-        except Exception:
-            pass
-        # Fallback 1: Playwright request context
-        if not (src.startswith("blob:") or src.startswith("data:")):
+        for attempt in range(3):
+            # 1) In-page fetch with browser cookies (handles blob:, data:, and authenticated estuary/content URLs)
             try:
-                r = await page.request.get(src)
-                if r.ok:
-                    return await r.body()
+                b64 = await page.evaluate(
+                    """async (u) => {
+                        const res = await fetch(u, { credentials: 'include' });
+                        if (!res.ok) throw new Error('HTTP ' + res.status);
+                        const b = await res.blob();
+                        return await new Promise((resolve, reject) => {
+                            const fr = new FileReader();
+                            fr.onload = () => resolve(String(fr.result).split(',')[1]);
+                            fr.onerror = () => reject(new Error('FileReader error'));
+                            fr.readAsDataURL(b);
+                        });
+                    }""",
+                    src,
+                )
+                if b64:
+                    return base64.b64decode(b64)
             except Exception:
                 pass
-        # Fallback 2: Screenshot the rendered generated image element directly
-        try:
-            loc = page.locator(f"img[src='{src}'], img[currentSrc='{src}']").last
-            if await loc.count():
-                return await loc.screenshot(timeout=10000)
-        except Exception:
-            pass
+            # 2) Playwright request context
+            if not (src.startswith("blob:") or src.startswith("data:")):
+                try:
+                    r = await page.request.get(src)
+                    if r.ok:
+                        return await r.body()
+                except Exception:
+                    pass
+            # 3) Screenshot the rendered generated <img> directly via JS match (avoids invalid CSS img[currentSrc=...])
+            handle = None
+            try:
+                handle = await page.evaluate_handle(
+                    """(u) => {
+                        const imgs = Array.from(document.querySelectorAll('img'));
+                        for (let i = imgs.length - 1; i >= 0; i--) {
+                            const im = imgs[i];
+                            if (im.currentSrc === u || im.src === u) return im;
+                        }
+                        return null;
+                    }""",
+                    src,
+                )
+                el = handle.as_element() if handle else None
+                if el is not None:
+                    return await el.screenshot(timeout=10000)
+            except Exception:
+                pass
+            finally:
+                if handle is not None:
+                    try:
+                        await handle.dispose()
+                    except Exception:
+                        pass
+            if attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
         raise ProviderError("دانلود تصویر ساخته‌شده از ChatGPT ناموفق بود")
 
 
@@ -1470,6 +1520,33 @@ _login_watchers: dict[int, asyncio.Task] = {}
 def is_watching_login(aid: int) -> bool:
     t = _login_watchers.get(int(aid))
     return bool(t and not t.done())
+
+
+async def close_idle_browser(account: dict) -> bool:
+    """Gracefully save session_state.json and close an idle worker-used Chrome browser via CDP Browser.close."""
+    profile = _resolve_profile_dir(account)
+    port = _read_devtools_port(profile) or cdp_port_for(account)
+    if not await _cdp_alive(port):
+        return False
+    from playwright.async_api import async_playwright
+
+    pw = None
+    try:
+        pw = await async_playwright().start()
+        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=5000)
+        if browser.contexts:
+            await _save_session_state(browser.contexts[0], profile)
+        cdp = await browser.new_browser_cdp_session()
+        await cdp.send("Browser.close")
+        return True
+    except Exception:
+        return False
+    finally:
+        if pw is not None:
+            try:
+                await pw.stop()
+            except Exception:
+                pass
 
 
 async def _inspect_cdp_session(browser) -> tuple[bool, str | None]:

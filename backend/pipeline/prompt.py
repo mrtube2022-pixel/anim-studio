@@ -5,15 +5,19 @@ from .. import db
 from ..config import PLACEHOLDER
 
 
-def active_rules(scope: str, limit: int, project_id: int = 1) -> list[dict]:
+def active_rules(scope: str, limit: int, project_id: int = 1, query_text: str = "") -> list[dict]:
+    if (query_text or "").strip():
+        from . import memory
+
+        return memory.retrieve_relevant_rules(project_id, query_text, scope, limit=limit)
     return db.q(
         "SELECT * FROM rules WHERE enabled=1 AND project_id=? AND scope IN (?, 'both') ORDER BY weight DESC, id DESC LIMIT ?",
         (project_id, scope, limit),
     )
 
 
-def rules_block(scope: str, limit: int, project_id: int = 1) -> str:
-    rules = active_rules(scope, limit, project_id=project_id)
+def rules_block(scope: str, limit: int, project_id: int = 1, query_text: str = "") -> str:
+    rules = active_rules(scope, limit, project_id=project_id, query_text=query_text)
     if not rules:
         return ""
     dos = [r["text"] for r in rules if r["type"] == "do"]
@@ -26,11 +30,11 @@ def rules_block(scope: str, limit: int, project_id: int = 1) -> str:
     return "\n".join(parts)
 
 
-def build_image_prompt(template: str, frame_text: str, limit: int, project_id: int = 1) -> str:
+def build_image_prompt(template: str, frame_text: str, limit: int, project_id: int = 1, query_text: str = "") -> str:
     """Only (موضوع) is replaced; the fixed template is never altered elsewhere.
     Image-scope rules are appended INSIDE the subject text."""
     subject = frame_text.strip()
-    rb = rules_block("image", limit, project_id=project_id)
+    rb = rules_block("image", limit, project_id=project_id, query_text=query_text)
     if rb:
         subject = f"{subject}\n{rb}"
     if PLACEHOLDER not in template:

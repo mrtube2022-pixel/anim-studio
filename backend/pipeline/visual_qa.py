@@ -6,10 +6,12 @@ technical QA on any error or timeout.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,7 @@ def _dhash_bits(img) -> int:
     from PIL import Image
 
     small = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
-    px = list(small.getdata())
+    px = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
     bits = 0
     for row in range(8):
         base = row * 9
@@ -244,11 +246,96 @@ def _parse_qa_json(text: str) -> dict[str, Any] | None:
         return None
 
 
+_DIRECTIVE_MARKERS = (
+    "[character ref:",
+    "[object ref:",
+    "[user revision",
+    "user_fix:",
+    "[qa fix",
+    "[edit target:",
+    "[ref roles:",
+)
+
+
+def _truncate_prompt_preserving_directives(prompt: str, max_main: int = 700, max_directives: int = 900) -> str:
+    """Trim the main scene text without chopping off [Character ref: ...] or USER_FIX: lines."""
+    raw = (prompt or "").strip()
+    if not raw:
+        return ""
+    main_lines: list[str] = []
+    dir_lines: list[str] = []
+    for line in raw.splitlines():
+        low = line.strip().lower()
+        if any(m in low for m in _DIRECTIVE_MARKERS):
+            dir_lines.append(line.strip())
+        else:
+            main_lines.append(line)
+    main_txt = "\n".join(main_lines).strip()[:max_main]
+    if not dir_lines:
+        return main_txt
+    dir_txt = "\n".join(dir_lines)[:max_directives]
+    return f"{main_txt}\n{dir_txt}" if main_txt else dir_txt
+
+
+def _select_qa_ref_paths(
+    ref_paths: list[str] | None = None,
+    base_ref_paths: list[str] | None = None,
+    extra_ref_paths: list[str] | None = None,
+) -> tuple[list[Path], int, int]:
+    """Select 1 base style ref + up to 2 extra character/object refs (never blindly slicing ref_paths[:2])."""
+    picked: list[Path] = []
+    seen: set[str] = set()
+    base_count = 0
+    extra_count = 0
+
+    if base_ref_paths is not None or extra_ref_paths is not None:
+        for rp in (base_ref_paths or []):
+            if base_count >= 1:
+                break
+            if not rp:
+                continue
+            p = Path(rp)
+            key = str(p)
+            if p.is_file() and key not in seen:
+                seen.add(key)
+                picked.append(p)
+                base_count += 1
+        for rp in (extra_ref_paths or []):
+            if extra_count >= 2:
+                break
+            if not rp:
+                continue
+            p = Path(rp)
+            key = str(p)
+            if p.is_file() and key not in seen:
+                seen.add(key)
+                picked.append(p)
+                extra_count += 1
+        return picked, base_count, extra_count
+
+    for rp in (ref_paths or []):
+        if len(picked) >= 3:
+            break
+        if not rp:
+            continue
+        p = Path(rp)
+        key = str(p)
+        if p.is_file() and key not in seen:
+            seen.add(key)
+            picked.append(p)
+    if picked:
+        base_count = 1
+        extra_count = max(0, len(picked) - 1)
+    return picked, base_count, extra_count
+
+
 async def _api_vision_qa(
     image_path: Path,
     prompt: str,
     ref_paths: list[str] | None = None,
     rules: list[dict] | None = None,
+    base_ref_paths: list[str] | None = None,
+    extra_ref_paths: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Optional API vision check using enabled Gemini/OpenAI API keys (never Web ChatGPT)."""
     import httpx
@@ -265,14 +352,17 @@ async def _api_vision_qa(
         '"hint": "short Persian hint", "fix_prompt": "concise English fix instruction if score < 8 else empty"}'
     )
     b64 = _make_thumb_b64(image_path, max_side=512)
+    selected_refs, base_cnt, extra_cnt = _select_qa_ref_paths(
+        ref_paths=ref_paths,
+        base_ref_paths=base_ref_paths,
+        extra_ref_paths=extra_ref_paths,
+    )
     ref_b64s: list[str] = []
-    for rp in (ref_paths or [])[:2]:
-        rpath = Path(rp)
-        if rpath.is_file():
-            try:
-                ref_b64s.append(_make_thumb_b64(rpath, max_side=384))
-            except Exception:
-                continue
+    for rpath in selected_refs:
+        try:
+            ref_b64s.append(_make_thumb_b64(rpath, max_side=384))
+        except Exception:
+            continue
 
     rules_block = ""
     if rules:
@@ -284,42 +374,56 @@ async def _api_vision_qa(
         if lines:
             rules_block = "\n\nProject rules:\n" + "\n".join(lines)
 
-    clean_prompt = (prompt or "").strip()[:700]
+    clean_prompt = _truncate_prompt_preserving_directives(prompt)
     user_text = f"Target prompt:\n{clean_prompt}{rules_block}"
     if ref_b64s:
-        user_text += f"\n\n({len(ref_b64s)} project reference image(s) follow the generated frame.)"
+        if base_cnt and extra_cnt:
+            user_text += (
+                f"\n\n({len(ref_b64s)} reference image(s) follow the generated frame: "
+                f"{base_cnt} base style ref + {extra_cnt} character/object ref(s).)"
+            )
+        else:
+            user_text += f"\n\n({len(ref_b64s)} project reference image(s) follow the generated frame.)"
 
     gem_acct = db.one(
         "SELECT api_key FROM accounts WHERE kind='gemini' AND enabled=1 AND status='ok' "
         "AND TRIM(COALESCE(api_key,''))!='' ORDER BY priority, id LIMIT 1"
     )
     if gem_acct:
-        key = str(gem_acct["api_key"]).strip()
-        model = str(db.get_setting("gemini_text_model") or "gemini-2.5-flash")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-        parts: list[dict[str, Any]] = [
-            {"text": f"{qa_sys}\n\n{user_text}"},
-            {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
-        ]
-        for rb in ref_b64s:
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": rb}})
-        payload = {
-            "contents": [{"parts": parts}],
-            "generationConfig": {"temperature": 0.1},
-        }
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            r = await client.post(url, json=payload)
-            if r.status_code == 200:
-                data = r.json()
-                txt = "".join(
-                    part.get("text", "")
-                    for cand in data.get("candidates", [])
-                    for part in (cand.get("content") or {}).get("parts", [])
+        try:
+            from google import genai
+            from ..providers.gemini_provider import GeminiAPIProvider, _DEPRECATED_TEXT_MODELS
+
+            key = str(gem_acct["api_key"]).strip()
+            model = str(db.get_setting("gemini_text_model") or "gemini-4-hydrogen").strip()
+            if model in _DEPRECATED_TEXT_MODELS or model.startswith(("gemini-1.5-", "gemini-2.0-", "gemini-2.5-")):
+                model = "gemini-4-hydrogen"
+            parts: list[dict[str, Any]] = [
+                {"type": "text", "text": user_text},
+                {"type": "image", "mime_type": "image/jpeg", "data": b64},
+            ]
+            for rb in ref_b64s:
+                parts.append({"type": "image", "mime_type": "image/jpeg", "data": rb})
+
+            def _call_gemini_qa():
+                client = genai.Client(api_key=key, http_options={"timeout": 25_000})
+                return client.interactions.create(
+                    model=model,
+                    system_instruction=qa_sys,
+                    input=parts,
+                    generation_config={"temperature": 0.1},
+                    store=False,
                 )
-                parsed = _parse_qa_json(txt)
-                if parsed:
-                    parsed["provider"] = "gemini_vision"
-                    return parsed
+
+            resp = await asyncio.to_thread(_call_gemini_qa)
+            txt = GeminiAPIProvider._extract_text(resp)
+            parsed = _parse_qa_json(txt)
+            if parsed:
+                parsed["provider"] = "gemini_vision"
+                return parsed
+        except Exception:
+            # Fall back to OpenAI Vision (if configured) or local technical QA
+            pass
 
     oai_acct = db.one(
         "SELECT api_key FROM accounts WHERE kind='api' AND enabled=1 AND status='ok' "
@@ -368,6 +472,8 @@ async def evaluate_image(
     project_id: int | None = None,
     plan_id: int | None = None,
     ref_paths: list[str] | None = None,
+    base_ref_paths: list[str] | None = None,
+    extra_ref_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run local technical QA + optional reference-aware API vision QA, persisting result on `images`."""
     if project_id is None or plan_id is None:
@@ -382,14 +488,29 @@ async def evaluate_image(
             if project_id is None:
                 project_id = int(meta["project_id"])
 
+    resolved_base: list[str] | None = list(base_ref_paths) if base_ref_paths is not None else None
+    resolved_extra: list[str] | None = list(extra_ref_paths) if extra_ref_paths is not None else None
     resolved_refs = list(ref_paths) if ref_paths is not None else []
-    if not resolved_refs and project_id is not None:
+    if resolved_base is None and project_id is not None:
         try:
             from .. import skill_loader
 
-            resolved_refs = skill_loader.get_refs(int(project_id))
+            proj_base = list(skill_loader.get_refs(int(project_id)))
+            if resolved_refs:
+                base_set = {os.path.normcase(os.path.normpath(r)) for r in proj_base}
+                resolved_base = [r for r in resolved_refs if os.path.normcase(os.path.normpath(r)) in base_set] or proj_base
+                if resolved_extra is None:
+                    resolved_extra = [r for r in resolved_refs if os.path.normcase(os.path.normpath(r)) not in base_set]
+            else:
+                resolved_base = proj_base
+                resolved_refs = list(proj_base)
         except Exception:
-            resolved_refs = []
+            if not resolved_refs:
+                resolved_refs = []
+    elif not resolved_refs and (resolved_base or resolved_extra):
+        resolved_refs = list(resolved_base or []) + [
+            r for r in (resolved_extra or []) if r not in set(resolved_base or [])
+        ]
 
     sibling_paths: list[str] = []
     if plan_id is not None:
@@ -402,7 +523,8 @@ async def evaluate_image(
     rules: list[dict] = []
     if project_id is not None:
         rules = db.q(
-            "SELECT type, text FROM rules WHERE project_id=? AND enabled=1 ORDER BY weight DESC, id DESC LIMIT 10",
+            "SELECT type, text FROM rules WHERE project_id=? AND enabled=1 AND scope IN ('image', 'both') "
+            "ORDER BY weight DESC, id DESC LIMIT 10",
             (int(project_id),),
         )
 
@@ -410,7 +532,7 @@ async def evaluate_image(
         Path(image_path),
         target_width=target_width,
         target_height=target_height,
-        ref_paths=resolved_refs,
+        ref_paths=resolved_base or resolved_refs,
         sibling_paths=sibling_paths,
     )
     if allow_api_vision and res["score"] >= 3.0 and Path(image_path).is_file():
@@ -420,6 +542,8 @@ async def evaluate_image(
                 prompt,
                 ref_paths=resolved_refs,
                 rules=rules,
+                base_ref_paths=resolved_base,
+                extra_ref_paths=resolved_extra,
             )
             if vis:
                 # Blend vision (75%) with technical check (25%)

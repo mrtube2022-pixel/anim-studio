@@ -19,13 +19,29 @@
   "rate_limit_markers": [
     "You've hit the", "you've reached", "hit the plus plan limit", "hit the free plan limit",
     "image generation limit", "limit for creating images", "too many requests",
+    "file upload limit", "upload limit", "reached your upload limit",
+    "can't upload more", "cannot upload more", "unable to upload", "too many files",
     "try again later", "try again in", "try again after", "reached our limit",
-    "rate limit", "wait until", "محدودیت", "سقف تولید", "به حد مجاز", "بعداً دوباره"
+    "rate limit", "wait until",
+    "محدودیت تعداد", "محدودیت تولید", "محدودیت مصرف", "محدودیت استفاده", "محدودیت پیام", "محدودیت حساب", "محدودیت پلن",
+    "محدودیت آپلود", "سقف آپلود", "سقف تولید", "به حد مجاز", "بعداً دوباره"
+  ],
+  "policy_refusal_markers": [
+    "content policy", "usage policies", "safety guidelines", "content guidelines",
+    "violates our", "against our policies", "against our content",
+    "doesn't follow our content", "does not follow our content",
+    "can't generate this image", "cannot generate this image", "unable to generate this image",
+    "can't create this image", "cannot create this image", "unable to create this image",
+    "i can't fulfill this request", "i cannot fulfill this request",
+    "سیاست محتوا", "سیاست‌های محتوا", "قوانین محتوا", "خط‌مشی محتوا",
+    "قوانین ایمنی ما", "سیاست‌های ایمنی", "خط‌مشی ایمنی",
+    "مغایر با قوانین محتوا", "مغایر با قوانین ما", "مغایر با خط‌مشی",
+    "قادر به ساخت این تصویر نیستم", "نمی‌توانم این تصویر را بسازم", "امکان ساخت این تصویر وجود ندارد"
   ],
   "projects_new_button": "button:has-text('New project'), [data-testid*='new-project'], a:has-text('New project'), button[aria-label*='New project']",
   "projects_modal_input": "[role='dialog'] input[type='text'], [role='dialog'] input:not([type='hidden']):not([type='file'])",
   "projects_modal_submit": "[role='dialog'] button:has-text('Create project'), [role='dialog'] button:has-text('Create'), [role='dialog'] button[type='submit']",
   "project_files_button": "button:has-text('Project files'), button:has-text('Add files'), button:has-text('Files'), [data-testid*='project-files']",
   "project_files_input": "[role='dialog'] input[type='file'], input[type='file']",
-  "mention_popover_items": "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], [data-testid*='mention'] button, [data-testid*='typeahead'] [role='option']"
+  "mention_popover_items": "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], [data-radix-popper-content-wrapper] [role='option'], [data-radix-popper-content-wrapper] button, [data-testid*='mention'] button, [data-testid*='typeahead'] [role='option'], [cmdk-item]"
 }

@@ -3,6 +3,8 @@ import {
   AlertCircle,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clapperboard,
   Clock,
@@ -105,18 +107,43 @@ function ImageCard({
   img: PlanImage;
   planNum: number;
   aspectStyle?: string;
-  onZoom: (url: string, caption: string) => void;
+  onZoom: (url: string, caption: string, imageId?: number) => void;
   onRefresh: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }) {
   const [comment, setComment] = useState(img.comment || "");
   const [busy, setBusy] = useState(false);
+  const [rejectMode, setRejectMode] = useState(false);
+  const [saveAsRule, setSaveAsRule] = useState(false);
+  const [editCurrentImage, setEditCurrentImage] = useState(true);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
 
-  async function submitReview(review: "approved" | "rejected") {
+  useEffect(() => {
+    if (!rejectMode && document.activeElement !== commentInputRef.current) {
+      setComment(img.comment || "");
+    }
+  }, [img.comment, rejectMode]);
+
+  useEffect(() => {
+    if (rejectMode) {
+      setTimeout(() => commentInputRef.current?.focus(), 20);
+    }
+  }, [rejectMode]);
+
+  async function submitReview(
+    review: "approved" | "rejected",
+    opts?: { regenerate?: boolean; save_as_rule?: boolean; edit_current_image?: boolean }
+  ) {
     setBusy(true);
     try {
-      const next = img.review === review && comment === (img.comment || "") ? "pending" : review;
-      await api.reviewImage(img.id, next, comment);
+      const isPlainToggle =
+        !opts?.regenerate &&
+        review === img.review &&
+        comment === (img.comment || "") &&
+        review === "approved";
+      const next = isPlainToggle ? "pending" : review;
+      await api.reviewImage(img.id, next, comment.trim(), opts);
+      setRejectMode(false);
       onRefresh();
       if (next === "approved") {
         onNotify(
@@ -124,14 +151,32 @@ function ImageCard({
             ? "تصویر تایید شد و به قوانین و حافظه یادگیری ایجنت (LLM و MCP) اضافه گردید ✓"
             : "تصویر تایید شد و به حافظه یادگیری ایجنت (LLM و MCP) اضافه گردید ✓"
         );
-      } else if (comment.trim() && next === "rejected") {
-        onNotify("رد شد و به فهرست نبایدها و حافظه ایجنت اضافه گردید.");
+      } else if (next === "rejected" && opts?.regenerate) {
+        onNotify(
+          opts.save_as_rule
+            ? "تصویر با اصلاحات شما در صف بازتولید قرار گرفت و در قوانین پروژه ذخیره شد ✓"
+            : "تصویر با اصلاحات شما در صف بازتولید قرار گرفت ✓"
+        );
+      } else if (next === "rejected") {
+        onNotify(
+          opts?.save_as_rule && comment.trim()
+            ? "رد شد و در قوانین همیشگی پروژه ذخیره شد."
+            : "تصویر رد شد."
+        );
       }
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
       setBusy(false);
     }
+  }
+
+  function onDislikeClick() {
+    if (rejectMode && img.review === "rejected" && !comment.trim()) {
+      setRejectMode(false);
+      return;
+    }
+    setRejectMode(true);
   }
 
   async function regen(fixHint?: string) {
@@ -181,7 +226,7 @@ function ImageCard({
       <div
         className="img-frame"
         style={aspectStyle ? { aspectRatio: aspectStyle } : undefined}
-        onClick={() => img.url && onZoom(img.url, `پلان ${planNum} — تصویر ${img.idx}`)}
+        onClick={() => img.url && onZoom(img.url, `پلان ${planNum} — تصویر ${img.idx}`, img.id)}
         title={img.url ? "بزرگ‌نمایی" : undefined}
       >
         {img.status === "done" && img.url ? (
@@ -207,7 +252,11 @@ function ImageCard({
         ) : img.status === "running" ? (
           <div className="img-placeholder">
             <Loader2 size={22} className="spin" />
-            <span>در حال ساخت تصویر {img.idx}...</span>
+            <span>
+              {(img.regen_hint || "").startsWith("USER_FIX:")
+                ? `در حال بازتولید تصویر ${img.idx} با اصلاحیه شما...`
+                : `در حال ساخت تصویر ${img.idx}...`}
+            </span>
           </div>
         ) : img.status === "failed" ? (
           <div className="img-placeholder" style={{ color: "var(--bad)" }}>
@@ -218,7 +267,11 @@ function ImageCard({
         ) : (
           <div className="img-placeholder">
             <Clock size={20} />
-            <span>در صف انتظار (تصویر {img.idx})</span>
+            <span>
+              {(img.regen_hint || "").startsWith("USER_FIX:")
+                ? `در صف بازتولید با اصلاحیه شما (تصویر ${img.idx})`
+                : `در صف انتظار (تصویر ${img.idx})`}
+            </span>
           </div>
         )}
       </div>
@@ -235,10 +288,10 @@ function ImageCard({
               <ThumbsUp size={14} /> تایید
             </button>
             <button
-              className={`sm bad-btn ${img.review === "rejected" ? "active" : ""}`}
+              className={`sm bad-btn ${img.review === "rejected" || rejectMode ? "active" : ""}`}
               disabled={busy || img.status !== "done"}
-              onClick={() => submitReview("rejected")}
-              title="رد تصویر"
+              onClick={onDislikeClick}
+              title="رد تصویر و اصلاح"
             >
               <ThumbsDown size={14} /> رد
             </button>
@@ -277,25 +330,132 @@ function ImageCard({
           </div>
         </div>
 
-        <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-          <input
-            type="text"
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder="یادداشت..."
-            style={{ padding: "6px 10px", fontSize: 13 }}
-          />
-          {comment !== (img.comment || "") && img.review !== "pending" && (
-            <button
-              className="sm primary"
-              disabled={busy}
-              onClick={() => submitReview(img.review as "approved" | "rejected")}
-              title="ذخیره نظر"
-            >
-              <Check size={14} />
-            </button>
-          )}
-        </div>
+        {rejectMode ? (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              padding: 8,
+              borderRadius: 8,
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <input
+              ref={commentInputRef}
+              type="text"
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && comment.trim() && !busy) {
+                  e.preventDefault();
+                  submitReview("rejected", {
+                    regenerate: true,
+                    save_as_rule: saveAsRule,
+                    edit_current_image: editCurrentImage,
+                  });
+                } else if (e.key === "Escape") {
+                  setRejectMode(false);
+                }
+              }}
+              placeholder="توضیح اصلاح را بنویسید (مثلاً: کلاه قرمز شود)..."
+              style={{ padding: "6px 10px", fontSize: 12.5 }}
+            />
+            <div className="spread" style={{ gap: 6, flexWrap: "wrap" }}>
+              <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontSize: 11.5,
+                    color: "var(--muted)",
+                    cursor: "pointer",
+                    margin: 0,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={editCurrentImage}
+                    onChange={(e) => setEditCurrentImage(e.target.checked)}
+                  />
+                  ویرایش همین تصویر
+                </label>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontSize: 11.5,
+                    color: "var(--muted)",
+                    cursor: "pointer",
+                    margin: 0,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={saveAsRule}
+                    onChange={(e) => setSaveAsRule(e.target.checked)}
+                  />
+                  ذخیره در قوانین همیشگی پروژه
+                </label>
+              </div>
+              <div className="row" style={{ gap: 4 }}>
+                <button
+                  type="button"
+                  className="sm ghost"
+                  disabled={busy}
+                  onClick={() => submitReview("rejected", { regenerate: false, save_as_rule: saveAsRule })}
+                  style={{ minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                >
+                  فقط رد
+                </button>
+                <button
+                  type="button"
+                  className="sm primary"
+                  disabled={busy || !comment.trim()}
+                  onClick={() =>
+                    submitReview("rejected", {
+                      regenerate: true,
+                      save_as_rule: saveAsRule,
+                      edit_current_image: editCurrentImage,
+                    })
+                  }
+                  style={{ minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                >
+                  {busy ? <Loader2 size={12.5} className="spin" /> : <RefreshCw size={12.5} />}
+                  اصلاح و ساخت مجدد
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+            <input
+              ref={commentInputRef}
+              type="text"
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              placeholder="یادداشت..."
+              style={{ padding: "6px 10px", fontSize: 13 }}
+            />
+            {comment !== (img.comment || "") && img.review !== "pending" && (
+              <button
+                className="sm primary"
+                disabled={busy}
+                onClick={() =>
+                  submitReview(img.review as "approved" | "rejected", {
+                    save_as_rule: img.review === "approved" ? undefined : saveAsRule,
+                  })
+                }
+                title="ذخیره نظر"
+              >
+                <Check size={14} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -320,8 +480,71 @@ export function Gallery({
   onNotify,
 }: Props) {
   const currentStage: 3 | 4 | 5 = activeStage ?? (focusStage === 4 || focusStage === 5 ? focusStage : 3);
-  const [zoom, setZoom] = useState<{ url: string; caption: string } | null>(null);
+  const [zoom, setZoom] = useState<{ url: string; caption: string; imageId?: number } | null>(null);
+  const [lightboxBusy, setLightboxBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+
+  const lightboxItems = episode.plans.flatMap((p) =>
+    (p.images || [])
+      .filter((im) => im.status === "done" && Boolean(im.url))
+      .map((im) => ({
+        id: im.id,
+        url: im.url!,
+        caption: `پلان ${p.number} — تصویر ${im.idx}`,
+        review: im.review,
+        comment: im.comment || "",
+      }))
+  );
+  const lightboxIdx =
+    zoom?.imageId != null ? lightboxItems.findIndex((item) => item.id === zoom.imageId) : -1;
+  const activeLightboxItem = lightboxIdx >= 0 ? lightboxItems[lightboxIdx] : null;
+  const lightboxStateRef = useRef({ items: lightboxItems, idx: lightboxIdx });
+  lightboxStateRef.current = { items: lightboxItems, idx: lightboxIdx };
+
+  function stepLightbox(delta: number) {
+    const { items, idx } = lightboxStateRef.current;
+    if (idx < 0 || items.length <= 1) return;
+    const nextIdx = (idx + delta + items.length) % items.length;
+    const next = items[nextIdx];
+    setZoom({ url: next.url, caption: next.caption, imageId: next.id });
+  }
+
+  async function approveLightboxItem() {
+    if (!activeLightboxItem || lightboxBusy) return;
+    setLightboxBusy(true);
+    try {
+      const nextReview = activeLightboxItem.review === "approved" ? "pending" : "approved";
+      await api.reviewImage(activeLightboxItem.id, nextReview, activeLightboxItem.comment);
+      onRefresh();
+      if (nextReview === "approved") {
+        onNotify("تصویر تایید شد و به حافظه یادگیری ایجنت (LLM و MCP) اضافه گردید ✓");
+      }
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setLightboxBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!zoom) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setZoom(null);
+      } else if (lightboxStateRef.current.idx >= 0 && lightboxStateRef.current.items.length > 1) {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          stepLightbox(1);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          stepLightbox(-1);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [Boolean(zoom)]);
 
   // Per-plan inline edit state (works safely on completed episodes without deleting images)
   const [editingPlanId, setEditingPlanId] = useState<number | null>(null);
@@ -1503,7 +1726,7 @@ export function Gallery({
                   img={img}
                   planNum={p.number}
                   aspectStyle={aspectStyle}
-                  onZoom={(url, caption) => setZoom({ url, caption })}
+                  onZoom={(url, caption, imageId) => setZoom({ url, caption, imageId })}
                   onRefresh={onRefresh}
                   onNotify={onNotify}
                 />
@@ -1783,10 +2006,54 @@ export function Gallery({
 
       {zoom && (
         <div className="lightbox" onClick={() => setZoom(null)}>
-          <img src={zoom.url} alt={zoom.caption} onClick={(e) => e.stopPropagation()} />
-          <div className="row" style={{ color: "#fff" }}>
-            <span>{zoom.caption}</span>
-            <button className="sm" onClick={() => setZoom(null)}>
+          <img
+            src={activeLightboxItem ? activeLightboxItem.url : zoom.url}
+            alt={activeLightboxItem ? activeLightboxItem.caption : zoom.caption}
+            onClick={(e) => e.stopPropagation()}
+          />
+          <div className="row" style={{ color: "#fff", gap: 8, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
+            {activeLightboxItem && lightboxItems.length > 1 && (
+              <button
+                type="button"
+                className="sm"
+                onClick={() => stepLightbox(-1)}
+                title="تصویر قبلی (→)"
+              >
+                <ChevronRight size={14} /> قبلی
+              </button>
+            )}
+            <span>
+              {activeLightboxItem ? activeLightboxItem.caption : zoom.caption}
+              {activeLightboxItem && lightboxItems.length > 1 ? ` (${lightboxIdx + 1}/${lightboxItems.length})` : ""}
+            </span>
+            {activeLightboxItem && lightboxItems.length > 1 && (
+              <button
+                type="button"
+                className="sm"
+                onClick={() => stepLightbox(1)}
+                title="تصویر بعدی (←)"
+              >
+                بعدی <ChevronLeft size={14} />
+              </button>
+            )}
+            {activeLightboxItem && (
+              <button
+                type="button"
+                className={`sm ok-btn ${activeLightboxItem.review === "approved" ? "active" : ""}`}
+                disabled={lightboxBusy}
+                onClick={approveLightboxItem}
+                title="تایید تصویر"
+                style={
+                  activeLightboxItem.review === "approved"
+                    ? { background: "var(--ok)", borderColor: "var(--ok)", color: "#fff" }
+                    : undefined
+                }
+              >
+                {lightboxBusy ? <Loader2 size={14} className="spin" /> : <ThumbsUp size={14} />}
+                {activeLightboxItem.review === "approved" ? "تاییدشده ✓" : "تایید"}
+              </button>
+            )}
+            <button type="button" className="sm" onClick={() => setZoom(null)} title="بستن (Esc)">
               <X size={14} /> بستن
             </button>
           </div>

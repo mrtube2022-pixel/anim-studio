@@ -3,19 +3,52 @@ account leasing + failover and automatic resume after rate limits."""
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 
 from .. import db, skill_loader
 from ..config import PLACEHOLDER
 from ..providers import account_pool as pool
-from ..providers.base import AuthError, BotCheckError, ChatGPTProvider, ProviderError, RateLimitError
+from ..providers.base import AuthError, BotCheckError, ChatGPTProvider, PolicyRefusalError, ProviderError, RateLimitError
 from . import storage
 from .prompt import build_image_prompt
+
+
+_FA_NORM_MAP = str.maketrans({
+    "ي": "ی",
+    "ى": "ی",
+    "ئ": "ی",
+    "ك": "ک",
+    "آ": "ا",
+    "أ": "ا",
+    "إ": "ا",
+    "ة": "ه",
+    "ۀ": "ه",
+    "ؤ": "و",
+    "\u200c": " ",
+})
+_FA_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670\u06d6-\u06ed]")
+
+
+def _normalize_match_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _FA_DIACRITICS_RE.sub("", str(text).translate(_FA_NORM_MAP).lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _token_matches_text(token: str, normalized_haystack: str) -> bool:
+    norm_tok = _normalize_match_text(token)
+    if not norm_tok or not normalized_haystack:
+        return False
+    # Python 3 Unicode \w covers all ASCII/Persian/Arabic letters, digits, and '_'
+    # while properly treating Persian punctuation (، ؛ ؟) and @/# as word boundaries.
+    return bool(re.search(rf"(?<!\w){re.escape(norm_tok)}(?!\w)", normalized_haystack))
 
 
 class QueuePaused(Exception):
@@ -34,20 +67,22 @@ def _pool_name(prov_name: str) -> str:
 def select_plan_characters(ep_chars: list[dict], plan: dict, all_plans: list[dict]) -> list[dict]:
     """Return episode characters that belong to `plan`.
 
-    If a character's tag/english_tag/name is mentioned in at least one plan of
-    the episode, attach it ONLY to the plans that mention it (preventing bleed).
+    Uses Persian character normalization (ي/ی, ك/ک, آ/ا, ZWNJ->space, diacritic strip)
+    and Unicode word-boundary matching so short tags never falsely match inside unrelated words.
+    If a character's tag/english_tag/name is mentioned in at least one plan of the episode,
+    attach it ONLY to the plans that mention it (preventing bleed).
     Only characters never mentioned anywhere in the episode fall back to all plans.
     """
     valid = [ch for ch in ep_chars if (ch.get("path") or "").strip() and Path(ch["path"]).is_file()]
     if not valid:
         return []
-    plan_haystack = " ".join([
+    plan_haystack = _normalize_match_text(" ".join([
         str(plan.get("narration") or ""),
         str(plan.get("decoupage_text") or ""),
         str(plan.get("frame_text") or ""),
         str(plan.get("prompt_en") or ""),
-    ]).lower()
-    all_haystack = " ".join(
+    ]))
+    all_haystack = _normalize_match_text(" ".join(
         " ".join([
             str(pl.get("narration") or ""),
             str(pl.get("decoupage_text") or ""),
@@ -55,19 +90,19 @@ def select_plan_characters(ep_chars: list[dict], plan: dict, all_plans: list[dic
             str(pl.get("prompt_en") or ""),
         ])
         for pl in (all_plans or [plan])
-    ).lower()
+    ))
     chosen: list[dict] = []
     for ch in valid:
         tokens = [
             tok for tok in (
-                (ch.get("tag") or "").strip().lstrip("@#").lower(),
-                (ch.get("english_tag") or "").strip().lstrip("@#").lower(),
-                (ch.get("name") or "").strip().lower(),
+                (ch.get("tag") or "").strip().lstrip("@#"),
+                (ch.get("english_tag") or "").strip().lstrip("@#"),
+                (ch.get("name") or "").strip(),
             )
             if tok
         ]
-        mentioned_anywhere = any(tok in all_haystack for tok in tokens)
-        if not mentioned_anywhere or any(tok in plan_haystack for tok in tokens):
+        mentioned_anywhere = any(_token_matches_text(tok, all_haystack) for tok in tokens)
+        if not mentioned_anywhere or any(_token_matches_text(tok, plan_haystack) for tok in tokens):
             chosen.append(ch)
     return chosen
 
@@ -87,7 +122,21 @@ class QueueRunner:
         self._task: asyncio.Task | None = None
         self._worker_tasks: dict[int, asyncio.Task] = {}
         self._providers: dict[tuple, ChatGPTProvider] = {}
+        self._worker_account_last_used: dict[int, float] = {}
+        self._idle_reap_sec: float = 300.0
+        self._inflight_qa: dict[int, set[asyncio.Task]] = {}
         self.log: list[str] = []
+
+    def has_inflight_qa(self, episode_id: int) -> bool:
+        tasks = self._inflight_qa.get(int(episode_id))
+        if not tasks:
+            return False
+        alive = {t for t in tasks if not t.done()}
+        if alive:
+            self._inflight_qa[int(episode_id)] = alive
+            return True
+        self._inflight_qa.pop(int(episode_id), None)
+        return False
 
     # ---- control -----------------------------------------------------------
     def start(self):
@@ -292,6 +341,9 @@ class QueueRunner:
                 self.blocked_account_name = acct["name"] if acct else None
                 self.pause(f"{e}" + (f" (اکانت «{acct['name']}»)" if acct else ""))
                 raise QueuePaused()
+            except PolicyRefusalError:
+                # Account itself is healthy; do not penalize or disconnect its browser.
+                raise
             except ProviderError as e:
                 if acct:
                     pool.mark_failure(aid, str(e))
@@ -304,8 +356,50 @@ class QueueRunner:
                             pass
                 raise
             finally:
+                if prov_name == "web" and aid is not None:
+                    self._worker_account_last_used[int(aid)] = time.monotonic()
                 if lease and aid is not None:
                     self._busy.discard(aid)
+
+    async def _reap_idle_browsers(self) -> list[int]:
+        """Gracefully close idle worker-used Chrome profiles (~5 min idle) while preserving sessions."""
+        if self.paused or not self._worker_account_last_used:
+            return []
+        from ..providers.web_provider import close_idle_browser, is_watching_login
+
+        now_mono = time.monotonic()
+        reaped: list[int] = []
+        for aid, last_used in list(self._worker_account_last_used.items()):
+            if (now_mono - last_used) < self._idle_reap_sec:
+                continue
+            if self.paused:
+                break
+            if aid == self.blocked_account_id:
+                continue
+            if self.is_account_busy(aid):
+                continue
+            if is_watching_login(aid):
+                continue
+            acct = db.one("SELECT * FROM accounts WHERE id=?", (aid,))
+            if not acct or acct.get("kind") != "web":
+                self._worker_account_last_used.pop(aid, None)
+                continue
+            if acct.get("status") == "bot_check":
+                continue
+            self._busy.add(aid)
+            try:
+                await self.reset_provider(aid)
+                try:
+                    closed = await close_idle_browser(acct)
+                    if closed:
+                        reaped.append(aid)
+                        self._log(f"مرورگر بیکار اکانت «{acct['name']}» پس از ذخیره نشست بسته شد.")
+                except Exception:
+                    pass
+                self._worker_account_last_used.pop(aid, None)
+            finally:
+                self._busy.discard(aid)
+        return reaped
 
     # ---- workers -----------------------------------------------------------
     async def _supervisor(self):
@@ -316,6 +410,7 @@ class QueueRunner:
                     t = self._worker_tasks.get(i)
                     if t is None or t.done():
                         self._worker_tasks[i] = asyncio.create_task(self._worker(i))
+                await self._reap_idle_browsers()
                 if not self.workers and not self.paused and self.state != "waiting":
                     if not db.one("SELECT id FROM jobs WHERE state IN ('queued','running') LIMIT 1"):
                         self.state = "idle"
@@ -325,21 +420,25 @@ class QueueRunner:
 
     def _claim(self, idx: int = 0) -> dict | None:
         s = db.get_settings()
+        now_ts = db.now()
         with db._lock:
-            # Select the earliest queued job for EVERY active project so a large backlog
-            # in one project can never starve other projects regardless of queue size.
+            # Select the highest-priority earliest ready queued job for EVERY active project
+            # via a per-project window function so manual regens jump ahead without starving projects.
             candidates = db.q(
-                "SELECT j.*, e.project_id FROM jobs j "
-                "JOIN images i ON i.id=j.image_id JOIN plans p ON p.id=i.plan_id "
-                "JOIN episodes e ON e.id=p.episode_id "
-                "WHERE j.id IN ("
-                "  SELECT MIN(j2.id) FROM jobs j2 "
+                "WITH ranked AS ("
+                "  SELECT j2.id, e2.project_id, "
+                "         ROW_NUMBER() OVER (PARTITION BY e2.project_id ORDER BY j2.priority DESC, j2.id ASC) AS rn "
+                "  FROM jobs j2 "
                 "  JOIN images i2 ON i2.id=j2.image_id JOIN plans p2 ON p2.id=i2.plan_id "
                 "  JOIN episodes e2 ON e2.id=p2.episode_id "
                 "  WHERE j2.state='queued' AND e2.status NOT IN ('stopped','draft') "
-                "  GROUP BY e2.project_id"
+                "    AND (j2.run_after IS NULL OR j2.run_after <= ?) "
                 ") "
-                "ORDER BY j.id"
+                "SELECT j.*, r.project_id FROM jobs j "
+                "JOIN ranked r ON r.id=j.id "
+                "WHERE r.rn=1 "
+                "ORDER BY j.priority DESC, j.id ASC",
+                (now_ts,),
             )
             if not candidates:
                 return None
@@ -430,7 +529,9 @@ class QueueRunner:
             template = skill_loader.get_prompt(pid)
             if (not template or PLACEHOLDER not in template) and settings.get("free_stage_testing"):
                 template = PLACEHOLDER
-            refs = list(skill_loader.get_refs(pid))
+            base_refs = list(skill_loader.get_refs(pid))
+            extra_refs: list[str] = []
+            extra_ref_items: list[dict] = []
             combined_refs: list[dict] = []
             seen_tags: set[str] = set()
             ep_chars = db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (ep["id"],))
@@ -456,8 +557,12 @@ class QueueRunner:
                 chosen_chars = select_plan_characters(combined_refs, plan, all_plans)
                 char_notes = []
                 for ch in chosen_chars:
-                    if ch["path"] not in refs:
-                        refs.append(ch["path"])
+                    if ch["path"] not in base_refs and ch["path"] not in extra_refs:
+                        extra_refs.append(ch["path"])
+                        extra_ref_items.append({
+                            "path": ch["path"],
+                            "tag": (ch.get("english_tag") or ch.get("tag") or ch.get("name") or "").strip().lstrip("@#"),
+                        })
                     c_name = (ch.get("name") or "").strip()
                     c_tag = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
                     c_desc = (ch.get("description") or "").strip()
@@ -469,11 +574,47 @@ class QueueRunner:
                     char_notes.append(note)
                 if char_notes:
                     subject = f"{subject}\n" + "\n".join(char_notes)
+            if extra_refs:
+                subject = (
+                    f"{subject}\n"
+                    "[Ref roles: Base project refs = style/palette only; Extra character/object refs = character/object identity.]"
+                )
+            refs = base_refs + extra_refs
             regen_hint = (img.get("regen_hint") or "").strip()
-            if regen_hint:
+            if int(img.get("idx") or 1) >= 2 and not regen_hint:
+                subject = (
+                    f"{subject}\n"
+                    f"[Variant {img['idx']}: Use a subtly different camera angle, framing, or character pose "
+                    "than variant 1 while preserving the exact scene and style.]"
+                )
+            if regen_hint.startswith("USER_FIX:"):
+                user_fix = regen_hint[len("USER_FIX:"):].strip()
+                if user_fix:
+                    subject = (
+                        f"{subject}\n"
+                        f"[USER REVISION — MANDATORY FIXES FOR THIS REGENERATION: "
+                        f"Keep the same art style, scene identity, and characters, and apply ONLY these corrections: {user_fix}]"
+                    )
+            elif regen_hint:
                 subject = f"{subject}\n[QA Fix required: {regen_hint}]"
-            prompt = build_image_prompt(template, subject,
-                                        int(settings.get("max_rules_injected", 15)), project_id=pid)
+            rule_query = " ".join(
+                part for part in (
+                    str(plan.get("narration") or "").strip(),
+                    str(plan.get("decoupage_text") or "").strip(),
+                    str(plan.get("frame_text") or "").strip(),
+                    str(plan.get("prompt_en") or "").strip(),
+                )
+                if part
+            )
+            prompt = build_image_prompt(
+                template,
+                subject,
+                int(settings.get("max_rules_injected", 15)),
+                project_id=pid,
+                query_text=rule_query,
+            )
+            edit_src_raw = (img.get("edit_source_path") or "").strip()
+            edit_source = edit_src_raw if (edit_src_raw and Path(edit_src_raw).is_file()) else ""
             override = {
                 "crop_16_9": bool(proj["crop_16_9"]) if proj else bool(settings.get("crop_16_9", True)),
                 "aspect_ratio": (proj.get("aspect_ratio") if proj else None) or "16:9",
@@ -482,6 +623,10 @@ class QueueRunner:
                 "project_id": pid,
                 "project_name": (proj.get("name") if proj else None) or "",
                 "english_slug": (proj.get("english_slug") if proj else None) or "",
+                "base_ref_paths": base_refs,
+                "extra_ref_paths": extra_refs,
+                "extra_ref_items": extra_ref_items,
+                "edit_source_path": edit_source,
                 "_log_fn": self._log,
             }
             eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
@@ -494,8 +639,10 @@ class QueueRunner:
                 provider_override=eff_prov,
             )
             gen_sec = max(0.1, time.monotonic() - t0)
-            db.ex("UPDATE images SET status='done', path=?, account_id=?, error=NULL, regen_hint='', updated_at=? WHERE id=?",
-                  (str(out), acct["id"] if acct else None, db.now(), img["id"]))
+            db.ex(
+                "UPDATE images SET status='done', path=?, account_id=?, error=NULL, regen_hint='', edit_source_path='', updated_at=? WHERE id=?",
+                (str(out), acct["id"] if acct else None, db.now(), img["id"]),
+            )
             if acct:
                 db.ex("UPDATE accounts SET images_done=images_done+1, session_images=session_images+1, last_used=? WHERE id=?",
                       (db.now(), acct["id"]))
@@ -507,7 +654,7 @@ class QueueRunner:
             db.ex("DELETE FROM jobs WHERE id=?", (job["id"],))
             self._log(f"پلان {plan['number']} / تصویر {img['idx']} ساخته شد" + (f" ({acct['name']})" if acct else ""))
             if settings.get("qa_enabled", True):
-                asyncio.create_task(
+                qa_task = asyncio.create_task(
                     self._run_post_gen_qa(
                         int(img["id"]),
                         out,
@@ -517,9 +664,14 @@ class QueueRunner:
                         settings,
                         project_id=pid,
                         plan_id=int(plan["id"]),
+                        episode_id=int(ep["id"]),
+                        expected_version=int(img.get("version") or 1),
                         ref_paths=list(refs),
+                        base_ref_paths=list(base_refs),
+                        extra_ref_paths=list(extra_refs),
                     )
                 )
+                self._inflight_qa.setdefault(int(ep["id"]), set()).add(qa_task)
         except QueuePaused:
             db.ex("UPDATE jobs SET state='queued' WHERE id=?", (job["id"],))
             db.ex("UPDATE images SET status='pending' WHERE id=?", (img["id"],))
@@ -527,22 +679,31 @@ class QueueRunner:
             db.ex("UPDATE jobs SET state='queued' WHERE id=?", (job["id"],))
             db.ex("UPDATE images SET status='pending' WHERE id=?", (img["id"],))
             self.pause(str(e))
+        except PolicyRefusalError as e:
+            msg = str(e)[:500] or e.__class__.__name__
+            db.ex("UPDATE jobs SET state='failed', attempts=attempts+1, error=? WHERE id=?", (msg, job["id"]))
+            db.ex("UPDATE images SET status='failed', error=? WHERE id=?", (msg, img["id"]))
+            self._log(f"رد محتوایی (بدون تلاش مجدد): پلان {plan['number']} تصویر {img['idx']}: {msg}")
         except Exception as e:
             attempts = job["attempts"] + 1
             retry = int(settings.get("retry_count", 2))
             msg = str(e)[:500] or e.__class__.__name__
             if attempts <= retry:
-                db.ex("UPDATE jobs SET state='queued', attempts=?, error=? WHERE id=?", (attempts, msg, job["id"]))
+                delay = min(30, 3 * attempts)
+                run_after = (datetime.now() + timedelta(seconds=delay)).isoformat(timespec="seconds")
+                db.ex(
+                    "UPDATE jobs SET state='queued', attempts=?, error=?, run_after=? WHERE id=?",
+                    (attempts, msg, run_after, job["id"]),
+                )
                 db.ex("UPDATE images SET status='pending', error=? WHERE id=?", (msg, img["id"]))
-                self._log(f"تلاش مجدد ({attempts}/{retry}) پلان {plan['number']}: {msg}")
-                await asyncio.sleep(min(30, 3 * attempts))
+                self._log(f"تلاش مجدد ({attempts}/{retry}) پلان {plan['number']} پس از {delay} ثانیه: {msg}")
             else:
                 db.ex("UPDATE jobs SET state='failed', attempts=?, error=? WHERE id=?", (attempts, msg, job["id"]))
                 db.ex("UPDATE images SET status='failed', error=? WHERE id=?", (msg, img["id"]))
                 self._log(f"ناموفق: پلان {plan['number']} تصویر {img['idx']}: {msg}")
         finally:
             self.workers.pop(idx, None)
-            refresh_status(plan["id"], ep["id"])
+            refresh_status(plan["id"], ep["id"], runner_inst=self)
 
     async def _run_post_gen_qa(
         self,
@@ -554,8 +715,13 @@ class QueueRunner:
         settings: dict,
         project_id: int | None = None,
         plan_id: int | None = None,
+        episode_id: int | None = None,
+        expected_version: int | None = None,
         ref_paths: list[str] | None = None,
+        base_ref_paths: list[str] | None = None,
+        extra_ref_paths: list[str] | None = None,
     ) -> None:
+        cur_task = asyncio.current_task()
         try:
             from . import visual_qa
 
@@ -569,24 +735,49 @@ class QueueRunner:
                 project_id=project_id,
                 plan_id=plan_id,
                 ref_paths=ref_paths,
+                base_ref_paths=base_ref_paths,
+                extra_ref_paths=extra_ref_paths,
             )
             if settings.get("qa_auto_regen", False):
                 min_score = float(settings.get("qa_min_score") or 6.0)
                 if float(qa.get("score") or 0.0) < min_score:
-                    row = db.one("SELECT qa_retries FROM images WHERE id=?", (image_id,))
+                    row = db.one("SELECT qa_retries, review, status, version FROM images WHERE id=?", (image_id,))
                     retries = int((row or {}).get("qa_retries") or 0)
-                    if retries < 1:
+                    version_ok = expected_version is None or (
+                        row is not None and int(row.get("version") or 0) == int(expected_version)
+                    )
+                    if (
+                        row
+                        and row.get("review") == "pending"
+                        and row.get("status") == "done"
+                        and version_ok
+                        and retries < 1
+                    ):
                         db.ex("UPDATE images SET qa_retries=qa_retries+1 WHERE id=?", (image_id,))
-                        enqueue_regenerate(image_id, fix_hint=str(qa.get("fix_hint") or ""))
+                        enqueue_regenerate(
+                            image_id,
+                            fix_hint=str(qa.get("fix_hint") or ""),
+                            hint_source="qa",
+                            priority=0,
+                        )
                         self.kick()
                         self._log(
                             f"ناظر بصری: نمره پایین ({qa['score']}/10) — بازتولید خودکار تصویر #{image_id}"
                         )
         except Exception:
             return
+        finally:
+            if episode_id is not None:
+                tasks = self._inflight_qa.get(int(episode_id))
+                if tasks is not None and cur_task is not None:
+                    tasks.discard(cur_task)
+                    if not tasks:
+                        self._inflight_qa.pop(int(episode_id), None)
+                if settings.get("qa_auto_regen", False) and plan_id is not None:
+                    refresh_status(int(plan_id), int(episode_id), runner_inst=self)
 
 
-def refresh_status(plan_id: int, episode_id: int):
+def refresh_status(plan_id: int, episode_id: int, runner_inst: QueueRunner | None = None):
     st = [r["status"] for r in db.q("SELECT status FROM images WHERE plan_id=?", (plan_id,))]
     ps = "done" if st and all(s == "done" for s in st) else "failed" if "failed" in st and not any(
         s in ("pending", "running") for s in st) else "running" if "running" in st else "pending"
@@ -596,6 +787,9 @@ def refresh_status(plan_id: int, episode_id: int):
     pst = [r["status"] for r in db.q("SELECT status FROM plans WHERE episode_id=?", (episode_id,))]
     es = "done" if pst and all(s == "done" for s in pst) else "running" if any(
         s in ("running", "pending") for s in pst) else "failed"
+    active_runner = runner_inst if runner_inst is not None else runner
+    if es == "done" and db.get_setting("qa_auto_regen") and active_runner.has_inflight_qa(episode_id):
+        es = "running"
     db.ex("UPDATE episodes SET status=? WHERE id=? AND status NOT IN ('draft','decoupaging','stopped')", (es, episode_id))
     if prev_status != "done" and es == "done" and prev_status not in ("draft", "decoupaging", "stopped"):
         try:
@@ -654,26 +848,41 @@ def enqueue_episode(episode_id: int, images_per_plan: int):
         refresh_status(p["id"], episode_id)
 
 
-def enqueue_regenerate(image_id: int, fix_hint: str = ""):
+def enqueue_regenerate(
+    image_id: int,
+    fix_hint: str = "",
+    hint_source: str = "qa",
+    priority: int = 10,
+    edit_current_image: bool = False,
+):
     img = db.one("SELECT * FROM images WHERE id=?", (image_id,))
     if not img:
         raise ValueError("تصویر پیدا نشد")
     if db.one("SELECT id FROM jobs WHERE image_id=? AND state IN ('queued','running')", (image_id,)):
         return
+    archived_path: Path | None = None
     if img["path"] and Path(img["path"]).exists():
         p = Path(img["path"])
         old = p.parent / "old"
         old.mkdir(exist_ok=True)
-        shutil.move(str(p), old / f"{p.stem}_v{img['version']}{p.suffix}")
-    clean_hint = (fix_hint or "").strip()[:400]
+        archived_path = old / f"{p.stem}_v{img['version']}{p.suffix}"
+        shutil.move(str(p), archived_path)
+    edit_source = (
+        str(archived_path)
+        if (edit_current_image and archived_path is not None and archived_path.is_file())
+        else ""
+    )
+    clean_hint = (fix_hint or "").strip()[:600]
+    if clean_hint and hint_source == "user" and not clean_hint.startswith("USER_FIX:"):
+        clean_hint = f"USER_FIX:{clean_hint}"
     db.ex(
         "UPDATE images SET status='pending', review='pending', path=NULL, error=NULL, "
-        "qa_score=NULL, qa_notes='', qa_provider='', qa_fix_hint='', regen_hint=?, "
+        "qa_score=NULL, qa_notes='', qa_provider='', qa_fix_hint='', regen_hint=?, edit_source_path=?, "
         "version=version+1, updated_at=? WHERE id=?",
-        (clean_hint, db.now(), image_id),
+        (clean_hint, edit_source, db.now(), image_id),
     )
     db.ex("DELETE FROM jobs WHERE image_id=?", (image_id,))
-    db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (image_id, db.now()))
+    db.ex("INSERT INTO jobs(image_id,priority,created_at) VALUES(?,?,?)", (image_id, int(priority), db.now()))
     plan = db.one("SELECT episode_id FROM plans WHERE id=?", (img["plan_id"],))
     db.ex("UPDATE plans SET status='pending' WHERE id=?", (img["plan_id"],))
     db.ex("UPDATE episodes SET status='running' WHERE id=?", (plan["episode_id"],))

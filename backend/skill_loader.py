@@ -128,9 +128,10 @@ def get_refs(project_id: int = 1) -> list[str]:
 def prepare_named_refs(project_id: int, ref_paths: list[str] | None = None, english_slug: str | None = None) -> tuple[list[Path], list[str], str]:
     """Compute a deterministic hash of active refs and stage copies with English project-based names.
 
-    Naming rule:
-    - Single reference: `<slug><ext>` (e.g. `history.png`)
-    - Multiple references: `<slug>_1<ext>`, `<slug>_2<ext>`, ...
+    Naming rule (includes 6-char SHA256 content hash so replacing a project ref never
+    collides with stale same-named files in ChatGPT `@`):
+    - Single reference: `<slug>_<hash><ext>` (e.g. `history_a1b2c3.png`)
+    - Multiple references: `<slug>_<idx>_<hash><ext>` (e.g. `history_1_a1b2c3.png`, `history_2_d4e5f6.jpg`)
     Returns `(staged_paths, filenames, refs_hash)`.
     """
     import hashlib
@@ -156,10 +157,12 @@ def prepare_named_refs(project_id: int, ref_paths: list[str] | None = None, engl
 
     for idx, src in enumerate(raw_paths, 1):
         ext = src.suffix.lower() or ".png"
-        fname = f"{slug}{ext}" if single else f"{slug}_{idx}{ext}"
         data = src.read_bytes()
+        digest = hashlib.sha256(data)
+        short_hash = digest.hexdigest()[:6]
+        fname = f"{slug}_{short_hash}{ext}" if single else f"{slug}_{idx}_{short_hash}{ext}"
         hasher.update(f"|{idx}:{fname}:{len(data)}:".encode("utf-8"))
-        hasher.update(hashlib.sha256(data).digest())
+        hasher.update(digest.digest())
         dst = stage_dir / fname
         # Only rewrite staged file when missing or content differs
         if not dst.is_file() or dst.read_bytes() != data:
@@ -174,3 +177,54 @@ def prepare_named_refs(project_id: int, ref_paths: list[str] | None = None, engl
             existing.unlink(missing_ok=True)
 
     return staged_paths, filenames, hasher.hexdigest()
+
+
+def prepare_named_extra_refs(
+    project_id: int,
+    items: list[dict],
+    english_slug: str | None = None,
+) -> tuple[list[Path], list[str]]:
+    """Stage per-plan character/object refs under `named/extras/` with deterministic ASCII names.
+
+    Each filename includes a 6-char SHA256 prefix of the file bytes so replacing a
+    character's image automatically gets a fresh `@` name instead of matching an old one.
+    Returns `(staged_paths, filenames)`.
+    """
+    import hashlib
+    from .pipeline.storage import slugify_english
+
+    if not items:
+        return [], []
+
+    if not english_slug:
+        proj = db.get_project(project_id)
+        english_slug = (proj.get("english_slug") if proj else "") or (proj.get("name") if proj else "")
+    slug = slugify_english(english_slug or f"project_{project_id}", fallback=f"project_{project_id}")
+
+    extras_dir = project_refs_dir(project_id) / "named" / "extras"
+    extras_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_paths: list[Path] = []
+    filenames: list[str] = []
+    seen_paths: set[str] = set()
+
+    for idx, item in enumerate(items, 1):
+        raw_p = str((item or {}).get("path") or "").strip()
+        if not raw_p or raw_p in seen_paths:
+            continue
+        src = Path(raw_p)
+        if not src.is_file():
+            continue
+        seen_paths.add(raw_p)
+        data = src.read_bytes()
+        short_hash = hashlib.sha256(data).hexdigest()[:6]
+        ext = src.suffix.lower() or ".png"
+        tag_slug = slugify_english(str((item or {}).get("tag") or src.stem), fallback=f"ref_{idx}")
+        fname = f"{slug}_char_{tag_slug}_{short_hash}{ext}"
+        dst = extras_dir / fname
+        if not dst.is_file() or dst.read_bytes() != data:
+            dst.write_bytes(data)
+        staged_paths.append(dst)
+        filenames.append(fname)
+
+    return staged_paths, filenames

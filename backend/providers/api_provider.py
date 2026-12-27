@@ -67,15 +67,38 @@ class OpenAIAPIProvider(ChatGPTProvider):
         th = self.settings.get("target_height")
         default_size = self.settings.get("api_image_size", "1536x1024")
         size = openai_image_size_for(int(tw), int(th), fallback=default_size) if (tw and th) else default_size
+        valid_refs = [str(p) for p in (ref_paths or []) if p and Path(p).is_file()]
+        edit_src = str(self.settings.get("edit_source_path") or "").strip()
+        eff_prompt = prompt
+        if edit_src and Path(edit_src).is_file():
+            ordered_refs = [edit_src] + [p for p in valid_refs if p != edit_src]
+            eff_prompt = (
+                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout, characters, "
+                "and art style and apply ONLY the requested corrections]\n"
+                + prompt
+            )
+        else:
+            ordered_refs = valid_refs
+        model = self.settings.get("api_image_model", "gpt-image-1")
+        quality = self.settings.get("api_image_quality", "medium")
         try:
-            with ExitStack() as st:
-                files = [st.enter_context(open(p, "rb")) for p in ref_paths]
-                r = await self.client.images.edit(
-                    model=self.settings.get("api_image_model", "gpt-image-1"),
-                    image=files,
-                    prompt=prompt,
+            if ordered_refs:
+                with ExitStack() as st:
+                    files = [st.enter_context(open(p, "rb")) for p in ordered_refs]
+                    r = await self.client.images.edit(
+                        model=model,
+                        image=files,
+                        prompt=eff_prompt,
+                        size=size,
+                        quality=quality,
+                        n=1,
+                    )
+            else:
+                r = await self.client.images.generate(
+                    model=model,
+                    prompt=eff_prompt,
                     size=size,
-                    quality=self.settings.get("api_image_quality", "medium"),
+                    quality=quality,
                     n=1,
                 )
             item = r.data[0]

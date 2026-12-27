@@ -1257,7 +1257,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 <div className="settings-section-title">هوشمندی و صف</div>
                 <Toggle k="auto_switch_account" label="سوییچ خودکار هنگام محدودیت" />
                 <Toggle k="auto_resume_after_limit" label="ادامه خودکار پس از محدودیت" />
-                <Toggle k="web_use_chatgpt_projects" label="پروژه ChatGPT و منشن @" />
+                <Toggle k="web_reuse_refs_in_chat" label="بررسی و فراخوانی خودکار رفرنس‌ها با @ در چت جدید (بدون آپلود مجدد)" />
                 <Toggle k="crop_16_9" label="برش دقیق به ابعاد پروژه" />
                 <Toggle k="free_stage_testing" label="تست آزاد مراحل" />
                 <Toggle k="qa_enabled" label="ناظر بصری خودکار (Visual QA)" />
@@ -1853,11 +1853,32 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 <div className="spread" style={{ marginBottom: 6 }}>
                   <label style={{ margin: 0 }}>تصاویر رفرنس (۰ تا ۳)</label>
                   {assets.named_ref_files && assets.named_ref_files.length > 0 && (
-                    <span className="pill" title="نام فایل‌های انگلیسی رفرنس هنگام همگام‌سازی در پروژه ChatGPT و فراخوانی با @">
-                      نام @ در ChatGPT: <code className="mono">{assets.named_ref_files.join("، ")}</code>
-                      {assets.chatgpt_sync && assets.chatgpt_sync.synced_accounts > 0
-                        ? ` · ${assets.chatgpt_sync.synced_accounts} اکانت همگام ✓`
-                        : ""}
+                    <span className="row" style={{ gap: 6 }}>
+                      <span className="pill" title="در هر چت جدید، وجود هر رفرنس با @ بررسی می‌شود و فقط فایل‌های جدید آپلود می‌شوند">
+                        نام @ در ChatGPT: <code className="mono">{assets.named_ref_files.join("، ")}</code>
+                        {assets.chatgpt_sync && assets.chatgpt_sync.synced_accounts > 0
+                          ? ` · ${assets.chatgpt_sync.synced_accounts} اکانت همگام ✓`
+                          : ""}
+                      </span>
+                      {assets.chatgpt_sync && assets.chatgpt_sync.total_tracked > 0 && project && (
+                        <button
+                          type="button"
+                          className="sm ghost"
+                          style={{ minHeight: 24, padding: "0 7px", fontSize: 11.5 }}
+                          title="پاک کردن حافظه همگام‌سازی @ برای این پروژه تا در تولید بعدی رفرنس‌ها دوباره آپلود شوند"
+                          onClick={async () => {
+                            try {
+                              await api.resetChatSync(project.id);
+                              onChanged();
+                              onNotify("حافظه همگام‌سازی @ ریست شد؛ در تولید بعدی رفرنس‌ها یک‌بار مجدد آپلود می‌شوند.");
+                            } catch (e: unknown) {
+                              onNotify((e as Error).message, true);
+                            }
+                          }}
+                        >
+                          <RotateCcw size={11.5} /> ریست
+                        </button>
+                      )}
                     </span>
                   )}
                 </div>

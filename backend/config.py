@@ -55,8 +55,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "max_rules_injected": 15,
     "words_per_sec": 2.5,         # narration reading speed for timing estimates
     "parallel_workers": 0,        # 0 = auto (unlimited, one per enabled active account)
-    "web_use_chatgpt_projects": True,  # upload project refs once per account into a ChatGPT Project & reuse via @
-    "web_reuse_refs_in_chat": True,   # reuse English-named refs via @ in regular chats without creating a Project
+    "web_use_chatgpt_projects": False, # deprecated: replaced by Persistent Anchor Chat (web_reuse_refs_in_chat)
+    "web_reuse_refs_in_chat": True,   # upload refs once in a persistent Anchor Chat per (account, project) & reuse with zero re-uploads
     "free_stage_testing": False,  # OFF by default: silent prerequisite-free stage testing mode
     "qa_enabled": True,           # Non-blocking hybrid Visual QA after image generation
     "qa_auto_regen": False,       # OFF by default to preserve quota; max 1 retry per image when enabled

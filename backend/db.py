@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS images (
   idx INTEGER NOT NULL, path TEXT, account_id INTEGER, version INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'pending',
   review TEXT NOT NULL DEFAULT 'pending', comment TEXT, error TEXT,
+  edit_source_path TEXT NOT NULL DEFAULT '',
   updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS rules (
@@ -76,7 +77,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
   attempts INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL DEFAULT 'queued',
-  error TEXT, created_at TEXT
+  error TEXT, created_at TEXT,
+  run_after TEXT,
+  priority INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS episode_samples (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +136,7 @@ CREATE TABLE IF NOT EXISTS chatgpt_project_sync (
   supported INTEGER NOT NULL DEFAULT 1,
   last_synced_at TEXT,
   last_error TEXT,
+  uploaded_extra_refs TEXT NOT NULL DEFAULT '{}',
   UNIQUE(account_id, project_id)
 );
 CREATE TABLE IF NOT EXISTS episode_characters (
@@ -224,6 +228,10 @@ MIGRATIONS = [
     ("episodes", "series_id", "INTEGER"),
     ("episodes", "episode_number", "INTEGER"),
     ("series", "directing_style", "TEXT NOT NULL DEFAULT ''"),
+    ("chatgpt_project_sync", "uploaded_extra_refs", "TEXT NOT NULL DEFAULT '{}'"),
+    ("jobs", "run_after", "TEXT"),
+    ("jobs", "priority", "INTEGER NOT NULL DEFAULT 0"),
+    ("images", "edit_source_path", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

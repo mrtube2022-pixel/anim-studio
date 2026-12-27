@@ -691,6 +691,15 @@ def get_assets(project_id: int = 1):
             "fonts": sorted(p.name for p in FONTS_DIR.glob("*") if p.suffix.lower() in (".ttf", ".woff", ".woff2", ".otf"))}
 
 
+@app.post("/api/assets/reset_chat_sync")
+def reset_chat_sync(project_id: int = 1):
+    _require_project(project_id)
+    existing = db.one("SELECT COUNT(*) AS n FROM chatgpt_project_sync WHERE project_id=?", (project_id,))
+    cleared = int((existing or {}).get("n") or 0)
+    db.ex("DELETE FROM chatgpt_project_sync WHERE project_id=?", (project_id,))
+    return {"ok": True, "cleared": cleared}
+
+
 class PromptIn(BaseModel):
     prompt: str
     project_id: Optional[int] = 1
@@ -1459,7 +1468,7 @@ def episode_full(eid: int) -> dict:
     plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
     for p in plans:
         p["images"] = db.q(
-            "SELECT id,idx,status,review,comment,error,version,updated_at,qa_score,qa_notes,qa_provider,qa_retries "
+            "SELECT id,idx,status,review,comment,error,version,updated_at,qa_score,qa_notes,qa_provider,qa_fix_hint,regen_hint,qa_retries "
             "FROM images WHERE plan_id=? ORDER BY idx",
             (p["id"],),
         )
@@ -2189,7 +2198,7 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
         ep_chars = _load_effective_episode_characters(eid)
         ep_vb = (ep.get("visual_bible") or "").strip()
         ep_series_ctx = _series_context_for_episode(ep)
-        run_critic = bool(s.get("director_critic_pass", False)) and style == "smart"
+        run_critic = bool(s.get("director_critic_pass", False))
 
         async def _run_gen():
             return await runner.run_with_failover(
@@ -2605,7 +2614,7 @@ def delete_episode(eid: int, files: int = 0):
 @app.post("/api/episodes/{eid}/retry_failed")
 def retry_failed(eid: int):
     for im in db.q("SELECT i.id FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=? AND i.status='failed'", (eid,)):
-        enqueue_regenerate(im["id"])
+        enqueue_regenerate(im["id"], priority=5)
     runner.kick()
     return episode_full(eid)
 
@@ -3711,14 +3720,14 @@ async def update_single_plan(plan_id: int, body: PlanSingleUpdateIn):
         existing_imgs = db.q("SELECT id FROM images WHERE plan_id=? ORDER BY idx", (plan_id,))
         if existing_imgs:
             for im in existing_imgs:
-                enqueue_regenerate(int(im["id"]))
+                enqueue_regenerate(int(im["id"]), priority=10)
         else:
             ipp = int((proj or {}).get("images_per_plan") or db.get_setting("images_per_plan") or 2)
             if ep.get("folder"):
                 storage.plan_dir(ep["folder"], plan["number"]).mkdir(parents=True, exist_ok=True)
             for idx in range(1, max(1, ipp) + 1):
                 iid = db.ex("INSERT INTO images(plan_id,idx,updated_at) VALUES(?,?,?)", (plan_id, idx, db.now()))
-                db.ex("INSERT INTO jobs(image_id,created_at) VALUES(?,?)", (iid, db.now()))
+                db.ex("INSERT INTO jobs(image_id,priority,created_at) VALUES(?,10,?)", (iid, db.now()))
             db.ex("UPDATE plans SET status='pending' WHERE id=?", (plan_id,))
             db.ex("UPDATE episodes SET status='running' WHERE id=?", (eid,))
         runner.kick()
@@ -3740,33 +3749,117 @@ def image_file(iid: int):
 class ReviewIn(BaseModel):
     review: str  # approved | rejected | pending
     comment: Optional[str] = ""
+    regenerate: bool = False
+    save_as_rule: Optional[bool] = None
+    edit_current_image: bool = True
+
+
+async def _build_user_revision_hint(iid: int, comment: str, pid: int) -> str:
+    raw = (comment or "").strip()
+    if not raw:
+        return ""
+    if os.environ.get("DECOUPAGE_TEST_MODE"):
+        return raw
+    try:
+        proj = db.get_project(pid)
+        s = db.get_settings()
+        eff_text_prov = (proj.get("text_provider") if proj else None) or s.get("provider")
+        # Only run LLM revision rewrite on fast API text providers (never open an extra ChatGPT Web tab)
+        if eff_text_prov not in ("api", "gemini"):
+            return raw
+        row = db.one(
+            "SELECT p.prompt_en, p.frame_text FROM images i JOIN plans p ON p.id=i.plan_id WHERE i.id=?",
+            (iid,),
+        )
+        base_scene = ((row or {}).get("prompt_en") or (row or {}).get("frame_text") or "").strip()
+        allowed = set(proj["allowed_accounts"]) if (proj and proj.get("allowed_accounts")) else None
+        sys_msg = (
+            "You convert a user's Persian or English image-correction note into a concise, direct, "
+            "imperative English instruction (1-2 sentences) to fix that specific image while preserving "
+            "the art style, characters, and rest of the scene. Output ONLY the English fix instruction."
+        )
+        user_msg = f"Original scene prompt:\n{base_scene[:800]}\n\nUser feedback to apply:\n{raw}"
+        revised, _ = await runner.run_with_failover(
+            lambda p: p.generate_text(sys_msg, user_msg),
+            lease=False,
+            allowed=allowed,
+            provider_override=eff_text_prov,
+        )
+        cleaned = (revised or "").strip().strip('"').strip()
+        return cleaned[:550] if cleaned else raw
+    except Exception:
+        return raw
 
 
 @app.post("/api/images/{iid}/review")
 async def review_image(iid: int, body: ReviewIn):
     if body.review not in ("approved", "rejected", "pending"):
         err("وضعیت نامعتبر")
-    db.ex("UPDATE images SET review=?, comment=?, updated_at=? WHERE id=?", (body.review, body.comment or "", db.now(), iid))
+    comment_clean = (body.comment or "").strip()
+    db.ex("UPDATE images SET review=?, comment=?, updated_at=? WHERE id=?", (body.review, comment_clean, db.now(), iid))
     row = db.one("SELECT e.project_id, e.id AS episode_id FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id WHERE i.id=?", (iid,))
     pid = int(row["project_id"]) if row else 1
     eid = int(row["episode_id"]) if row else 0
-    rid = add_feedback_rule(body.review, body.comment or "", iid, project_id=pid)
+    # Default: save rules on approved+comment, do NOT auto-add dislike notes to global Don'ts unless explicitly opted in.
+    if body.save_as_rule is not None:
+        should_save_rule = bool(body.save_as_rule) and bool(comment_clean) and body.review in ("approved", "rejected")
+    else:
+        should_save_rule = (body.review == "approved") and bool(comment_clean)
+    rid = add_feedback_rule(body.review, comment_clean, iid, project_id=pid) if should_save_rule else None
     try:
         mcp_server.export_project_agent_memory(pid)
     except Exception:
         pass
-    if eid and body.review in ("approved", "rejected"):
+    if eid and (body.review == "approved" or should_save_rule):
         _schedule_background_playbook_grow(pid, eid, trigger=f"image_{body.review}")
-    return {"ok": True, "rule_id": rid, "learned": body.review == "approved", "mcp_synced": True}
+    regenerating = False
+    fix_hint_used = ""
+    if body.review == "rejected" and body.regenerate:
+        fix_hint_used = await _build_user_revision_hint(iid, comment_clean, pid)
+        enqueue_regenerate(
+            iid,
+            fix_hint=fix_hint_used,
+            hint_source="user",
+            priority=10,
+            edit_current_image=bool(body.edit_current_image),
+        )
+        runner.kick()
+        regenerating = True
+    return {
+        "ok": True,
+        "rule_id": rid,
+        "learned": body.review == "approved" or should_save_rule,
+        "mcp_synced": True,
+        "regenerating": regenerating,
+        "fix_hint": fix_hint_used,
+    }
 
 
 class RegenerateIn(BaseModel):
     fix_hint: Optional[str] = None
+    user_feedback: Optional[str] = None
+    edit_current_image: bool = False
 
 
 @app.post("/api/images/{iid}/regenerate")
 def regenerate(iid: int, body: Optional[RegenerateIn] = None):
-    enqueue_regenerate(iid, fix_hint=(body.fix_hint or "") if body else "")
+    edit_curr = bool(body.edit_current_image) if body else False
+    if body and (body.user_feedback or "").strip():
+        enqueue_regenerate(
+            iid,
+            fix_hint=(body.user_feedback or "").strip(),
+            hint_source="user",
+            priority=10,
+            edit_current_image=edit_curr,
+        )
+    else:
+        enqueue_regenerate(
+            iid,
+            fix_hint=(body.fix_hint or "") if body else "",
+            hint_source="qa",
+            priority=10,
+            edit_current_image=edit_curr,
+        )
     runner.kick()
     return {"ok": True}
 
@@ -3774,9 +3867,10 @@ def regenerate(iid: int, body: Optional[RegenerateIn] = None):
 @app.post("/api/images/{iid}/qa")
 async def run_image_qa_route(iid: int):
     from .pipeline import visual_qa
+    from .pipeline.queue import select_plan_characters
 
     row = db.one(
-        "SELECT i.*, p.prompt_en, p.frame_text, e.project_id "
+        "SELECT i.*, p.narration, p.decoupage_text, p.prompt_en, p.frame_text, p.episode_id, e.project_id "
         "FROM images i JOIN plans p ON p.id=i.plan_id JOIN episodes e ON e.id=p.episode_id "
         "WHERE i.id=?",
         (iid,),
@@ -3786,8 +3880,37 @@ async def run_image_qa_route(iid: int):
     img_path = Path(row.get("path") or "")
     if not img_path.is_file():
         err("فایل تصویر روی دیسک یافت نشد", 404)
-    proj = db.get_project(int(row.get("project_id") or 1))
+    pid = int(row.get("project_id") or 1)
+    eid = int(row.get("episode_id") or 0)
+    proj = db.get_project(pid)
     prompt = (row.get("prompt_en") or row.get("frame_text") or "").strip()
+
+    base_refs = list(skill_loader.get_refs(pid))
+    extra_refs: list[str] = []
+    if eid:
+        combined_refs = _load_effective_episode_characters(eid)
+        if combined_refs:
+            all_plans = db.q(
+                "SELECT narration, decoupage_text, frame_text, prompt_en FROM plans WHERE episode_id=?",
+                (eid,),
+            )
+            chosen_chars = select_plan_characters(combined_refs, row, all_plans)
+            char_notes = []
+            for ch in chosen_chars:
+                if ch["path"] not in base_refs and ch["path"] not in extra_refs:
+                    extra_refs.append(ch["path"])
+                c_name = (ch.get("name") or "").strip()
+                c_tag = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
+                c_desc = (ch.get("description") or "").strip()
+                ref_label = "Object ref" if ch.get("kind") == "object" else "Character ref"
+                note = f"[{ref_label}: {c_name} (@{c_tag})"
+                if c_desc:
+                    note += f" - {c_desc}"
+                note += "]"
+                char_notes.append(note)
+            if char_notes:
+                prompt = f"{prompt}\n" + "\n".join(char_notes)
+
     qa = await visual_qa.evaluate_image(
         image_id=iid,
         image_path=img_path,
@@ -3795,8 +3918,11 @@ async def run_image_qa_route(iid: int):
         target_width=int((proj or {}).get("width") or 1920),
         target_height=int((proj or {}).get("height") or 1080),
         allow_api_vision=True,
-        project_id=int(row.get("project_id") or 1),
+        project_id=pid,
         plan_id=int(row["plan_id"]),
+        ref_paths=base_refs + extra_refs,
+        base_ref_paths=base_refs,
+        extra_ref_paths=extra_refs,
     )
     return {"ok": True, "qa": qa}
 
