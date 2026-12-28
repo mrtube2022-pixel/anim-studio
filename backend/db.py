@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS images (
   status TEXT NOT NULL DEFAULT 'pending',
   review TEXT NOT NULL DEFAULT 'pending', comment TEXT, error TEXT,
   edit_source_path TEXT NOT NULL DEFAULT '',
+  continuity_ref_path TEXT NOT NULL DEFAULT '',
+  chat_url TEXT NOT NULL DEFAULT '',
   updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS rules (
@@ -232,6 +234,8 @@ MIGRATIONS = [
     ("jobs", "run_after", "TEXT"),
     ("jobs", "priority", "INTEGER NOT NULL DEFAULT 0"),
     ("images", "edit_source_path", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "continuity_ref_path", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "chat_url", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

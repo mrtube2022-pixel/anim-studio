@@ -113,7 +113,7 @@ export default function App() {
   const [collapsedSeries, setCollapsedSeries] = useState<Record<number, boolean>>({});
   const [episodesModalInit, setEpisodesModalInit] = useState<{ seriesId?: number | null; tab?: "episodes" | "settings" } | null>(null);
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [stageOverride, setStageOverride] = useState<1 | 2 | 3 | 4 | 5 | null>(null);
+  const [stageOverride, setStageOverride] = useState<1 | 2 | 3 | 4 | null>(null);
   const [confirmDelEp, setConfirmDelEp] = useState<EpisodeSummary | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [cleaningText, setCleaningText] = useState(false);
@@ -360,11 +360,11 @@ export default function App() {
   const freeStageTesting = Boolean(settings?.free_stage_testing);
 
   const canClickStep = useCallback(
-    (stepNum: 1 | 2 | 3 | 4 | 5): boolean => {
+    (stepNum: 1 | 2 | 3 | 4): boolean => {
       if (freeStageTesting) return true;
       if (!activeEp) return false;
       if (activeEp.status !== "draft") return true;
-      return stepNum === 1 || stepNum === 2;
+      return stepNum === 1;
     },
     [freeStageTesting, activeEp]
   );
@@ -375,7 +375,7 @@ export default function App() {
     }
   }, [stageOverride, canClickStep]);
 
-  async function handleStepClick(stepNum: 1 | 2 | 3 | 4 | 5) {
+  async function handleStepClick(stepNum: 1 | 2 | 3 | 4) {
     if (!activeEp) {
       if (!freeStageTesting) return;
       if (stepNum === 1) {
@@ -385,10 +385,11 @@ export default function App() {
       const pid = activeProject?.id ?? 1;
       setSubmitting(true);
       try {
+        const backendStage = stepNum === 2 ? 3 : stepNum === 3 ? 4 : 5;
         const ep = await api.createQuickTestEpisode({
           project_id: pid,
           name: epName.trim() || undefined,
-          target_stage: stepNum,
+          target_stage: backendStage,
           prompt_text: text.trim() || undefined,
         });
         setActiveEp(ep);
@@ -406,15 +407,11 @@ export default function App() {
     setStageOverride(stepNum);
   }
 
-  const effectiveStage: 1 | 2 | 3 | 4 | 5 = stageOverride
+  const effectiveStage: 1 | 2 | 3 | 4 = stageOverride
     ? stageOverride
-    : !activeEp
+    : !activeEp || activeEp.status === "draft"
     ? 1
-    : activeEp.status === "draft"
-    ? activeEp.workflow_stage === "decoupage"
-      ? 1
-      : 2
-    : 3;
+    : 2;
 
   function insertTagInMainText(rawTag: string) {
     const formatted = `@${rawTag.trim().replace(/^[@#]+/, "")}`;
@@ -1154,51 +1151,42 @@ export default function App() {
           <div className="stepper">
             <div
               className={`step-item ${canClickStep(1) ? "clickable" : ""} ${
-                effectiveStage === 1 ? "active" : activeEp ? "done" : ""
+                effectiveStage === 1
+                  ? "active"
+                  : activeEp && activeEp.status !== "draft"
+                  ? "done"
+                  : ""
               }`}
               onClick={() => handleStepClick(1)}
             >
               <span className="step-num">۱</span>
-              <span>دکوپاژ</span>
+              <span>دکوپاژ و پرامپت</span>
             </div>
             <div
               className={`step-item ${canClickStep(2) ? "clickable" : ""} ${
                 effectiveStage === 2
                   ? "active"
-                  : activeEp && (activeEp.status !== "draft" || effectiveStage > 2)
+                  : activeEp && activeEp.status === "done"
                   ? "done"
                   : ""
               }`}
               onClick={() => handleStepClick(2)}
             >
               <span className="step-num">۲</span>
-              <span>پرامپت</span>
+              <span>ساخت و گالری تصاویر</span>
             </div>
             <div
               className={`step-item ${canClickStep(3) ? "clickable" : ""} ${
-                effectiveStage === 3
-                  ? "active"
-                  : activeEp && activeEp.status === "done"
-                  ? "done"
-                  : ""
+                effectiveStage === 3 ? "active" : activeEp && activeEp.status === "done" ? "optional-ready" : ""
               }`}
               onClick={() => handleStepClick(3)}
             >
               <span className="step-num">۳</span>
-              <span>ساخت و گالری تصاویر</span>
-            </div>
-            <div
-              className={`step-item ${canClickStep(4) ? "clickable" : ""} ${
-                effectiveStage === 4 ? "active" : activeEp && activeEp.status === "done" ? "optional-ready" : ""
-              }`}
-              onClick={() => handleStepClick(4)}
-            >
-              <span className="step-num">۴</span>
               <span>تایم‌لاین پریمیر</span>
             </div>
             <div
-              className={`step-item ${canClickStep(5) ? "clickable" : ""} ${
-                effectiveStage === 5
+              className={`step-item ${canClickStep(4) ? "clickable" : ""} ${
+                effectiveStage === 4
                   ? "active"
                   : activeEp?.plans?.some((p) => (p.videos || []).some((v) => v.status === "done"))
                   ? "done"
@@ -1206,9 +1194,9 @@ export default function App() {
                   ? "optional-ready"
                   : ""
               }`}
-              onClick={() => handleStepClick(5)}
+              onClick={() => handleStepClick(4)}
             >
-              <span className="step-num">۵</span>
+              <span className="step-num">۴</span>
               <span>ویدیو</span>
             </div>
           </div>
@@ -1730,25 +1718,24 @@ export default function App() {
                 </button>
               </div>
             </div>
-          ) : effectiveStage === 1 || effectiveStage === 2 ? (
+          ) : effectiveStage === 1 ? (
             <DecoupageEditor
               episode={activeEp}
               imagesPerPlan={effectiveIpp}
               projectRefs={assets?.refs || activeProject?.refs || []}
               wordsPerSec={effectiveWps}
-              forcedStage={effectiveStage === 1 ? "decoupage" : "prompts"}
               freeStageTesting={freeStageTesting}
               onUpdated={(ep, startedImages) => {
                 setActiveEp(ep);
                 if (startedImages) {
-                  setStageOverride(3);
+                  setStageOverride(2);
                 } else if (!freeStageTesting && ep.status !== "draft" && stageOverride === null) {
                   setStageOverride(null);
                 }
                 refreshActive();
               }}
               onSeriesRefresh={refreshSeries}
-              onBackToGallery={activeEp.status !== "draft" ? () => setStageOverride(3) : undefined}
+              onBackToGallery={activeEp.status !== "draft" ? () => setStageOverride(2) : undefined}
               onNotify={notify}
             />
           ) : (

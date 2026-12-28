@@ -139,17 +139,35 @@ class GeminiAPIProvider(ChatGPTProvider):
 
         valid_refs = [Path(p) for p in (ref_paths or []) if p and Path(p).is_file()]
         edit_src_raw = str(self.settings.get("edit_source_path") or "").strip()
-        edit_src_path = Path(edit_src_raw) if edit_src_raw else None
+        cont_ref_raw = str(self.settings.get("continuity_ref_path") or "").strip()
+        edit_src_path = Path(edit_src_raw) if (edit_src_raw and Path(edit_src_raw).is_file()) else None
+        cont_ref_path = (
+            Path(cont_ref_raw)
+            if (cont_ref_raw and Path(cont_ref_raw).is_file() and cont_ref_raw != edit_src_raw)
+            else None
+        )
         eff_prompt = prompt
-        if edit_src_path and edit_src_path.is_file():
-            ordered_refs = [edit_src_path] + [p for p in valid_refs if str(p) != str(edit_src_path)]
+        lead_paths = [p for p in (edit_src_path, cont_ref_path) if p is not None]
+        lead_strs = {str(p) for p in lead_paths}
+        ordered_refs = lead_paths + [p for p in valid_refs if str(p) not in lead_strs]
+        if edit_src_path and cont_ref_path:
             eff_prompt = (
-                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout, characters, "
-                "and art style and apply ONLY the requested corrections]\n"
+                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout and apply ONLY the requested corrections. "
+                "CONTINUITY REF: Image 2 is the reference shot to match for continuity (raccord: character look, outfits, props, lighting, palette).]\n"
                 + prompt
             )
-        else:
-            ordered_refs = valid_refs
+        elif edit_src_path:
+            eff_prompt = (
+                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout, characters, "
+                "visual continuity (raccord), and art style and apply ONLY the requested corrections]\n"
+                + prompt
+            )
+        elif cont_ref_path:
+            eff_prompt = (
+                "[CONTINUITY REF: Image 1 is the reference shot to match for continuity (raccord: character look, outfits, props, lighting, palette) "
+                "while applying the scene and requested corrections.]\n"
+                + prompt
+            )
         parts: list[dict] = [self._encode_image_part(p) for p in ordered_refs]
         parts.append({"type": "text", "text": eff_prompt})
         inp: str | list[dict] = parts if ordered_refs else eff_prompt

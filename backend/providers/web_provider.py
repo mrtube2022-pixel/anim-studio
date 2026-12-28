@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 import httpx
@@ -375,6 +376,7 @@ class WebProvider(ChatGPTProvider):
         self._browser = None
         self._port: int | None = None
         self._last_email: str | None = None
+        self._last_chat_url: str = ""
 
     async def _connect(self):
         """Attach Playwright over CDP to the account's running browser (launching if needed)."""
@@ -1195,6 +1197,7 @@ class WebProvider(ChatGPTProvider):
     async def generate_image(self, prompt: str, ref_paths: list[str], out_path: Path) -> Path:
         from .. import db as _db, skill_loader
 
+        self._last_chat_url = ""
         timeout = float(self.settings.get("web_image_timeout_sec", 300))
         tw = self.settings.get("target_width")
         th = self.settings.get("target_height")
@@ -1211,16 +1214,40 @@ class WebProvider(ChatGPTProvider):
         project_name = (self.settings.get("project_name") or "").strip()
         english_slug = (self.settings.get("english_slug") or "").strip()
 
-        # One-off edit target for image-to-image corrections: bypasses prepare_named_extra_refs,
-        # @-probing, and uploaded_extra_refs while still reusing base/character refs via @.
+        # One-off edit target & optional continuity (raccord) reference for corrections:
+        # bypasses prepare_named_extra_refs, @-probing, and uploaded_extra_refs while still reusing base/character refs via @.
         edit_src_raw = str(self.settings.get("edit_source_path") or "").strip()
-        one_off_uploads = [edit_src_raw] if (edit_src_raw and Path(edit_src_raw).is_file()) else []
-        if one_off_uploads:
-            edit_fname = Path(edit_src_raw).name
+        cont_ref_raw = str(self.settings.get("continuity_ref_path") or "").strip()
+        edit_file = edit_src_raw if (edit_src_raw and Path(edit_src_raw).is_file()) else ""
+        cont_file = (
+            cont_ref_raw
+            if (cont_ref_raw and Path(cont_ref_raw).is_file() and cont_ref_raw != edit_file)
+            else ""
+        )
+        one_off_uploads = [p for p in (edit_file, cont_file) if p]
+        if edit_file and cont_file:
+            edit_fname = Path(edit_file).name
+            cont_fname = Path(cont_file).name
+            full_prompt = (
+                f"[EDIT TARGET: The directly attached draft ({edit_fname}) is the image to modify — "
+                f"keep its layout and apply ONLY the requested corrections. "
+                f"CONTINUITY REF: The directly attached reference shot ({cont_fname}) is the shot to match for continuity (raccord: character appearance, outfits, props, lighting, and palette). "
+                "Use the other reference images only for style and character consistency.]\n"
+                + full_prompt
+            )
+        elif edit_file:
+            edit_fname = Path(edit_file).name
             full_prompt = (
                 f"[EDIT TARGET: The directly attached current draft image ({edit_fname}) is the image to modify — "
-                "keep its layout, characters, and art style and apply ONLY the requested corrections; "
+                "keep its layout, characters, visual continuity (raccord), and art style and apply ONLY the requested corrections; "
                 "use the other reference images only for style and character consistency.]\n"
+                + full_prompt
+            )
+        elif cont_file:
+            cont_fname = Path(cont_file).name
+            full_prompt = (
+                f"[CONTINUITY REF: The directly attached reference shot ({cont_fname}) is the shot to match for continuity (raccord: character appearance, outfits, props, lighting, and palette) "
+                "while generating this scene and applying the requested corrections.]\n"
                 + full_prompt
             )
 
@@ -1410,6 +1437,12 @@ class WebProvider(ChatGPTProvider):
                         src = found["src"]
                         if src == last_src:
                             if not streaming and time.time() - stable_since > 4:
+                                try:
+                                    cur_u = (page.url or "").strip()
+                                    if cur_u.startswith("https://chatgpt.com/"):
+                                        self._last_chat_url = cur_u
+                                except Exception:
+                                    pass
                                 raw = await self._fetch(page, src)
                                 return finalize_image(
                                     raw,
@@ -1764,6 +1797,38 @@ async def open_login(account: dict, settings: dict) -> dict:
             f"مرورگر با پروفایل «{account['name']}» مستقیم روی صفحه ورود ChatGPT باز شد (پورت {port}). "
             "وارد ChatGPT شوید؛ به محض تکمیل ورود، وضعیت اکانت خودکار «متصل و آماده» می‌شود و نشست برای همیشه ذخیره می‌ماند."
         ),
+    }
+
+
+async def open_chat_url(account: dict, settings: dict, url: str) -> dict:
+    """Open a specific ChatGPT conversation URL in the account's dedicated Chrome profile."""
+    clean_url = (url or "").strip()
+    if not clean_url.startswith("https://chatgpt.com/"):
+        raise ValueError("آدرس چت نامعتبر است.")
+    profile = _resolve_profile_dir(account)
+    existing_port = _read_devtools_port(profile) or cdp_port_for(account)
+    already = await _cdp_alive(existing_port)
+    port = await ensure_browser_running(account, settings, open_url=clean_url, headless=False, background=False)
+    if already:
+        encoded = urllib.parse.quote(clean_url, safe=":/?=&%-._~")
+        try:
+            async with httpx.AsyncClient(timeout=3) as h:
+                r = await h.put(f"http://127.0.0.1:{port}/json/new?{encoded}")
+                if r.status_code >= 400:
+                    r = await h.get(f"http://127.0.0.1:{port}/json/new?{encoded}")
+                try:
+                    tab_id = (r.json() or {}).get("id")
+                    if tab_id:
+                        await h.get(f"http://127.0.0.1:{port}/json/activate/{tab_id}")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "port": port,
+        "url": clean_url,
+        "account_name": account.get("name") or "",
     }
 
 

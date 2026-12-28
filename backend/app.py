@@ -1468,8 +1468,11 @@ def episode_full(eid: int) -> dict:
     plans = db.q("SELECT * FROM plans WHERE episode_id=? ORDER BY number, id", (eid,))
     for p in plans:
         p["images"] = db.q(
-            "SELECT id,idx,status,review,comment,error,version,updated_at,qa_score,qa_notes,qa_provider,qa_fix_hint,regen_hint,qa_retries "
-            "FROM images WHERE plan_id=? ORDER BY idx",
+            "SELECT i.id, i.idx, i.status, i.review, i.comment, i.error, i.version, i.updated_at, "
+            "i.qa_score, i.qa_notes, i.qa_provider, i.qa_fix_hint, i.regen_hint, i.qa_retries, "
+            "i.account_id, i.chat_url, a.name AS account_name "
+            "FROM images i LEFT JOIN accounts a ON a.id = i.account_id "
+            "WHERE i.plan_id=? ORDER BY i.idx",
             (p["id"],),
         )
         for im in p["images"]:
@@ -3752,6 +3755,8 @@ class ReviewIn(BaseModel):
     regenerate: bool = False
     save_as_rule: Optional[bool] = None
     edit_current_image: bool = True
+    continuity_image_id: Optional[int] = None
+    continuity_plan_id: Optional[int] = None
 
 
 async def _build_user_revision_hint(iid: int, comment: str, pid: int) -> str:
@@ -3776,7 +3781,8 @@ async def _build_user_revision_hint(iid: int, comment: str, pid: int) -> str:
         sys_msg = (
             "You convert a user's Persian or English image-correction note into a concise, direct, "
             "imperative English instruction (1-2 sentences) to fix that specific image while preserving "
-            "the art style, characters, and rest of the scene. Output ONLY the English fix instruction."
+            "visual continuity (raccord: character appearance, outfits, props, lighting, art style, and scene). "
+            "Output ONLY the English fix instruction."
         )
         user_msg = f"Original scene prompt:\n{base_scene[:800]}\n\nUser feedback to apply:\n{raw}"
         revised, _ = await runner.run_with_failover(
@@ -3814,15 +3820,26 @@ async def review_image(iid: int, body: ReviewIn):
         _schedule_background_playbook_grow(pid, eid, trigger=f"image_{body.review}")
     regenerating = False
     fix_hint_used = ""
+    continuity_ref_used = False
     if body.review == "rejected" and body.regenerate:
-        fix_hint_used = await _build_user_revision_hint(iid, comment_clean, pid)
-        enqueue_regenerate(
+        if comment_clean:
+            fix_hint_used = await _build_user_revision_hint(iid, comment_clean, pid)
+        elif body.continuity_image_id or body.continuity_plan_id:
+            fix_hint_used = (
+                "Match visual continuity (raccord: character appearance, outfits, props, lighting, and palette) "
+                "with the continuity reference shot."
+            )
+        cont_ref = enqueue_regenerate(
             iid,
             fix_hint=fix_hint_used,
             hint_source="user",
             priority=10,
             edit_current_image=bool(body.edit_current_image),
+            continuity_image_id=body.continuity_image_id,
+            continuity_plan_id=body.continuity_plan_id,
+            raw_feedback=comment_clean,
         )
+        continuity_ref_used = bool(cont_ref)
         runner.kick()
         regenerating = True
     return {
@@ -3832,6 +3849,7 @@ async def review_image(iid: int, body: ReviewIn):
         "mcp_synced": True,
         "regenerating": regenerating,
         "fix_hint": fix_hint_used,
+        "continuity_ref_used": continuity_ref_used,
     }
 
 
@@ -3839,29 +3857,70 @@ class RegenerateIn(BaseModel):
     fix_hint: Optional[str] = None
     user_feedback: Optional[str] = None
     edit_current_image: bool = False
+    continuity_image_id: Optional[int] = None
+    continuity_plan_id: Optional[int] = None
+
+
+@app.post("/api/images/{iid}/open_chat")
+async def open_image_chat(iid: int):
+    im = db.one("SELECT id, account_id, chat_url FROM images WHERE id=?", (iid,))
+    if not im:
+        err("تصویر یافت نشد", 404)
+    raw_url = (im.get("chat_url") or "").strip()
+    if raw_url and not raw_url.startswith("https://chatgpt.com/"):
+        err("آدرس چت ثبت‌شده نامعتبر است.", 400)
+    aid = im.get("account_id")
+    acct = db.one("SELECT * FROM accounts WHERE id=?", (aid,)) if aid else None
+    if not acct or acct.get("kind") != "web":
+        err("این تصویر با اکانت وب ساخته نشده یا اکانت آن حذف شده است.", 400)
+    exact_chat = bool(raw_url and "/c/" in raw_url)
+    target_url = raw_url if raw_url else "https://chatgpt.com/"
+    from .providers.web_provider import open_chat_url
+
+    try:
+        res = await open_chat_url(acct, db.get_settings(), target_url)
+    except ValueError as e:
+        err(str(e), 400)
+    except Exception as e:
+        err(f"خطا در باز کردن صفحه چت: {e}", 500)
+    return {
+        "ok": True,
+        "url": target_url,
+        "exact_chat": exact_chat,
+        "account_name": acct["name"],
+        "port": res.get("port"),
+    }
 
 
 @app.post("/api/images/{iid}/regenerate")
 def regenerate(iid: int, body: Optional[RegenerateIn] = None):
     edit_curr = bool(body.edit_current_image) if body else False
+    cont_img_id = body.continuity_image_id if body else None
+    cont_plan_id = body.continuity_plan_id if body else None
     if body and (body.user_feedback or "").strip():
-        enqueue_regenerate(
+        fb = (body.user_feedback or "").strip()
+        cont_ref = enqueue_regenerate(
             iid,
-            fix_hint=(body.user_feedback or "").strip(),
+            fix_hint=fb,
             hint_source="user",
             priority=10,
             edit_current_image=edit_curr,
+            continuity_image_id=cont_img_id,
+            continuity_plan_id=cont_plan_id,
+            raw_feedback=fb,
         )
     else:
-        enqueue_regenerate(
+        cont_ref = enqueue_regenerate(
             iid,
             fix_hint=(body.fix_hint or "") if body else "",
             hint_source="qa",
             priority=10,
             edit_current_image=edit_curr,
+            continuity_image_id=cont_img_id,
+            continuity_plan_id=cont_plan_id,
         )
     runner.kick()
-    return {"ok": True}
+    return {"ok": True, "continuity_ref_used": bool(cont_ref)}
 
 
 @app.post("/api/images/{iid}/qa")
@@ -4270,7 +4329,7 @@ if FRONTEND_DIST.exists():
         f = FRONTEND_DIST / path
         if path and f.is_file():
             return FileResponse(f)
-        return FileResponse(FRONTEND_DIST / "index.html")
+        return FileResponse(FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 def main():

@@ -30,6 +30,7 @@ export interface Settings {
   cooldown_minutes: number;
   auto_switch_account: boolean;
   auto_resume_after_limit: boolean;
+  episode_account_affinity?: boolean;
   api_text_model: string;
   api_image_model: string;
   api_image_quality: "low" | "medium" | "high" | "auto";
@@ -79,6 +80,7 @@ export interface Settings {
   ui_show_images_per_plan: boolean;
   ui_show_output_path: boolean;
   ui_show_history: boolean;
+  ui_show_image_source?: boolean;
 }
 
 export type DirectingStyle = "literal" | "balanced" | "ironic" | "smart";
@@ -236,6 +238,9 @@ export interface PlanImage {
   qa_fix_hint?: string;
   regen_hint?: string;
   qa_retries?: number;
+  account_id?: number | null;
+  account_name?: string | null;
+  chat_url?: string;
 }
 
 export interface PlanVideo {
@@ -748,12 +753,28 @@ export const api = {
     id: number,
     review: "approved" | "rejected" | "pending",
     comment: string,
-    opts?: { regenerate?: boolean; save_as_rule?: boolean; edit_current_image?: boolean }
+    opts?: {
+      regenerate?: boolean;
+      save_as_rule?: boolean;
+      edit_current_image?: boolean;
+      continuity_image_id?: number | null;
+      continuity_plan_id?: number | null;
+    }
   ) =>
-    req<{ ok: boolean; rule_id?: number | null; learned?: boolean; mcp_synced?: boolean; regenerating?: boolean; fix_hint?: string }>(
+    req<{
+      ok: boolean;
+      rule_id?: number | null;
+      learned?: boolean;
+      mcp_synced?: boolean;
+      regenerating?: boolean;
+      fix_hint?: string;
+      continuity_ref_used?: boolean;
+    }>(
       `/api/images/${id}/review`,
       json("POST", { review, comment, ...(opts || {}) })
     ),
+  openImageChat: (iid: number) =>
+    req<{ ok: boolean; url: string; exact_chat?: boolean; account_name: string }>(`/api/images/${iid}/open_chat`, { method: "POST" }),
   regenerateImage: (id: number, fix_hint?: string, user_feedback?: string) =>
     req(
       `/api/images/${id}/regenerate`,

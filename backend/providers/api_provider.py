@@ -69,16 +69,30 @@ class OpenAIAPIProvider(ChatGPTProvider):
         size = openai_image_size_for(int(tw), int(th), fallback=default_size) if (tw and th) else default_size
         valid_refs = [str(p) for p in (ref_paths or []) if p and Path(p).is_file()]
         edit_src = str(self.settings.get("edit_source_path") or "").strip()
+        cont_ref = str(self.settings.get("continuity_ref_path") or "").strip()
+        edit_file = edit_src if (edit_src and Path(edit_src).is_file()) else ""
+        cont_file = cont_ref if (cont_ref and Path(cont_ref).is_file() and cont_ref != edit_file) else ""
         eff_prompt = prompt
-        if edit_src and Path(edit_src).is_file():
-            ordered_refs = [edit_src] + [p for p in valid_refs if p != edit_src]
+        lead_refs = [p for p in (edit_file, cont_file) if p]
+        ordered_refs = lead_refs + [p for p in valid_refs if p not in lead_refs]
+        if edit_file and cont_file:
             eff_prompt = (
-                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout, characters, "
-                "and art style and apply ONLY the requested corrections]\n"
+                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout and apply ONLY the requested corrections. "
+                "CONTINUITY REF: Image 2 is the reference shot to match for continuity (raccord: character look, outfits, props, lighting, palette).]\n"
                 + prompt
             )
-        else:
-            ordered_refs = valid_refs
+        elif edit_file:
+            eff_prompt = (
+                "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout, characters, "
+                "visual continuity (raccord), and art style and apply ONLY the requested corrections]\n"
+                + prompt
+            )
+        elif cont_file:
+            eff_prompt = (
+                "[CONTINUITY REF: Image 1 is the reference shot to match for continuity (raccord: character look, outfits, props, lighting, palette) "
+                "while applying the scene and requested corrections.]\n"
+                + prompt
+            )
         model = self.settings.get("api_image_model", "gpt-image-1")
         quality = self.settings.get("api_image_quality", "medium")
         try:

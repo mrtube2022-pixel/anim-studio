@@ -255,7 +255,8 @@ class QueueRunner:
                                 on_account: Callable[[dict | None], None] | None = None,
                                 allowed: set[int] | None = None,
                                 settings_override: dict | None = None,
-                                provider_override: str | None = None):
+                                provider_override: str | None = None,
+                                prefer_override: int | None = None):
         """Run op on an available account. With lease=True the account is reserved
         for this call so parallel workers never share one ChatGPT/Gemini account."""
         while True:
@@ -270,6 +271,8 @@ class QueueRunner:
             prefer = settings.get(f"active_account_{kind}")
             if allowed and prefer not in allowed:
                 prefer = None
+            if prefer_override is not None and (not allowed or int(prefer_override) in allowed):
+                prefer = int(prefer_override)
             only = None if settings.get("auto_switch_account", True) else prefer
             acct = None
             if prov_name == "mock" and not pool.list_accounts("api"):
@@ -309,7 +312,7 @@ class QueueRunner:
                 if not settings.get("auto_switch_account", True) and not settings.get("auto_resume_after_limit", True):
                     self.pause(f"اکانت «{acct['name']}» به محدودیت خورد. اکانت دیگری انتخاب کنید و ادامه دهید.")
                     raise QueuePaused()
-                if settings.get("auto_switch_account", True) and prefer == aid:
+                if settings.get("auto_switch_account", True) and settings.get(f"active_account_{kind}") == aid:
                     db.set_settings({f"active_account_{kind}": None})
                 continue
             except AuthError as e:
@@ -421,20 +424,26 @@ class QueueRunner:
     def _claim(self, idx: int = 0) -> dict | None:
         s = db.get_settings()
         now_ts = db.now()
+        affinity = bool(s.get("episode_account_affinity", True))
         with db._lock:
-            # Select the highest-priority earliest ready queued job for EVERY active project
-            # via a per-project window function so manual regens jump ahead without starving projects.
+            active_eps = (
+                {int(w["episode_id"]) for w in self.workers.values() if w.get("episode_id") is not None}
+                if affinity else set()
+            )
+            # Select the highest-priority earliest ready queued job for EVERY active episode
+            # so manual regens jump ahead without starving episodes, and multiple episodes
+            # within the same project can run in parallel on separate accounts.
             candidates = db.q(
                 "WITH ranked AS ("
-                "  SELECT j2.id, e2.project_id, "
-                "         ROW_NUMBER() OVER (PARTITION BY e2.project_id ORDER BY j2.priority DESC, j2.id ASC) AS rn "
+                "  SELECT j2.id, e2.project_id, e2.id AS episode_id, "
+                "         ROW_NUMBER() OVER (PARTITION BY e2.id ORDER BY j2.priority DESC, j2.id ASC) AS rn "
                 "  FROM jobs j2 "
                 "  JOIN images i2 ON i2.id=j2.image_id JOIN plans p2 ON p2.id=i2.plan_id "
                 "  JOIN episodes e2 ON e2.id=p2.episode_id "
                 "  WHERE j2.state='queued' AND e2.status NOT IN ('stopped','draft') "
                 "    AND (j2.run_after IS NULL OR j2.run_after <= ?) "
                 ") "
-                "SELECT j.*, r.project_id FROM jobs j "
+                "SELECT j.*, r.project_id, r.episode_id FROM jobs j "
                 "JOIN ranked r ON r.id=j.id "
                 "WHERE r.rn=1 "
                 "ORDER BY j.priority DESC, j.id ASC",
@@ -450,8 +459,12 @@ class QueueRunner:
                 return job
 
             proj_cache: dict[int, tuple[set[int] | None, str]] = {}
+            eligible_candidates = []
             chosen = None
             for job in candidates:
+                if affinity and int(job["episode_id"]) in active_eps:
+                    continue
+                eligible_candidates.append(job)
                 pid = int(job.get("project_id") or 1)
                 if pid not in proj_cache:
                     proj = db.get_project(pid)
@@ -462,8 +475,8 @@ class QueueRunner:
                 if pool.pick(eff_prov, exclude=self._busy, allowed=allowed) is not None:
                     chosen = job
                     break
-            if chosen is None and idx == 0:
-                chosen = candidates[0]
+            if chosen is None and idx == 0 and eligible_candidates:
+                chosen = eligible_candidates[0]
             if chosen:
                 db.ex("UPDATE jobs SET state='running' WHERE id=?", (chosen["id"],))
             return chosen
@@ -587,14 +600,32 @@ class QueueRunner:
                     f"[Variant {img['idx']}: Use a subtly different camera angle, framing, or character pose "
                     "than variant 1 while preserving the exact scene and style.]"
                 )
+            edit_src_raw = (img.get("edit_source_path") or "").strip()
+            edit_source = edit_src_raw if (edit_src_raw and Path(edit_src_raw).is_file()) else ""
+            cont_ref_raw = (img.get("continuity_ref_path") or "").strip()
+            continuity_ref = (
+                cont_ref_raw
+                if (cont_ref_raw and Path(cont_ref_raw).is_file() and cont_ref_raw != edit_source)
+                else ""
+            )
             if regen_hint.startswith("USER_FIX:"):
                 user_fix = regen_hint[len("USER_FIX:"):].strip()
                 if user_fix:
-                    subject = (
-                        f"{subject}\n"
-                        f"[USER REVISION — MANDATORY FIXES FOR THIS REGENERATION: "
-                        f"Keep the same art style, scene identity, and characters, and apply ONLY these corrections: {user_fix}]"
-                    )
+                    if continuity_ref:
+                        subject = (
+                            f"{subject}\n"
+                            f"[USER REVISION — MANDATORY FIXES FOR THIS REGENERATION: "
+                            f"Apply ONLY these corrections: {user_fix}. "
+                            f"Preserve visual continuity (raccord) with the attached continuity reference shot — "
+                            f"match character appearance, outfits, props, lighting, and art style.]"
+                        )
+                    else:
+                        subject = (
+                            f"{subject}\n"
+                            f"[USER REVISION — MANDATORY FIXES FOR THIS REGENERATION: "
+                            f"Keep visual continuity (raccord: character appearance, outfits, props, lighting, scene identity, and art style), "
+                            f"and apply ONLY these corrections: {user_fix}]"
+                        )
             elif regen_hint:
                 subject = f"{subject}\n[QA Fix required: {regen_hint}]"
             rule_query = " ".join(
@@ -613,8 +644,6 @@ class QueueRunner:
                 project_id=pid,
                 query_text=rule_query,
             )
-            edit_src_raw = (img.get("edit_source_path") or "").strip()
-            edit_source = edit_src_raw if (edit_src_raw and Path(edit_src_raw).is_file()) else ""
             override = {
                 "crop_16_9": bool(proj["crop_16_9"]) if proj else bool(settings.get("crop_16_9", True)),
                 "aspect_ratio": (proj.get("aspect_ratio") if proj else None) or "16:9",
@@ -627,21 +656,41 @@ class QueueRunner:
                 "extra_ref_paths": extra_refs,
                 "extra_ref_items": extra_ref_items,
                 "edit_source_path": edit_source,
+                "continuity_ref_path": continuity_ref,
                 "_log_fn": self._log,
             }
             eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
+            ep_prefer_acct: int | None = None
+            if settings.get("episode_account_affinity", True):
+                prev_im = db.one(
+                    "SELECT i.account_id FROM images i "
+                    "JOIN plans p ON p.id=i.plan_id "
+                    "WHERE p.episode_id=? AND i.status='done' AND i.account_id IS NOT NULL "
+                    "ORDER BY i.updated_at DESC, i.id DESC LIMIT 1",
+                    (ep["id"],),
+                )
+                if prev_im and prev_im.get("account_id"):
+                    ep_prefer_acct = int(prev_im["account_id"])
+            gen_meta = {"chat_url": ""}
+
+            async def _run_gen(p):
+                res = await p.generate_image(prompt, refs, out)
+                gen_meta["chat_url"] = (getattr(p, "_last_chat_url", "") or "").strip()
+                return res
+
             t0 = time.monotonic()
             _, acct = await self.run_with_failover(
-                lambda p: p.generate_image(prompt, refs, out),
+                _run_gen,
                 on_account=on_acct,
                 allowed=allowed,
                 settings_override=override,
                 provider_override=eff_prov,
+                prefer_override=ep_prefer_acct,
             )
             gen_sec = max(0.1, time.monotonic() - t0)
             db.ex(
-                "UPDATE images SET status='done', path=?, account_id=?, error=NULL, regen_hint='', edit_source_path='', updated_at=? WHERE id=?",
-                (str(out), acct["id"] if acct else None, db.now(), img["id"]),
+                "UPDATE images SET status='done', path=?, account_id=?, chat_url=?, error=NULL, regen_hint='', edit_source_path='', continuity_ref_path='', updated_at=? WHERE id=?",
+                (str(out), acct["id"] if acct else None, gen_meta["chat_url"], db.now(), img["id"]),
             )
             if acct:
                 db.ex("UPDATE accounts SET images_done=images_done+1, session_images=session_images+1, last_used=? WHERE id=?",
@@ -848,18 +897,109 @@ def enqueue_episode(episode_id: int, images_per_plan: int):
         refresh_status(p["id"], episode_id)
 
 
+_CONTINUITY_CUE_RE = re.compile(
+    r"(?:راکورد|رکورد|تداوم|پلان\s*قبل|شات\s*قبل|صحنه\s*قبل|تصویر\s*قبل|"
+    r"مثل\s*قبل|مثل\s*پلان|همسان\s*با\s*پلان|مطابق\s*پلان|"
+    r"continuity|raccord|previous\s+(?:shot|plan|frame|scene)|match\s+(?:plan|shot|previous))",
+    re.IGNORECASE,
+)
+_CONTINUITY_PLAN_NUM_RE = re.compile(
+    r"(?:پلان|شات|plan|shot|#)\s*([0-9۰-۹٠-٩]+)",
+    re.IGNORECASE,
+)
+_PERSIAN_DIGITS_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _resolve_continuity_ref_path(
+    episode_id: int,
+    current_plan_number: int,
+    current_image_id: int,
+    hint_text: str = "",
+    explicit_image_id: int | None = None,
+    explicit_plan_id: int | None = None,
+) -> str:
+    """Resolve an optional one-off continuity (raccord) reference image from the same episode."""
+    if explicit_image_id:
+        row = db.one(
+            "SELECT i.path FROM images i JOIN plans p ON p.id=i.plan_id "
+            "WHERE i.id=? AND p.episode_id=? AND i.id!=? AND i.status='done'",
+            (int(explicit_image_id), int(episode_id), int(current_image_id)),
+        )
+        p_str = str((row or {}).get("path") or "").strip()
+        return p_str if (p_str and Path(p_str).is_file()) else ""
+
+    if explicit_plan_id:
+        row = db.one(
+            "SELECT i.path FROM images i JOIN plans p ON p.id=i.plan_id "
+            "WHERE p.id=? AND p.episode_id=? AND i.id!=? AND i.status='done' "
+            "ORDER BY CASE WHEN i.review='approved' THEN 0 ELSE 1 END, i.idx ASC, i.id DESC LIMIT 1",
+            (int(explicit_plan_id), int(episode_id), int(current_image_id)),
+        )
+        p_str = str((row or {}).get("path") or "").strip()
+        return p_str if (p_str and Path(p_str).is_file()) else ""
+
+    clean = (hint_text or "").translate(_FA_NORM_MAP)
+    if not clean:
+        return ""
+
+    # Check if user referenced a specific plan number (e.g. "پلان 3", "شبیه پلان ۱", "plan 3")
+    m_num = _CONTINUITY_PLAN_NUM_RE.search(clean)
+    if m_num:
+        try:
+            target_num = int(m_num.group(1).translate(_PERSIAN_DIGITS_MAP))
+            if target_num != int(current_plan_number):
+                row = db.one(
+                    "SELECT i.path FROM images i JOIN plans p ON p.id=i.plan_id "
+                    "WHERE p.episode_id=? AND p.number=? AND i.id!=? AND i.status='done' "
+                    "ORDER BY CASE WHEN i.review='approved' THEN 0 ELSE 1 END, i.idx ASC, i.id DESC LIMIT 1",
+                    (int(episode_id), target_num, int(current_image_id)),
+                )
+                p_str = str((row or {}).get("path") or "").strip()
+                if p_str and Path(p_str).is_file():
+                    return p_str
+        except Exception:
+            pass
+
+    if not _CONTINUITY_CUE_RE.search(clean):
+        return ""
+
+    # Fallback: nearest preceding plan with a completed image (preferring approved)
+    row = db.one(
+        "SELECT i.path FROM images i JOIN plans p ON p.id=i.plan_id "
+        "WHERE p.episode_id=? AND p.number < ? AND i.id!=? AND i.status='done' "
+        "ORDER BY p.number DESC, CASE WHEN i.review='approved' THEN 0 ELSE 1 END, i.idx ASC, i.id DESC LIMIT 1",
+        (int(episode_id), int(current_plan_number), int(current_image_id)),
+    )
+    p_str = str((row or {}).get("path") or "").strip()
+    return p_str if (p_str and Path(p_str).is_file()) else ""
+
+
 def enqueue_regenerate(
     image_id: int,
     fix_hint: str = "",
     hint_source: str = "qa",
     priority: int = 10,
     edit_current_image: bool = False,
-):
+    continuity_image_id: int | None = None,
+    continuity_plan_id: int | None = None,
+    raw_feedback: str = "",
+) -> str:
     img = db.one("SELECT * FROM images WHERE id=?", (image_id,))
     if not img:
         raise ValueError("تصویر پیدا نشد")
     if db.one("SELECT id FROM jobs WHERE image_id=? AND state IN ('queued','running')", (image_id,)):
-        return
+        return ""
+    plan = db.one("SELECT episode_id, number FROM plans WHERE id=?", (img["plan_id"],))
+    continuity_ref = ""
+    if plan and (continuity_image_id or continuity_plan_id or hint_source == "user"):
+        continuity_ref = _resolve_continuity_ref_path(
+            int(plan["episode_id"]),
+            int(plan.get("number") or 1),
+            int(image_id),
+            hint_text=f"{raw_feedback or ''} {fix_hint or ''}".strip(),
+            explicit_image_id=continuity_image_id,
+            explicit_plan_id=continuity_plan_id,
+        )
     archived_path: Path | None = None
     if img["path"] and Path(img["path"]).exists():
         p = Path(img["path"])
@@ -872,20 +1012,22 @@ def enqueue_regenerate(
         if (edit_current_image and archived_path is not None and archived_path.is_file())
         else ""
     )
+    if continuity_ref and continuity_ref == edit_source:
+        continuity_ref = ""
     clean_hint = (fix_hint or "").strip()[:600]
     if clean_hint and hint_source == "user" and not clean_hint.startswith("USER_FIX:"):
         clean_hint = f"USER_FIX:{clean_hint}"
     db.ex(
         "UPDATE images SET status='pending', review='pending', path=NULL, error=NULL, "
-        "qa_score=NULL, qa_notes='', qa_provider='', qa_fix_hint='', regen_hint=?, edit_source_path=?, "
+        "qa_score=NULL, qa_notes='', qa_provider='', qa_fix_hint='', regen_hint=?, edit_source_path=?, continuity_ref_path=?, chat_url='', "
         "version=version+1, updated_at=? WHERE id=?",
-        (clean_hint, edit_source, db.now(), image_id),
+        (clean_hint, edit_source, continuity_ref, db.now(), image_id),
     )
     db.ex("DELETE FROM jobs WHERE image_id=?", (image_id,))
     db.ex("INSERT INTO jobs(image_id,priority,created_at) VALUES(?,?,?)", (image_id, int(priority), db.now()))
-    plan = db.one("SELECT episode_id FROM plans WHERE id=?", (img["plan_id"],))
     db.ex("UPDATE plans SET status='pending' WHERE id=?", (img["plan_id"],))
     db.ex("UPDATE episodes SET status='running' WHERE id=?", (plan["episode_id"],))
+    return continuity_ref
 
 
 runner = QueueRunner()

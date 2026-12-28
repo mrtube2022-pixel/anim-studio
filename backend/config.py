@@ -36,6 +36,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "cooldown_minutes": 30,       # fallback cooldown if provider doesn't give exact reset time
     "auto_switch_account": True,
     "auto_resume_after_limit": True,
+    "episode_account_affinity": True,  # prefer one account per episode for visual continuity (still fails over on limit)
     "api_text_model": "gpt-4.1",
     "api_image_model": "gpt-image-1",
     "api_image_quality": "medium",
@@ -91,6 +92,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "ui_show_images_per_plan": False,
     "ui_show_output_path": False,
     "ui_show_history": True,
+    "ui_show_image_source": False,
 }
 
 for d in (ASSETS, REFS_DIR, COVERS_DIR, FONTS_DIR, SAMPLES_DIR, SAMPLE_IMAGES_DIR, DATA_DIR, WHISPER_MODELS_DIR, PROFILES_DIR):

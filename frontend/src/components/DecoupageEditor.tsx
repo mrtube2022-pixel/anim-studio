@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowRight,
+  Check,
   ChevronDown,
   ChevronUp,
   Download,
@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Loader2,
   Music,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -28,7 +29,6 @@ interface Props {
   imagesPerPlan: number;
   projectRefs?: { slot: number; url: string }[];
   wordsPerSec?: number;
-  forcedStage?: "decoupage" | "prompts" | null;
   freeStageTesting?: boolean;
   onUpdated: (ep: Episode, startedImages?: boolean) => void;
   onSeriesRefresh?: () => void;
@@ -168,11 +168,17 @@ function plansSignature(list: Plan[]): string {
   );
 }
 
+function formatAudioTime(sec: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
 export function DecoupageEditor({
   episode,
   imagesPerPlan,
   projectRefs = [],
-  forcedStage,
   freeStageTesting,
   onUpdated,
   onSeriesRefresh,
@@ -187,6 +193,65 @@ export function DecoupageEditor({
   const [openingExcel, setOpeningExcel] = useState(false);
   const [downloadingExcel, setDownloadingExcel] = useState(false);
   const [uploadingAudio, setUploadingAudio] = useState(false);
+  const [excelMenuOpen, setExcelMenuOpen] = useState(false);
+  const excelMenuRef = useRef<HTMLDivElement | null>(null);
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!excelMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (excelMenuRef.current && !excelMenuRef.current.contains(e.target as Node)) {
+        setExcelMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExcelMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [excelMenuOpen]);
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [audioCur, setAudioCur] = useState(0);
+  const [audioDur, setAudioDur] = useState(0);
+
+  useEffect(() => {
+    setAudioPlaying(false);
+    setAudioCur(0);
+    setAudioDur(0);
+    if (audioElRef.current) {
+      try {
+        audioElRef.current.pause();
+        audioElRef.current.currentTime = 0;
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [episode.audio_url]);
+
+  function toggleAudioPlay() {
+    const el = audioElRef.current;
+    if (!el) return;
+    if (el.paused) {
+      el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  }
+
+  function seekAudio(e: React.MouseEvent<HTMLDivElement>) {
+    const el = audioElRef.current;
+    const total = audioDur || episode.audio_sec || 0;
+    if (!el || total <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    el.currentTime = ratio * total;
+    setAudioCur(el.currentTime);
+  }
   const [analysisOpen, setAnalysisOpen] = useState(true);
   const [bibleOpen, setBibleOpen] = useState(Boolean(episode.visual_bible));
   const [buildingBible, setBuildingBible] = useState(false);
@@ -204,11 +269,11 @@ export function DecoupageEditor({
     optionIdx?: number;
   } | null>(null);
 
-  const stage: "decoupage" | "prompts" = forcedStage
-    ? forcedStage
-    : episode.workflow_stage === "decoupage"
-    ? "decoupage"
-    : "prompts";
+  const hasPrompts =
+    episode.workflow_stage === "prompts" ||
+    plans.some((p) => Boolean((p.frame_text || "").trim() || (p.prompt_en || "").trim()));
+  const [showPromptsPanel, setShowPromptsPanel] = useState<boolean>(hasPrompts);
+  const stage: "decoupage" | "prompts" = hasPrompts ? "prompts" : "decoupage";
   const excelFilename = stage === "decoupage" ? "01_decoupage.xlsx" : "02_decoupage_prompts.xlsx";
   const smartAnalysis = parseSmartAnalysis(episode.smart_analysis);
 
@@ -229,8 +294,14 @@ export function DecoupageEditor({
       setPlans(episode.plans);
       lastServerEpRef.current = { id: episode.id, stage: nextStage, sig: nextSig };
       serverPlansSnapshotRef.current = episode.plans;
+      const nextHasPrompts =
+        nextStage === "prompts" ||
+        episode.plans.some((p) => Boolean((p.frame_text || "").trim() || (p.prompt_en || "").trim()));
       if (idChanged) {
         setRawModeRows({});
+        setShowPromptsPanel(nextHasPrompts);
+      } else if (nextHasPrompts) {
+        setShowPromptsPanel(true);
       }
     }
   }, [episode.id, episode.plans, episode.workflow_stage]);
@@ -489,26 +560,15 @@ export function DecoupageEditor({
         feedback: customFeedback.trim(),
         directing_style: style,
       });
+      setShowPromptsPanel(true);
       onUpdated(updated);
       setFeedback("");
       setShowRedoBox(false);
-      onNotify("پرامپت فارسی و انگلیسی پلان‌ها ساخته شد و فایل 02_decoupage_prompts.xlsx آماده است!");
+      onNotify("پرامپت فارسی و انگلیسی پلان‌ها ساخته شد و زیر هر پلان نمایش داده شد!");
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
       setGeneratingPrompts(false);
-    }
-  }
-
-  async function handleSwitchStage(target: "decoupage" | "prompts") {
-    setBusy(true);
-    try {
-      const updated = await api.setEpisodeStage(episode.id, target);
-      onUpdated(updated);
-    } catch (e: unknown) {
-      onNotify((e as Error).message, true);
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -680,199 +740,379 @@ export function DecoupageEditor({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Clean Stage Action Card */}
+      {/* Clean Single-Row Stage Action Bar */}
       <div className="excel-stage-card">
-        <div className="spread" style={{ gap: 10, flexWrap: "wrap" }}>
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <span className="pill ok" style={{ fontWeight: 700 }}>
-              <FileSpreadsheet size={13} />
-              {stage === "decoupage" ? "مرحله ۱ — دکوپاژ" : "مرحله ۲ — پرامپت"}
-            </span>
+        <input
+          ref={excelInputRef}
+          type="file"
+          accept=".xlsx,.xlsm"
+          hidden
+          disabled={anyBusy}
+          onChange={(e) => {
+            handleImportExcel(e.target.files?.[0]);
+            e.currentTarget.value = "";
+          }}
+        />
+
+        <div className="stage-bar-identity">
+          <div className="stage-bar-title-wrap">
             {!/^تست سریع مرحله\s*\d+$/.test((episode.name || "").trim()) && (
-              <strong style={{ fontSize: 15 }}>{episode.name}</strong>
+              <strong className="stage-bar-title" title={episode.name}>
+                {episode.name}
+              </strong>
             )}
-            <span className="pill">{plans.length} پلان</span>
-          </div>
-
-          <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-            {stage === "prompts" && (
-              <button className="sm" disabled={anyBusy} onClick={() => handleSwitchStage("decoupage")}>
-                <ArrowRight size={13} /> مرحله ۱
-              </button>
-            )}
-            {isCompletedOrStarted && onBackToGallery && (
-              <button className="sm" disabled={anyBusy} onClick={onBackToGallery}>
-                بازگشت به گالری
-              </button>
-            )}
-            <button
-              className="sm"
-              disabled={anyBusy}
-              onClick={() => api.openFolder(episode.id).catch((e) => onNotify(e.message, true))}
-              title="باز کردن پوشه این قسمت"
-            >
-              <FolderOpen size={13} /> پوشه
-            </button>
+            <span className="stage-bar-meta">
+              <span className="stage-dot" aria-hidden="true" />
+              مرحله ۱ · دکوپاژ و پرامپت
+              <span aria-hidden="true">·</span>
+              {plans.length} پلان
+              {hasPrompts && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span style={{ color: "var(--ok)", fontWeight: 600 }}>پرامپت آماده</span>
+                </>
+              )}
+            </span>
           </div>
         </div>
 
-        {/* Compact Stage Toolbar */}
-        <div className="excel-actions-bar">
-          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-            <button className="sm" disabled={anyBusy || openingExcel} onClick={handleOpenExcel} title={`باز کردن ${excelFilename}`}>
-              {openingExcel ? <Loader2 size={13} className="spin" /> : <FileSpreadsheet size={13} />}
-              اکسل
-            </button>
-            <button className="sm" disabled={anyBusy || downloadingExcel} onClick={handleDownloadExcel} title={`دانلود ${excelFilename}`}>
-              {downloadingExcel ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
-              دانلود
-            </button>
-            <button className="sm" disabled={anyBusy} onClick={handleSyncExcel} title="خواندن تغییرات ذخیره‌شده از اکسل">
-              {syncingExcel ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-              همگام‌سازی
-            </button>
-            <label
-              className="btn-link sm"
-              style={{ cursor: anyBusy ? "not-allowed" : "pointer", opacity: anyBusy ? 0.5 : 1, whiteSpace: "nowrap" }}
-              title="بارگذاری فایل اکسل اصلاح‌شده"
-            >
-              {importingExcel ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
-              آپلود اکسل
-              <input
-                type="file"
-                accept=".xlsx,.xlsm"
-                hidden
-                disabled={anyBusy}
-                onChange={(e) => {
-                  handleImportExcel(e.target.files?.[0]);
-                  e.currentTarget.value = "";
-                }}
-              />
-            </label>
-          </div>
-
-          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-            {stage === "decoupage" ? (
-              <>
-                <select
-                  style={{ width: "auto", minWidth: 155, maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
-                  value={style}
-                  disabled={anyBusy}
-                  onChange={(e) => setStyle(e.target.value as DirectingStyle)}
-                  title="سبک کارگردانی پرامپت‌ها"
-                >
-                  <option value="smart">هوشمند (AI)</option>
-                  <option value="balanced">متعادل</option>
-                  <option value="literal">وفادار به متن</option>
-                  <option value="ironic">طنز و تضاد</option>
-                </select>
-                <button className="primary sm" style={{ minHeight: 36, padding: "0 14px" }} disabled={anyBusy || plans.length === 0} onClick={() => handleGeneratePrompts()}>
-                  {generatingPrompts ? (
-                    <>
-                      <Loader2 size={14} className="spin" /> در حال ساخت...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles size={14} />{" "}
-                      {totalExpandedShots !== plans.length
-                        ? `ساخت پرامپت (${totalExpandedShots} شات) ←`
-                        : "ساخت پرامپت ←"}
-                    </>
-                  )}
-                </button>
-              </>
-            ) : (
-              <>
-                <button className="sm" disabled={anyBusy} onClick={() => setShowRedoBox((v) => !v)}>
-                  <RefreshCw size={13} className={generatingPrompts ? "spin" : ""} /> بازنویسی
-                </button>
-                {isCompletedOrStarted && onBackToGallery ? (
-                  <button className="primary sm" style={{ minHeight: 36, padding: "0 14px" }} disabled={anyBusy} onClick={onBackToGallery}>
-                    گالری تصاویر ←
-                  </button>
-                ) : (
-                  <button className="primary sm" style={{ minHeight: 36, padding: "0 14px" }} disabled={anyBusy || plans.length === 0} onClick={handleStartImages}>
-                    {busy ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
-                    ساخت تصاویر ({imagesPerPlan}) ←
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Compact Narration Audio Upload & Inline Player */}
-      <div className="audio-narration-bar">
-        <div className="row" style={{ gap: 10, flex: 1, minWidth: 160 }}>
-          <span className="pill" style={{ fontWeight: 600 }}>
-            <Music size={13} color="var(--accent)" /> نریشن صوتی
-          </span>
-          {episode.audio_name && episode.audio_url && (
-            <>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>{episode.audio_name}</span>
-              {episode.audio_sec ? (
-                <span className="pill ok" style={{ fontSize: 11.5 }}>{episode.audio_sec} ثانیه</span>
-              ) : null}
-              {episode.audio_align_status === "running" && (
-                <span className="pill running" style={{ fontSize: 11.5 }}>
-                  <Loader2 size={11} className="spin" /> هم‌ترازی با صدا...
-                </span>
-              )}
-              {episode.audio_align_status === "done" && (
-                <span className="pill ok" style={{ fontSize: 11.5 }}>زمان‌بندی دقیق ✓</span>
-              )}
-              {episode.audio_align_status === "error" && (
-                <span className="pill warn" style={{ fontSize: 11.5 }} title={episode.audio_align_error || ""}>
-                  خطا در هم‌ترازی
-                </span>
-              )}
-              <audio className="audio-narration-player" controls preload="metadata" src={episode.audio_url} />
-            </>
-          )}
-        </div>
-        <div className="row" style={{ gap: 6 }}>
-          {episode.audio_name && episode.audio_align_status !== "running" && (
+        <div className="stage-bar-controls">
+          <div className="stage-excel-wrap" ref={excelMenuRef}>
             <button
               type="button"
-              className="sm"
-              onClick={handleAlignAudio}
-              title="استخراج آفلاین زمان دقیق هر پلان از روی صدا (مدل medium)"
+              className="sm stage-surface-btn"
+              disabled={anyBusy}
+              onClick={() => setExcelMenuOpen((v) => !v)}
+              aria-expanded={excelMenuOpen}
+              title={`عملیات اکسل (${excelFilename})`}
             >
-              <RefreshCw size={12.5} /> هم‌ترازی با صدا
+              {openingExcel || downloadingExcel || syncingExcel || importingExcel ? (
+                <Loader2 size={13} className="spin" />
+              ) : (
+                <FileSpreadsheet size={13} />
+              )}
+              اکسل
+              <ChevronDown size={13} />
             </button>
-          )}
-          <label
-            className="btn-link sm"
-            style={{ cursor: uploadingAudio ? "wait" : "pointer", whiteSpace: "nowrap" }}
-            title="آپلود یا جایگزینی فایل صوتی نریشن (mp3, wav, m4a, ogg, flac)"
+            {excelMenuOpen && (
+              <div className="stage-excel-popover" role="menu">
+                <button
+                  type="button"
+                  className="stage-excel-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setExcelMenuOpen(false);
+                    handleOpenExcel();
+                  }}
+                >
+                  <FileSpreadsheet size={14} color="var(--accent)" />
+                  باز کردن اکسل
+                </button>
+                <button
+                  type="button"
+                  className="stage-excel-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setExcelMenuOpen(false);
+                    handleDownloadExcel();
+                  }}
+                >
+                  <Download size={14} />
+                  دانلود فایل (.xlsx)
+                </button>
+                <button
+                  type="button"
+                  className="stage-excel-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setExcelMenuOpen(false);
+                    handleSyncExcel();
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  همگام‌سازی از اکسل
+                </button>
+                <button
+                  type="button"
+                  className="stage-excel-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setExcelMenuOpen(false);
+                    excelInputRef.current?.click();
+                  }}
+                >
+                  <Upload size={14} />
+                  آپلود اکسل اصلاح‌شده
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="stage-icon-btn"
+            disabled={anyBusy}
+            onClick={() => api.openFolder(episode.id).catch((e) => onNotify(e.message, true))}
+            title="باز کردن پوشه این قسمت"
+            aria-label="باز کردن پوشه این قسمت"
           >
-            {uploadingAudio ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
-            {episode.audio_name ? "جایگزینی صدا" : "آپلود نریشن"}
-            <input
-              type="file"
-              accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac"
-              hidden
-              disabled={uploadingAudio}
-              onChange={(e) => {
-                handleUploadAudio(e.target.files?.[0]);
-                e.currentTarget.value = "";
-              }}
-            />
-          </label>
-          {episode.audio_name && (
+            <FolderOpen size={15} />
+          </button>
+
+          {!hasPrompts && isCompletedOrStarted && onBackToGallery && (
             <button
               type="button"
               className="sm ghost"
-              style={{ color: "var(--bad)" }}
-              disabled={uploadingAudio}
-              onClick={handleDeleteAudio}
-              title="حذف فایل صوتی نریشن"
+              disabled={anyBusy}
+              onClick={onBackToGallery}
             >
-              <X size={14} />
+              گالری
             </button>
           )}
+
+          <span className="stage-bar-divider" aria-hidden="true" />
+
+          {!hasPrompts ? (
+            <>
+              <select
+                className="stage-style-select"
+                value={style}
+                disabled={anyBusy}
+                onChange={(e) => setStyle(e.target.value as DirectingStyle)}
+                title="سبک کارگردانی پرامپت‌ها"
+              >
+                <option value="smart">هوشمند (AI)</option>
+                <option value="balanced">متعادل</option>
+                <option value="literal">وفادار به متن</option>
+                <option value="ironic">طنز و تضاد</option>
+              </select>
+              <button
+                className="primary sm"
+                style={{ minHeight: 36, padding: "0 14px" }}
+                disabled={anyBusy || plans.length === 0}
+                onClick={() => handleGeneratePrompts()}
+              >
+                {generatingPrompts ? (
+                  <>
+                    <Loader2 size={14} className="spin" /> در حال ساخت...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles size={14} />{" "}
+                    {totalExpandedShots !== plans.length
+                      ? `ساخت پرامپت (${totalExpandedShots} شات)`
+                      : "ساخت پرامپت"}
+                  </>
+                )}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                className="sm stage-surface-btn"
+                disabled={anyBusy}
+                onClick={() => setShowRedoBox((v) => !v)}
+              >
+                <RefreshCw size={13} className={generatingPrompts ? "spin" : ""} /> بازنویسی پرامپت
+              </button>
+              {isCompletedOrStarted && onBackToGallery ? (
+                <button
+                  className="primary sm"
+                  style={{ minHeight: 36, padding: "0 14px" }}
+                  disabled={anyBusy}
+                  onClick={onBackToGallery}
+                >
+                  گالری تصاویر ←
+                </button>
+              ) : (
+                <button
+                  className="primary sm"
+                  style={{ minHeight: 36, padding: "0 14px" }}
+                  disabled={anyBusy || plans.length === 0}
+                  onClick={handleStartImages}
+                >
+                  {busy ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
+                  ساخت تصاویر ({imagesPerPlan}) ←
+                </button>
+              )}
+            </>
+          )}
         </div>
+      </div>
+
+      {/* Minimal Narration Audio Bar */}
+      <div className="audio-narration-bar">
+        {episode.audio_name && episode.audio_url ? (
+          <>
+            <audio
+              ref={audioElRef}
+              preload="metadata"
+              src={episode.audio_url}
+              onLoadedMetadata={(e) => {
+                const d = e.currentTarget.duration;
+                if (Number.isFinite(d) && d > 0) setAudioDur(d);
+              }}
+              onTimeUpdate={(e) => setAudioCur(e.currentTarget.currentTime || 0)}
+              onPlay={() => setAudioPlaying(true)}
+              onPause={() => setAudioPlaying(false)}
+              onEnded={() => {
+                setAudioPlaying(false);
+                setAudioCur(0);
+              }}
+            />
+            <div className="audio-bar-main">
+              <button
+                type="button"
+                className={`audio-play-btn ${audioPlaying ? "is-playing" : ""}`}
+                onClick={toggleAudioPlay}
+                aria-label="پخش یا توقف نریشن"
+                title={audioPlaying ? "توقف" : "پخش"}
+              >
+                {audioPlaying ? <Pause size={13} /> : <Play size={13} style={{ marginRight: -1 }} />}
+              </button>
+              <span
+                className="audio-bar-name"
+                title={episode.audio_name}
+                dir="ltr"
+                style={{ unicodeBidi: "isolate" }}
+              >
+                {episode.audio_name}
+              </span>
+              <div className="audio-bar-meta">
+                {(audioDur || episode.audio_sec || 0) > 0 && (
+                  <span dir="ltr" style={{ unicodeBidi: "isolate" }}>
+                    {audioPlaying || audioCur > 0
+                      ? `${formatAudioTime(audioCur)} / ${formatAudioTime(audioDur || episode.audio_sec || 0)}`
+                      : formatAudioTime(audioDur || episode.audio_sec || 0)}
+                  </span>
+                )}
+                {episode.audio_align_status === "running" && (
+                  <>
+                    <span className="audio-meta-dot">·</span>
+                    <span className="audio-meta-status is-running">
+                      <Loader2 size={12} className="spin" /> در حال هم‌ترازی...
+                    </span>
+                  </>
+                )}
+                {episode.audio_align_status === "done" && (
+                  <>
+                    <span className="audio-meta-dot">·</span>
+                    <span className="audio-meta-status is-ok">
+                      <Check size={12} /> هم‌تراز شده
+                    </span>
+                  </>
+                )}
+                {episode.audio_align_status === "error" && (
+                  <>
+                    <span className="audio-meta-dot">·</span>
+                    <span
+                      className="audio-meta-status is-error"
+                      title={episode.audio_align_error || ""}
+                    >
+                      خطا در هم‌ترازی
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="audio-bar-actions">
+              {episode.audio_align_status === "done" && (
+                <button
+                  type="button"
+                  className="audio-icon-btn"
+                  onClick={handleAlignAudio}
+                  title="هم‌ترازی مجدد با صدا"
+                  aria-label="هم‌ترازی مجدد با صدا"
+                >
+                  <RefreshCw size={14} />
+                </button>
+              )}
+              {episode.audio_align_status !== "done" && episode.audio_align_status !== "running" && (
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={handleAlignAudio}
+                  title="استخراج آفلاین زمان دقیق هر پلان از روی صدا"
+                >
+                  <RefreshCw size={12.5} /> هم‌ترازی
+                </button>
+              )}
+              <label
+                className="audio-icon-btn"
+                style={{ cursor: uploadingAudio ? "wait" : "pointer" }}
+                title="جایگزینی فایل صوتی"
+                aria-label="جایگزینی فایل صوتی"
+              >
+                {uploadingAudio ? <Loader2 size={14} className="spin" /> : <Upload size={14} />}
+                <input
+                  type="file"
+                  accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac"
+                  hidden
+                  disabled={uploadingAudio}
+                  onChange={(e) => {
+                    handleUploadAudio(e.target.files?.[0]);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                className="audio-icon-btn is-danger"
+                disabled={uploadingAudio}
+                onClick={handleDeleteAudio}
+                title="حذف فایل صوتی"
+                aria-label="حذف فایل صوتی"
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+            {(audioPlaying || audioCur > 0) && (audioDur || episode.audio_sec || 0) > 0 && (
+              <div
+                className="audio-bar-progress-track"
+                dir="ltr"
+                onClick={seekAudio}
+                title="پرش به زمان دلخواه"
+              >
+                <div
+                  className="audio-bar-progress-fill"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.max(0, (audioCur / (audioDur || episode.audio_sec || 1)) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="audio-bar-main">
+              <Music size={15} color="var(--muted)" />
+              <span className="muted" style={{ fontSize: 13 }}>نریشن صوتی (اختیاری)</span>
+            </div>
+            <div className="audio-bar-actions">
+              <label
+                className="btn-link sm"
+                style={{ cursor: uploadingAudio ? "wait" : "pointer", whiteSpace: "nowrap" }}
+                title="آپلود فایل صوتی نریشن (mp3, wav, m4a, ogg, flac)"
+              >
+                {uploadingAudio ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+                آپلود نریشن
+                <input
+                  type="file"
+                  accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac"
+                  hidden
+                  disabled={uploadingAudio}
+                  onChange={(e) => {
+                    handleUploadAudio(e.target.files?.[0]);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Special Episode Characters & Shared Series Assets (tagged references) */}
@@ -1009,7 +1249,7 @@ export function DecoupageEditor({
         </div>
       )}
 
-      {stage === "prompts" && showRedoBox && (
+      {hasPrompts && showRedoBox && (
         <div className="redecoupage-box">
           <div className="spread" style={{ marginBottom: 8 }}>
             <strong style={{ fontSize: 13.5 }}>بازنویسی پرامپت‌ها</strong>
@@ -1044,21 +1284,31 @@ export function DecoupageEditor({
       {/* Clean In-App Preview & Quick-Edit Table */}
       <div className="card" style={{ padding: 18 }}>
         <div className="spread" style={{ marginBottom: 14 }}>
-          <strong style={{ fontSize: 15 }}>جدول دکوپاژ</strong>
+          <strong style={{ fontSize: 15 }}>جدول دکوپاژ و پرامپت</strong>
           <div className="row" style={{ gap: 8 }}>
-            {stage === "prompts" && hasUnexpandedMulti && !isCompletedOrStarted && (
+            <button
+              type="button"
+              className="sm ghost"
+              disabled={anyBusy}
+              onClick={() => setShowPromptsPanel((v) => !v)}
+              title={showPromptsPanel ? "مخفی کردن باکس پرامپت‌ها" : "نمایش باکس پرامپت فارسی و انگلیسی زیر هر پلان"}
+            >
+              {showPromptsPanel ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              {showPromptsPanel ? "بستن پرامپت‌ها" : hasPrompts ? "نمایش پرامپت‌ها" : "پرامپت دستی"}
+            </button>
+            {hasUnexpandedMulti && !isCompletedOrStarted && (
               <button
                 type="button"
                 className="sm"
                 disabled={anyBusy}
                 onClick={handleExpandDecoupages}
-                title="باز کردن دکوپاژهای انتخاب‌شده به ردیف‌های مستقل در مرحله پرامپت"
+                title="باز کردن دکوپاژهای انتخاب‌شده به ردیف‌های مستقل"
               >
                 {expanding ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                تفکیک به {toPersianDigits(totalExpandedShots)} ردیف پرامپت
+                تفکیک به {toPersianDigits(totalExpandedShots)} ردیف
               </button>
             )}
-            {stage === "decoupage" && !isCompletedOrStarted && (
+            {!isCompletedOrStarted && (
               <button
                 type="button"
                 disabled={anyBusy || plans.length === 0}
@@ -1091,345 +1341,240 @@ export function DecoupageEditor({
         </div>
 
         <div className="studio-plan-list">
-          {plans.map((p, i) => (
-            <div key={i} className={`studio-plan-row ${stage === "prompts" ? "is-prompts" : "is-decoupage"}`}>
-              {/* Plan Number Column */}
-              <div className="studio-plan-num-col">
-                <span className="studio-plan-badge" dir="ltr">#{p.number}</span>
-                <input
-                  type="number"
-                  min={1}
-                  value={p.number}
-                  onChange={(e) => updatePlan(i, { number: Math.max(1, Number(e.target.value) || i + 1) })}
-                  title="شماره پلان"
-                  style={{ width: 58, textAlign: "center", padding: "4px 6px", fontSize: 12.5 }}
-                />
-                <div className="row" style={{ gap: 4 }}>
-                  {stage === "prompts" && (
+          {plans.map((p, i) => {
+            const planHasPrompt = Boolean((p.frame_text || "").trim() || (p.prompt_en || "").trim());
+            const showPromptForRow = showPromptsPanel;
+            return (
+            <div key={i} className="studio-plan-card">
+              <div className="studio-plan-row is-decoupage">
+                {/* Plan Number Column */}
+                <div className="studio-plan-num-col">
+                  <span className="studio-plan-badge" dir="ltr">#{p.number}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={p.number}
+                    onChange={(e) => updatePlan(i, { number: Math.max(1, Number(e.target.value) || i + 1) })}
+                    title="شماره پلان"
+                    style={{ width: 58, textAlign: "center", padding: "4px 6px", fontSize: 12.5 }}
+                  />
+                  <div className="row" style={{ gap: 4 }}>
+                    {planHasPrompt && (
+                      <button
+                        type="button"
+                        className="sm ghost"
+                        style={{ minHeight: 28, padding: "0 6px" }}
+                        onClick={() => showPreview(p)}
+                        title="پیش‌نمایش پرامپت کامل (پرامپت ثابت + انگلیسی)"
+                      >
+                        <Eye size={14} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="sm ghost"
-                      style={{ minHeight: 28, padding: "0 6px" }}
-                      onClick={() => showPreview(p)}
-                      title="پیش‌نمایش پرامپت کامل (پرامپت ثابت + انگلیسی)"
+                      style={{ minHeight: 28, padding: "0 6px", color: "var(--bad)" }}
+                      onClick={() => removePlan(i)}
+                      title="حذف پلان"
                     >
-                      <Eye size={14} />
+                      <Trash2 size={14} />
                     </button>
+                  </div>
+                </div>
+
+                {/* Narration + Decoupage Columns */}
+                <div className="studio-plan-cell">
+                  <div className="studio-cell-label">متن نریشن</div>
+                  <textarea
+                    rows={3}
+                    value={p.narration || ""}
+                    placeholder="متن نریشن این پلان..."
+                    onFocus={(e) => {
+                      focusedCellRef.current = { index: i, field: "narration", el: e.currentTarget };
+                    }}
+                    onChange={(e) => updatePlan(i, { narration: e.target.value })}
+                  />
+                </div>
+                <div className="studio-plan-cell">
+                  {(() => {
+                    const parsed = splitDecoupageOptions(p.decoupage_text);
+                    const isMulti = parsed.items.length >= 2 && parsed.kind !== "single";
+                    const isRaw = Boolean(rawModeRows[i]);
+                    const sel = isMulti ? parseSelectedIndices(p.selected_decoupages, parsed.items.length) : [];
+                    const selSet = new Set(sel);
+
+                    const toggleOption = (optIdx: number) => {
+                      const nextSet = new Set(selSet);
+                      if (nextSet.has(optIdx)) nextSet.delete(optIdx);
+                      else nextSet.add(optIdx);
+                      const sorted = Array.from(nextSet).sort((a, b) => a - b);
+                      const nextVal = sorted.length === parsed.items.length ? "" : JSON.stringify(sorted);
+                      updatePlan(i, { selected_decoupages: nextVal });
+                      if (p.id) {
+                        const updatedSnapshot = serverPlansSnapshotRef.current.map((sp) =>
+                          sp.id === p.id ? { ...sp, selected_decoupages: nextVal } : sp
+                        );
+                        serverPlansSnapshotRef.current = updatedSnapshot;
+                        lastServerEpRef.current = {
+                          ...lastServerEpRef.current,
+                          sig: plansSignature(updatedSnapshot),
+                        };
+                        api.updatePlan(p.id, { selected_decoupages: nextVal }).catch(() => {});
+                      }
+                    };
+
+                    const editOption = (optIdx: number, val: string) => {
+                      if (parsed.kind === "single") return;
+                      const nextItems = parsed.items.map((it, oi) => (oi === optIdx ? val : it));
+                      updatePlan(i, { decoupage_text: serializeOptions(nextItems, parsed.kind) });
+                    };
+
+                    return (
+                      <>
+                        <div className="spread" style={{ marginBottom: 4, gap: 6, flexWrap: "wrap" }}>
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
+                            {isMulti && (
+                              <span
+                                className={`pill ${sel.length > 0 ? "ok" : ""}`}
+                                style={{ fontSize: 10.5, padding: "1px 7px" }}
+                                title="تعداد گزینه‌های انتخاب‌شده برای ساخت پرامپت"
+                              >
+                                {toPersianDigits(sel.length)} از {toPersianDigits(parsed.items.length)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                            {allPlanTags.map((c) => {
+                              const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                              const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
+                              const isUsed = [rawTag, c.english_tag || "", c.name || ""]
+                                .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
+                                .some((t) => Boolean(t) && hay.includes(t));
+                              return (
+                                <button
+                                  key={c.key}
+                                  type="button"
+                                  className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
+                                  dir="ltr"
+                                  title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
+                                  onClick={() => {
+                                    const f = focusedCellRef.current;
+                                    const optTarget =
+                                      isMulti && !isRaw
+                                        ? f && f.index === i && f.optionIdx !== undefined
+                                          ? f.optionIdx
+                                          : sel[0] ?? 0
+                                        : undefined;
+                                    insertTagIntoPlan(i, "decoupage_text", rawTag, f?.index === i ? f.el : undefined, optTarget);
+                                  }}
+                                >
+                                  @{rawTag}
+                                </button>
+                              );
+                            })}
+                            {isMulti && (
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{ minHeight: 22, padding: "0 6px", fontSize: 11, color: "var(--text-muted)" }}
+                                onClick={() => setRawModeRows((prev) => ({ ...prev, [i]: !prev[i] }))}
+                              >
+                                {isRaw ? "نمای گزینه‌ای" : "متن خام"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isMulti && !isRaw ? (
+                          <div className="dec-option-list">
+                            {parsed.items.map((optText, optIdx) => {
+                              const isChecked = selSet.has(optIdx);
+                              return (
+                                <div
+                                  key={optIdx}
+                                  className={`dec-option-item ${isChecked ? "" : "is-unchecked"}`}
+                                >
+                                  <label
+                                    className="dec-option-check-wrap"
+                                    title={isChecked ? "انتخاب‌شده برای ساخت پرامپت" : "انتخاب نشده (در ساخت پرامپت رد می‌شود)"}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      className="dec-option-check"
+                                      checked={isChecked}
+                                      onChange={() => toggleOption(optIdx)}
+                                    />
+                                    {parsed.kind === "numbered" && (
+                                      <span className="dec-option-num">{toPersianDigits(optIdx + 1)}</span>
+                                    )}
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    className="dec-option-input"
+                                    value={optText}
+                                    onFocus={(e) => {
+                                      focusedCellRef.current = {
+                                        index: i,
+                                        field: "decoupage_text",
+                                        el: e.currentTarget,
+                                        optionIdx: optIdx,
+                                      };
+                                    }}
+                                    onChange={(e) => editOption(optIdx, e.target.value)}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <textarea
+                            rows={3}
+                            value={p.decoupage_text || ""}
+                            placeholder="توصیف صحنه و دکوپاژ مربوط به همین بخش..."
+                            onFocus={(e) => {
+                              focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
+                            }}
+                            onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
+                          />
+                        )}
+                      </>
+                    );
+                  })()}
+                  {(p.video_note || "").trim() && (
+                    <div
+                      className="muted"
+                      style={{
+                        fontSize: 11.5,
+                        lineHeight: 1.5,
+                        marginTop: 4,
+                        padding: "4px 8px",
+                        borderRadius: 8,
+                        border: "1px dashed var(--border)",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      <strong>ویدیو (مرحله ۴):</strong> {p.video_note}
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="sm ghost"
-                    style={{ minHeight: 28, padding: "0 6px", color: "var(--bad)" }}
-                    onClick={() => removePlan(i)}
-                    title="حذف پلان"
-                  >
-                    <Trash2 size={14} />
-                  </button>
                 </div>
               </div>
 
-              {/* Stage 1: Separate Narration + Decoupage Columns */}
-              {stage === "decoupage" ? (
-                <>
-                  <div className="studio-plan-cell">
-                    <div className="studio-cell-label">متن نریشن</div>
-                    <textarea
-                      rows={3}
-                      value={p.narration || ""}
-                      placeholder="متن نریشن این پلان..."
-                      onFocus={(e) => {
-                        focusedCellRef.current = { index: i, field: "narration", el: e.currentTarget };
-                      }}
-                      onChange={(e) => updatePlan(i, { narration: e.target.value })}
-                    />
-                  </div>
-                  <div className="studio-plan-cell">
-                    {(() => {
-                      const parsed = splitDecoupageOptions(p.decoupage_text);
-                      const isMulti = parsed.items.length >= 2 && parsed.kind !== "single";
-                      const isRaw = Boolean(rawModeRows[i]);
-                      const sel = isMulti ? parseSelectedIndices(p.selected_decoupages, parsed.items.length) : [];
-                      const selSet = new Set(sel);
-
-                      const toggleOption = (optIdx: number) => {
-                        const nextSet = new Set(selSet);
-                        if (nextSet.has(optIdx)) nextSet.delete(optIdx);
-                        else nextSet.add(optIdx);
-                        const sorted = Array.from(nextSet).sort((a, b) => a - b);
-                        const nextVal = sorted.length === parsed.items.length ? "" : JSON.stringify(sorted);
-                        updatePlan(i, { selected_decoupages: nextVal });
-                        if (p.id) {
-                          const updatedSnapshot = serverPlansSnapshotRef.current.map((sp) =>
-                            sp.id === p.id ? { ...sp, selected_decoupages: nextVal } : sp
-                          );
-                          serverPlansSnapshotRef.current = updatedSnapshot;
-                          lastServerEpRef.current = {
-                            ...lastServerEpRef.current,
-                            sig: plansSignature(updatedSnapshot),
-                          };
-                          api.updatePlan(p.id, { selected_decoupages: nextVal }).catch(() => {});
-                        }
-                      };
-
-                      const editOption = (optIdx: number, val: string) => {
-                        if (parsed.kind === "single") return;
-                        const nextItems = parsed.items.map((it, oi) => (oi === optIdx ? val : it));
-                        updatePlan(i, { decoupage_text: serializeOptions(nextItems, parsed.kind) });
-                      };
-
-                      return (
-                        <>
-                          <div className="spread" style={{ marginBottom: 4, gap: 6, flexWrap: "wrap" }}>
-                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                              <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
-                              {isMulti && (
-                                <span
-                                  className={`pill ${sel.length > 0 ? "ok" : ""}`}
-                                  style={{ fontSize: 10.5, padding: "1px 7px" }}
-                                  title="تعداد گزینه‌های انتخاب‌شده برای ساخت پرامپت"
-                                >
-                                  {toPersianDigits(sel.length)} از {toPersianDigits(parsed.items.length)}
-                                </span>
-                              )}
-                            </div>
-                            <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                              {allPlanTags.map((c) => {
-                                const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
-                                const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
-                                const isUsed = [rawTag, c.english_tag || "", c.name || ""]
-                                  .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
-                                  .some((t) => Boolean(t) && hay.includes(t));
-                                return (
-                                  <button
-                                    key={c.key}
-                                    type="button"
-                                    className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
-                                    dir="ltr"
-                                    title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
-                                    onClick={() => {
-                                      const f = focusedCellRef.current;
-                                      const optTarget =
-                                        isMulti && !isRaw
-                                          ? f && f.index === i && f.optionIdx !== undefined
-                                            ? f.optionIdx
-                                            : sel[0] ?? 0
-                                          : undefined;
-                                      insertTagIntoPlan(i, "decoupage_text", rawTag, f?.index === i ? f.el : undefined, optTarget);
-                                    }}
-                                  >
-                                    @{rawTag}
-                                  </button>
-                                );
-                              })}
-                              {isMulti && (
-                                <button
-                                  type="button"
-                                  className="ghost"
-                                  style={{ minHeight: 22, padding: "0 6px", fontSize: 11, color: "var(--text-muted)" }}
-                                  onClick={() => setRawModeRows((prev) => ({ ...prev, [i]: !prev[i] }))}
-                                >
-                                  {isRaw ? "نمای گزینه‌ای" : "متن خام"}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          {isMulti && !isRaw ? (
-                            <div className="dec-option-list">
-                              {parsed.items.map((optText, optIdx) => {
-                                const isChecked = selSet.has(optIdx);
-                                return (
-                                  <div
-                                    key={optIdx}
-                                    className={`dec-option-item ${isChecked ? "" : "is-unchecked"}`}
-                                  >
-                                    <label
-                                      className="dec-option-check-wrap"
-                                      title={isChecked ? "انتخاب‌شده برای ساخت پرامپت" : "انتخاب نشده (در مرحله بعد رد می‌شود)"}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        className="dec-option-check"
-                                        checked={isChecked}
-                                        onChange={() => toggleOption(optIdx)}
-                                      />
-                                      {parsed.kind === "numbered" && (
-                                        <span className="dec-option-num">{toPersianDigits(optIdx + 1)}</span>
-                                      )}
-                                    </label>
-                                    <textarea
-                                      rows={2}
-                                      className="dec-option-input"
-                                      value={optText}
-                                      onFocus={(e) => {
-                                        focusedCellRef.current = {
-                                          index: i,
-                                          field: "decoupage_text",
-                                          el: e.currentTarget,
-                                          optionIdx: optIdx,
-                                        };
-                                      }}
-                                      onChange={(e) => editOption(optIdx, e.target.value)}
-                                    />
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <textarea
-                              rows={3}
-                              value={p.decoupage_text || ""}
-                              placeholder="توصیف صحنه و دکوپاژ مربوط به همین بخش..."
-                              onFocus={(e) => {
-                                focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
-                              }}
-                              onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
-                            />
-                          )}
-                        </>
-                      );
-                    })()}
-                    {(p.video_note || "").trim() && (
-                      <div
-                        className="muted"
-                        style={{
-                          fontSize: 11.5,
-                          lineHeight: 1.5,
-                          marginTop: 4,
-                          padding: "4px 8px",
-                          borderRadius: 8,
-                          border: "1px dashed var(--border)",
-                          whiteSpace: "pre-wrap",
-                        }}
-                      >
-                        <strong>ویدیو (مرحله ۵):</strong> {p.video_note}
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  {/* Stage 2 Column 2: Stacked Narration + Decoupage */}
-                  <div className="studio-plan-cell" style={{ gap: 6 }}>
-                    <div className="studio-cell-label" style={{ margin: 0 }}>متن نریشن</div>
-                    <textarea
-                      rows={2}
-                      value={p.narration || ""}
-                      placeholder="متن نریشن..."
-                      onFocus={(e) => {
-                        focusedCellRef.current = { index: i, field: "narration", el: e.currentTarget };
-                      }}
-                      onChange={(e) => updatePlan(i, { narration: e.target.value })}
-                    />
-                    {(() => {
-                      const parsed = splitDecoupageOptions(p.decoupage_text);
-                      const isMulti = parsed.items.length >= 2 && parsed.kind !== "single";
-                      const sel = isMulti ? parseSelectedIndices(p.selected_decoupages, parsed.items.length) : [];
-                      const editOpt = (optIdx: number, val: string) => {
-                        if (parsed.kind === "single") return;
-                        const nextItems = parsed.items.map((it, oi) => (oi === optIdx ? val : it));
-                        updatePlan(i, { decoupage_text: serializeOptions(nextItems, parsed.kind) });
-                      };
-                      return (
-                        <>
-                          <div className="spread" style={{ gap: 6, flexWrap: "wrap", marginTop: 2 }}>
-                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                              <div className="studio-cell-label" style={{ margin: 0 }}>دکوپاژ پلان</div>
-                              {isMulti && sel.length >= 2 && (
-                                <span className="pill ok" style={{ fontSize: 10.5, padding: "1px 7px" }}>
-                                  {toPersianDigits(sel.length)} شات انتخاب‌شده
-                                </span>
-                              )}
-                            </div>
-                            {allPlanTags.length > 0 && (
-                              <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                                {allPlanTags.map((c) => {
-                                  const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
-                                  const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
-                                  const isUsed = [rawTag, c.english_tag || "", c.name || ""]
-                                    .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
-                                    .some((t) => Boolean(t) && hay.includes(t));
-                                  return (
-                                    <button
-                                      key={c.key}
-                                      type="button"
-                                      className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
-                                      dir="ltr"
-                                      title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
-                                      onClick={() => insertTagIntoPlan(i, "frame_text", rawTag)}
-                                    >
-                                      @{rawTag}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                          {isMulti ? (
-                            sel.length === 0 ? (
-                              <div className="muted" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, border: "1px dashed var(--border)" }}>
-                                هیچ دکوپاژی انتخاب نشده — پرامپت از متن نریشن ساخته می‌شود
-                              </div>
-                            ) : sel.length === 1 ? (
-                              <textarea
-                                rows={2}
-                                value={parsed.items[sel[0]] || ""}
-                                placeholder="دکوپاژ انتخاب‌شده..."
-                                onFocus={(e) => {
-                                  focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget, optionIdx: sel[0] };
-                                }}
-                                onChange={(e) => editOpt(sel[0], e.target.value)}
-                              />
-                            ) : (
-                              <div className="dec-option-list">
-                                {sel.map((optIdx, pos) => (
-                                  <div key={optIdx} className="dec-option-item">
-                                    <span className="dec-option-num" style={{ marginTop: 5 }}>
-                                      {toPersianDigits(pos + 1)}
-                                    </span>
-                                    <textarea
-                                      rows={2}
-                                      className="dec-option-input"
-                                      value={parsed.items[optIdx] || ""}
-                                      onFocus={(e) => {
-                                        focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget, optionIdx: optIdx };
-                                      }}
-                                      onChange={(e) => editOpt(optIdx, e.target.value)}
-                                    />
-                                  </div>
-                                ))}
-                              </div>
-                            )
-                          ) : (
-                            <textarea
-                              rows={2}
-                              value={p.decoupage_text || ""}
-                              placeholder="دکوپاژ مربوط به این بخش..."
-                              onFocus={(e) => {
-                                focusedCellRef.current = { index: i, field: "decoupage_text", el: e.currentTarget };
-                              }}
-                              onChange={(e) => updatePlan(i, { decoupage_text: e.target.value })}
-                            />
-                          )}
-                        </>
-                      );
-                    })()}
-                  </div>
-
-                  {/* Stage 2 Column 3 & 4: Persian Prompt + English Prompt */}
+              {/* Inline Prompts Section directly underneath each plan */}
+              {showPromptForRow && (
+                <div className="studio-plan-prompts-drawer">
                   <div className="studio-plan-cell">
                     <div className="studio-cell-label">پرامپت فارسی</div>
                     <textarea
-                      rows={5}
+                      rows={3}
                       value={p.frame_text || ""}
-                      placeholder=""
+                      placeholder="پرامپت فارسی تصویر این پلان..."
                       onFocus={(e) => {
                         focusedCellRef.current = { index: i, field: "frame_text", el: e.currentTarget };
                       }}
                       onChange={(e) => updatePlan(i, { frame_text: e.target.value })}
                     />
                   </div>
-
                   <div className="studio-plan-cell">
                     <div className="spread" style={{ marginBottom: 4 }}>
                       <span className="studio-cell-label" style={{ margin: 0 }}>پرامپت انگلیسی</span>
@@ -1438,19 +1583,20 @@ export function DecoupageEditor({
                     <textarea
                       dir="ltr"
                       className="en-prompt-box"
-                      rows={5}
+                      rows={3}
                       value={p.prompt_en || ""}
-                      placeholder=""
+                      placeholder="English image generation prompt..."
                       onFocus={(e) => {
                         focusedCellRef.current = { index: i, field: "prompt_en", el: e.currentTarget };
                       }}
                       onChange={(e) => updatePlan(i, { prompt_en: e.target.value })}
                     />
                   </div>
-                </>
+                </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

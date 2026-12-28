@@ -1256,6 +1256,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
               <div className="settings-section-card">
                 <div className="settings-section-title">هوشمندی و صف</div>
                 <Toggle k="auto_switch_account" label="سوییچ خودکار هنگام محدودیت" />
+                <Toggle k="episode_account_affinity" label="حفظ راکورد قسمت (اولویت یک اکانت برای هر قسمت)" />
                 <Toggle k="auto_resume_after_limit" label="ادامه خودکار پس از محدودیت" />
                 <Toggle k="web_reuse_refs_in_chat" label="بررسی و فراخوانی خودکار رفرنس‌ها با @ در چت جدید (بدون آپلود مجدد)" />
                 <Toggle k="crop_16_9" label="برش دقیق به ابعاد پروژه" />
@@ -1272,6 +1273,7 @@ export function SettingsModal({ project, episodes = [], initialTab, settings, as
                 <Toggle k="ui_show_images_per_plan" label="تعداد تصویر در فرم اصلی" />
                 <Toggle k="ui_show_output_path" label="مسیر خروجی در فرم اصلی" />
                 <Toggle k="ui_show_history" label="لیست قسمت‌ها در نوار کناری" />
+                <Toggle k="ui_show_image_source" label="نمایش اکانت و لینک چت سازنده روی کارت تصویر" />
               </div>
             </>
           )}
