@@ -32,31 +32,67 @@ def _dhash_bits(img) -> int:
     return bits
 
 
-_mono_ref_cache: dict[tuple[tuple[str, int], ...], bool] = {}
+_mono_ref_cache: dict[tuple[tuple[str, int], ...], dict[str, Any]] = {}
 
 
-def measure_color_saturation(rgb_img) -> tuple[float, float]:
-    """Return (mean_saturation_0_255, pct_colored_pixels_0_100) for an RGB PIL image."""
+def measure_style_metrics(rgb_img) -> dict[str, float]:
+    """Measure color saturation and luminance distribution for style-drift checks."""
     hsv = rgb_img.resize((256, 256)).convert("HSV")
     raw = list(hsv.get_flattened_data()) if hasattr(hsv, "get_flattened_data") else list(hsv.getdata())
     if not raw:
-        return 0.0, 0.0
+        return {
+            "mean_s": 0.0,
+            "pct_colored": 0.0,
+            "white_pct": 0.0,
+            "mid_pct": 0.0,
+            "dark_pct": 0.0,
+        }
     total = len(raw)
     s_sum = 0
     colored = 0
+    white = 0
+    mid = 0
+    dark = 0
     for px in raw:
         s = px[1]
         v = px[2]
         s_sum += s
         if s > 45 and v > 35:
             colored += 1
-    return (s_sum / total), (100.0 * colored / total)
+        if v < 60:
+            dark += 1
+        elif v >= 220 and s <= 35:
+            white += 1
+        else:
+            mid += 1
+    inv = 100.0 / total
+    return {
+        "mean_s": s_sum / total,
+        "pct_colored": colored * inv,
+        "white_pct": white * inv,
+        "mid_pct": mid * inv,
+        "dark_pct": dark * inv,
+    }
 
 
-def is_monochrome_ref_set(ref_paths: list[str] | None) -> bool:
-    """True when at least one valid ref exists and all inspected project refs (up to 3) are monochrome B&W."""
+def measure_color_saturation(rgb_img) -> tuple[float, float]:
+    """Return (mean_saturation_0_255, pct_colored_pixels_0_100) for an RGB PIL image."""
+    m = measure_style_metrics(rgb_img)
+    return m["mean_s"], m["pct_colored"]
+
+
+def ref_style_profile(ref_paths: list[str] | None) -> dict[str, Any]:
+    """Compute a cached style fingerprint for up to 3 base project reference images."""
+    empty: dict[str, Any] = {
+        "has_refs": False,
+        "is_monochrome": False,
+        "is_white_bg_lineart": False,
+        "avg_white": 0.0,
+        "avg_mid": 0.0,
+        "avg_sat": 0.0,
+    }
     if not ref_paths:
-        return False
+        return empty
     valid: list[tuple[str, int]] = []
     for rp in ref_paths[:3]:
         p = Path(rp)
@@ -67,28 +103,79 @@ def is_monochrome_ref_set(ref_paths: list[str] | None) -> bool:
         except Exception:
             continue
     if not valid:
-        return False
+        return empty
     cache_key = tuple(valid)
     cached = _mono_ref_cache.get(cache_key)
     if cached is not None:
-        return cached
+        return dict(cached)
     from PIL import Image
 
-    all_mono = True
+    metrics_list: list[dict[str, float]] = []
+    all_ok = True
     for rpath, _ in valid:
         try:
             with Image.open(rpath) as rim:
-                mean_s, pct_colored = measure_color_saturation(rim.convert("RGB"))
-            if mean_s >= 8.0 or pct_colored >= 2.5:
-                all_mono = False
-                break
+                metrics_list.append(measure_style_metrics(rim.convert("RGB")))
         except Exception:
-            all_mono = False
+            all_ok = False
             break
+    if not all_ok or not metrics_list:
+        prof = dict(empty)
+        prof["has_refs"] = True
+    else:
+        n = len(metrics_list)
+        avg_sat = sum(m["mean_s"] for m in metrics_list) / n
+        avg_white = sum(m["white_pct"] for m in metrics_list) / n
+        avg_mid = sum(m["mid_pct"] for m in metrics_list) / n
+        is_mono = all(m["mean_s"] < 8.0 and m["pct_colored"] < 2.5 for m in metrics_list)
+        is_white_bg_lineart = bool(is_mono and avg_white >= 62.0 and avg_mid <= 28.0)
+        prof = {
+            "has_refs": True,
+            "is_monochrome": is_mono,
+            "is_white_bg_lineart": is_white_bg_lineart,
+            "avg_white": round(avg_white, 2),
+            "avg_mid": round(avg_mid, 2),
+            "avg_sat": round(avg_sat, 2),
+        }
     if len(_mono_ref_cache) > 128:
         _mono_ref_cache.clear()
-    _mono_ref_cache[cache_key] = all_mono
-    return all_mono
+    _mono_ref_cache[cache_key] = prof
+    return dict(prof)
+
+
+def is_monochrome_ref_set(ref_paths: list[str] | None) -> bool:
+    """True when at least one valid ref exists and all inspected project refs (up to 3) are monochrome B&W."""
+    return bool(ref_style_profile(ref_paths)["is_monochrome"])
+
+
+def clean_monochrome_tint(image_path: Path) -> bool:
+    """Atomically desaturate mild color tint on an otherwise valid monochrome line-art image."""
+    p = Path(image_path)
+    if not p.is_file():
+        return False
+    tmp_path = p.with_name(f".{p.stem}_bwtmp{p.suffix or '.png'}")
+    try:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            fmt = (im.format or "").upper()
+            if not fmt:
+                ext = p.suffix.lower()
+                fmt = "JPEG" if ext in (".jpg", ".jpeg") else "WEBP" if ext == ".webp" else "PNG"
+            cleaned = im.convert("L").convert("RGB")
+            save_kwargs: dict[str, Any] = {}
+            if fmt == "JPEG":
+                save_kwargs["quality"] = 95
+            cleaned.save(tmp_path, format=fmt, **save_kwargs)
+        os.replace(tmp_path, p)
+        return True
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        return False
 
 
 def _hamming(a: int, b: int) -> int:
@@ -179,8 +266,24 @@ def local_technical_qa(
             has_borders = _has_letterbox_borders(gray)
             my_hash = _dhash_bits(gray) if sibling_paths else 0
             drift = _ref_palette_drift(rgb, ref_paths) if ref_paths else 0.0
-            mono_project = is_monochrome_ref_set(ref_paths) if ref_paths else False
-            img_mean_s, img_pct_colored = measure_color_saturation(rgb) if mono_project else (0.0, 0.0)
+            style_prof = ref_style_profile(ref_paths) if ref_paths else {
+                "has_refs": False,
+                "is_monochrome": False,
+                "is_white_bg_lineart": False,
+                "avg_white": 0.0,
+                "avg_mid": 0.0,
+                "avg_sat": 0.0,
+            }
+            mono_project = bool(style_prof["is_monochrome"])
+            style_m = measure_style_metrics(rgb) if style_prof["has_refs"] else {
+                "mean_s": 0.0,
+                "pct_colored": 0.0,
+                "white_pct": 0.0,
+                "mid_pct": 0.0,
+                "dark_pct": 0.0,
+            }
+            img_mean_s = style_m["mean_s"]
+            img_pct_colored = style_m["pct_colored"]
     except Exception:
         return {
             "score": 0.0,
@@ -252,12 +355,31 @@ def local_technical_qa(
             except Exception:
                 continue
 
-    if mono_project and (img_pct_colored > 3.5 or img_mean_s > 12.0):
+    if mono_project and (img_pct_colored > 6.0 or img_mean_s > 16.0):
         score -= 4.5
         issues.append("color_in_monochrome_project")
         notes_fa.append("تصویر رنگی شده در حالی که رفرنس‌های پروژه سیاه‌وسفید هستند")
         fix_hints.append(
             "Strictly black-and-white monochrome ink line art on a pure white background matching the project reference images; remove all colors completely."
+        )
+    elif (
+        mono_project
+        and (img_pct_colored > 1.5 or img_mean_s > 6.0)
+        and style_m["white_pct"] >= 50.0
+        and style_m["mid_pct"] <= 35.0
+    ):
+        score -= 1.2
+        issues.append("mild_color_tint")
+        notes_fa.append("ته‌رنگ خفیف روی طرح سیاه‌وسفید")
+
+    if style_prof["is_white_bg_lineart"] and (
+        style_m["white_pct"] < 42.0 or style_m["mid_pct"] > 42.0
+    ):
+        score -= 3.5
+        issues.append("style_lineart_drift")
+        notes_fa.append("خروج از سبک خطی سفید (پس‌زمینه تیره، سایه‌زنی سنگین یا رندر سه‌بعدی)")
+        fix_hints.append(
+            "Pure black ink line art on a flat solid white background matching the attached style references — zero gray wash, no dark background, no 3D/painterly shading."
         )
 
     if ref_paths and drift > 115.0:

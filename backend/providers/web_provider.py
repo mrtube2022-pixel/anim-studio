@@ -821,34 +821,32 @@ class WebProvider(ChatGPTProvider):
                 await inp.set_input_files(fpath)
                 await page.wait_for_timeout(500)
 
-    async def _upload_files(self, page, files: list[str]):
-        valid = [str(f) for f in files if f and Path(f).is_file()]
-        if not valid:
-            return
-        inp = await self._find_file_input(page, multi=len(valid) > 1)
-        if inp is not None:
-            await self._set_input_files(page, inp, valid)
-        else:
-            attach_sel = self.sel.get("attach_button", "[data-testid=composer-plus-btn], button[aria-label*='Attach']")
-            btn = page.locator(attach_sel).first
-            if not await btn.count():
-                await self._save_debug_screenshot(page, "no_file_input")
-                raise ProviderError("دکمه یا ورودی آپلود تصویر در صفحه ChatGPT پیدا نشد.")
-            try:
-                async with page.expect_file_chooser(timeout=5000) as fc_info:
-                    await btn.click()
-                fc = await fc_info.value
-                await fc.set_files(valid)
-            except Exception:
-                inp = await self._find_file_input(page, multi=len(valid) > 1)
-                if inp is None:
-                    await self._save_debug_screenshot(page, "no_file_input")
-                    raise ProviderError("ورودی آپلود تصاویر رفرنس پیدا نشد.")
-                await self._set_input_files(page, inp, valid)
+    async def _count_composer_attachments(self, page) -> int:
+        try:
+            n = await page.evaluate(
+                """() => {
+                    const form = document.querySelector('form');
+                    if (!form) return 0;
+                    const items = form.querySelectorAll(
+                        'img[src^="blob:"], img[src^="data:"], img[alt], [data-testid*="attachment"], [data-testid*="file-tile"], button[aria-label*="Remove"], button[aria-label*="حذف"]'
+                    );
+                    let cnt = 0;
+                    for (const el of items) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width >= 10 && r.height >= 10) cnt++;
+                    }
+                    return cnt;
+                }"""
+            )
+            if isinstance(n, bool) or not isinstance(n, (int, float)):
+                return -1
+            return int(n)
+        except Exception:
+            return -1
 
-        # Wait for all reference images to finish uploading (no spinner / composer ready)
+    async def _wait_upload_idle(self, page, timeout_sec: float = 45.0):
         await page.wait_for_timeout(500)
-        deadline = time.time() + 45
+        deadline = time.time() + timeout_sec
         while time.time() < deadline:
             await self._check_blockers(page, check_policy_refusal=False)
             uploading = await page.evaluate(
@@ -863,6 +861,50 @@ class WebProvider(ChatGPTProvider):
                 break
             await page.wait_for_timeout(400)
         await page.wait_for_timeout(350)
+
+    async def _attach_files_once(self, page, valid: list[str]):
+        inp = await self._find_file_input(page, multi=len(valid) > 1)
+        if inp is not None:
+            await self._set_input_files(page, inp, valid)
+            return
+        attach_sel = self.sel.get("attach_button", "[data-testid=composer-plus-btn], button[aria-label*='Attach']")
+        btn = page.locator(attach_sel).first
+        if not await btn.count():
+            await self._save_debug_screenshot(page, "no_file_input")
+            raise ProviderError("دکمه یا ورودی آپلود تصویر در صفحه ChatGPT پیدا نشد.")
+        try:
+            async with page.expect_file_chooser(timeout=5000) as fc_info:
+                await btn.click()
+            fc = await fc_info.value
+            await fc.set_files(valid)
+        except Exception:
+            inp = await self._find_file_input(page, multi=len(valid) > 1)
+            if inp is None:
+                await self._save_debug_screenshot(page, "no_file_input")
+                raise ProviderError("ورودی آپلود تصاویر رفرنس پیدا نشد.")
+            await self._set_input_files(page, inp, valid)
+
+    async def _upload_files(self, page, files: list[str]):
+        valid = [str(f) for f in files if f and Path(f).is_file()]
+        if not valid:
+            return
+        before_att = await self._count_composer_attachments(page)
+        await self._attach_files_once(page, valid)
+        await self._wait_upload_idle(page)
+
+        if before_att >= 0:
+            after_att = await self._count_composer_attachments(page)
+            if 0 <= after_att <= before_att:
+                await page.wait_for_timeout(700)
+                after_att = await self._count_composer_attachments(page)
+            if 0 <= after_att <= before_att:
+                # One retry when composer silently dropped the attachment
+                await self._attach_files_once(page, valid)
+                await self._wait_upload_idle(page)
+                after_att = await self._count_composer_attachments(page)
+                if 0 <= after_att <= before_att:
+                    await self._save_debug_screenshot(page, "upload_not_attached")
+                    raise ProviderError("تصویر رفرنس در کادر ChatGPT پیوست نشد.")
 
     async def _send(self, page, text: str, files: list[str] | None = None):
         if files:
@@ -1496,8 +1538,16 @@ class WebProvider(ChatGPTProvider):
                     )
                     needed.extend(zip(staged_base, base_names))
                 if extra_items:
+                    mono_guard = False
+                    if base_refs:
+                        try:
+                            from ..pipeline import visual_qa as _vqa
+
+                            mono_guard = _vqa.is_monochrome_ref_set(base_refs)
+                        except Exception:
+                            mono_guard = False
                     staged_extras, extra_names = skill_loader.prepare_named_extra_refs(
-                        pid, extra_items, english_slug=english_slug
+                        pid, extra_items, english_slug=english_slug, monochrome_guard=mono_guard
                     )
                     needed.extend(zip(staged_extras, extra_names))
 

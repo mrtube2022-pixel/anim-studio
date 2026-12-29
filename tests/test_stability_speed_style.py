@@ -155,9 +155,27 @@ class TestStabilitySpeedStyle(unittest.TestCase):
         ):
             asyncio.run(r1._process(job, idx=0))
         self.assertEqual(len(captured_bw), 1)
-        self.assertIn("[COLOR LOCK:", captured_bw[0])
+        self.assertIn("[STYLE LOCK:", captured_bw[0])
 
-        # Colored project must NOT get [COLOR LOCK:]
+        # Dark monochrome ref (not white-bg line art) gets [COLOR LOCK:]
+        dark_bw_ref = self._tmp_path / "dark_bw_ref.png"
+        Image.new("RGB", (512, 288), (40, 40, 40)).save(dark_bw_ref)
+        iid_dk = db.ex("INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,3,'pending',?)", (pid_pl, db.now()))
+        jid_dk = db.ex("INSERT INTO jobs(image_id, state, created_at) VALUES(?,'queued',?)", (iid_dk, db.now()))
+        job_dk = db.one("SELECT * FROM jobs WHERE id=?", (jid_dk,))
+        captured_dk: list[str] = []
+        r_dk = queue_mod.QueueRunner()
+        with (
+            patch.object(queue_mod.skill_loader, "get_prompt", return_value=f"Style. {config.PLACEHOLDER}"),
+            patch.object(queue_mod.skill_loader, "get_refs", return_value=[str(dark_bw_ref)]),
+            patch.object(queue_mod.pool, "make_provider", side_effect=lambda pn, a, s: _FakeProvider(a, s, capture_prompt=captured_dk)),
+        ):
+            asyncio.run(r_dk._process(job_dk, idx=0))
+        self.assertEqual(len(captured_dk), 1)
+        self.assertIn("[COLOR LOCK:", captured_dk[0])
+        self.assertNotIn("[STYLE LOCK:", captured_dk[0])
+
+        # Colored project must NOT get [COLOR LOCK:] or [STYLE LOCK:]
         iid2 = db.ex("INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,2,'pending',?)", (pid_pl, db.now()))
         jid2 = db.ex("INSERT INTO jobs(image_id, state, created_at) VALUES(?,'queued',?)", (iid2, db.now()))
         job2 = db.one("SELECT * FROM jobs WHERE id=?", (jid2,))
@@ -171,6 +189,7 @@ class TestStabilitySpeedStyle(unittest.TestCase):
             asyncio.run(r2._process(job2, idx=0))
         self.assertEqual(len(captured_col), 1)
         self.assertNotIn("[COLOR LOCK:", captured_col[0])
+        self.assertNotIn("[STYLE LOCK:", captured_col[0])
 
     def test_recover_stale_jobs(self):
         pid_pl = db.ex(
@@ -327,6 +346,191 @@ class TestStabilitySpeedStyle(unittest.TestCase):
         self.assertTrue(prov._is_generating_image_status("در حال ساخت تصویر..."))
         self.assertFalse(prov._is_generating_image_status("Here is a long explanation about why I could not do that. " * 5))
         self.assertFalse(prov._is_generating_image_status("Sure! What style would you prefer?"))
+
+    def test_ref_style_profile_mild_tint_and_lineart_drift_qa(self):
+        bw_ref = self._tmp_path / "bw_ref_p.png"
+        dark_bw_ref = self._tmp_path / "dark_bw_ref_p.png"
+        col_ref = self._tmp_path / "col_ref_p.png"
+        _make_sketch_png(bw_ref, colored=False)
+        Image.new("RGB", (1024, 576), (35, 35, 35)).save(dark_bw_ref)
+        _make_sketch_png(col_ref, colored=True)
+
+        p_bw = visual_qa.ref_style_profile([str(bw_ref)])
+        self.assertTrue(p_bw["has_refs"])
+        self.assertTrue(p_bw["is_monochrome"])
+        self.assertTrue(p_bw["is_white_bg_lineart"])
+
+        p_dk = visual_qa.ref_style_profile([str(dark_bw_ref)])
+        self.assertTrue(p_dk["is_monochrome"])
+        self.assertFalse(p_dk["is_white_bg_lineart"])
+
+        p_col = visual_qa.ref_style_profile([str(col_ref)])
+        self.assertFalse(p_col["is_monochrome"])
+        self.assertFalse(p_col["is_white_bg_lineart"])
+
+        real_refs = sorted((ROOT / "assets" / "refs").glob("ref_*.*"))
+        if real_refs:
+            p_real = visual_qa.ref_style_profile([str(p) for p in real_refs])
+            self.assertTrue(p_real["is_monochrome"])
+            self.assertTrue(p_real["is_white_bg_lineart"])
+
+        # Mild tint on valid white-bg line art -> mild_color_tint only
+        mild_out = self._tmp_path / "mild_out.png"
+        _make_sketch_png(mild_out, colored=False)
+        with Image.open(mild_out) as im:
+            rgb = im.convert("RGB")
+            d = ImageDraw.Draw(rgb)
+            # Small subtle warm-tint wash (~3% of pixels, keeping white_pct high)
+            d.rectangle((260, 120, 440, 220), fill=(245, 220, 170))
+            # Slightly tint white background so mean_s > 6.0 and <= 16.0
+            px = rgb.load()
+            for y in range(rgb.height):
+                for x in range(rgb.width):
+                    r, g, b = px[x, y]
+                    if r > 220 and g > 220 and b > 220:
+                        px[x, y] = (252, 248, 238)
+            rgb.save(mild_out)
+
+        qa_mild = visual_qa.local_technical_qa(mild_out, 1920, 1080, ref_paths=[str(bw_ref)])
+        self.assertIn("mild_color_tint", qa_mild["issues"])
+        self.assertNotIn("color_in_monochrome_project", qa_mild["issues"])
+        self.assertNotIn("style_lineart_drift", qa_mild["issues"])
+
+        # Cleaning mild tint resolves issue with score >= 8.0
+        self.assertTrue(visual_qa.clean_monochrome_tint(mild_out))
+        qa_clean = visual_qa.local_technical_qa(mild_out, 1920, 1080, ref_paths=[str(bw_ref)])
+        self.assertNotIn("mild_color_tint", qa_clean["issues"])
+        self.assertNotIn("color_in_monochrome_project", qa_clean["issues"])
+        self.assertGreaterEqual(qa_clean["score"], 8.0)
+
+        # Dark/heavy-gray 3D/painterly drift against white-bg line-art ref
+        drift_out = self._tmp_path / "drift_out.png"
+        im_d = Image.new("RGB", (1024, 576), (110, 110, 110))
+        dd = ImageDraw.Draw(im_d)
+        for x in range(0, 1024, 32):
+            dd.line((x, 0, x + 20, 576), fill=(30, 30, 30), width=4)
+        dd.ellipse((240, 90, 780, 480), fill=(150, 150, 150), outline=(10, 10, 10), width=6)
+        im_d.save(drift_out)
+
+        qa_drift = visual_qa.local_technical_qa(drift_out, 1920, 1080, ref_paths=[str(bw_ref)])
+        self.assertIn("style_lineart_drift", qa_drift["issues"])
+        self.assertLess(qa_drift["score"], 6.5)
+
+    def test_prepare_named_extra_refs_monochrome_guard(self):
+        from backend import skill_loader
+
+        col_char = self._tmp_path / "hero_color.png"
+        _make_sketch_png(col_char, colored=True)
+        orig_bytes = col_char.read_bytes()
+
+        with patch.object(skill_loader, "project_refs_dir", return_value=self._tmp_path / "proj_refs"):
+            paths_bw, names_bw = skill_loader.prepare_named_extra_refs(
+                self.proj_id,
+                [{"path": str(col_char), "tag": "hero"}],
+                english_slug="testproj",
+                monochrome_guard=True,
+            )
+            self.assertEqual(len(paths_bw), 1)
+            self.assertTrue(names_bw[0].endswith("_bw.png"))
+            with Image.open(paths_bw[0]) as sim:
+                mean_s, pct_col = visual_qa.measure_color_saturation(sim.convert("RGB"))
+            self.assertLess(mean_s, 1.0)
+            self.assertEqual(pct_col, 0.0)
+            # Original colored character ref must remain untouched
+            self.assertEqual(col_char.read_bytes(), orig_bytes)
+
+            # Without monochrome_guard, colored copy keeps its original name and colors
+            paths_raw, names_raw = skill_loader.prepare_named_extra_refs(
+                self.proj_id,
+                [{"path": str(col_char), "tag": "hero"}],
+                english_slug="testproj",
+                monochrome_guard=False,
+            )
+            self.assertEqual(len(paths_raw), 1)
+            self.assertFalse(names_raw[0].endswith("_bw.png"))
+            self.assertEqual(paths_raw[0].read_bytes(), orig_bytes)
+
+    def test_post_gen_qa_cleans_mild_tint_and_regens_style_drift(self):
+        bw_ref = self._tmp_path / "bw_ref_q.png"
+        _make_sketch_png(bw_ref, colored=False)
+
+        mild_out = self._tmp_path / "mild_qa.png"
+        _make_sketch_png(mild_out, colored=False)
+        with Image.open(mild_out) as im:
+            rgb = im.convert("RGB")
+            px = rgb.load()
+            for y in range(rgb.height):
+                for x in range(rgb.width):
+                    r, g, b = px[x, y]
+                    if r > 220 and g > 220 and b > 220:
+                        px[x, y] = (252, 248, 238)
+            rgb.save(mild_out)
+
+        pid_pl = db.ex(
+            "INSERT INTO plans(episode_id, number, frame_text, status) VALUES(?,1,'Line art scene','done')",
+            (self.ep_id,),
+        )
+        iid_mild = db.ex(
+            "INSERT INTO images(plan_id, idx, status, path, review, version, updated_at) VALUES(?,1,'done',?,'pending',1,?)",
+            (pid_pl, str(mild_out), db.now()),
+        )
+        r = queue_mod.QueueRunner()
+        asyncio.run(
+            r._run_post_gen_qa(
+                iid_mild,
+                mild_out,
+                "Line art scene",
+                1920,
+                1080,
+                {"qa_auto_regen": False, "qa_min_score": 6.0},
+                project_id=self.proj_id,
+                plan_id=pid_pl,
+                episode_id=self.ep_id,
+                expected_version=1,
+                ref_paths=[str(bw_ref)],
+                base_ref_paths=[str(bw_ref)],
+            )
+        )
+        row_m = db.one("SELECT version, qa_score, qa_retries FROM images WHERE id=?", (iid_mild,))
+        self.assertEqual(row_m["version"], 2)
+        self.assertEqual(row_m["qa_retries"], 0)
+        self.assertGreaterEqual(row_m["qa_score"], 8.0)
+        self.assertIsNone(db.one("SELECT id FROM jobs WHERE image_id=?", (iid_mild,)))
+
+        # Style drift (dark gray render) triggers 1 auto-regen even when qa_auto_regen is False
+        drift_out = self._tmp_path / "drift_qa.png"
+        im_d = Image.new("RGB", (1024, 576), (110, 110, 110))
+        dd = ImageDraw.Draw(im_d)
+        for x in range(0, 1024, 32):
+            dd.line((x, 0, x + 20, 576), fill=(30, 30, 30), width=4)
+        dd.ellipse((240, 90, 780, 480), fill=(150, 150, 150), outline=(10, 10, 10), width=6)
+        im_d.save(drift_out)
+
+        iid_drift = db.ex(
+            "INSERT INTO images(plan_id, idx, status, path, review, version, updated_at) VALUES(?,2,'done',?,'pending',1,?)",
+            (pid_pl, str(drift_out), db.now()),
+        )
+        asyncio.run(
+            r._run_post_gen_qa(
+                iid_drift,
+                drift_out,
+                "Line art scene",
+                1920,
+                1080,
+                {"qa_auto_regen": False, "qa_min_score": 6.0},
+                project_id=self.proj_id,
+                plan_id=pid_pl,
+                episode_id=self.ep_id,
+                expected_version=1,
+                ref_paths=[str(bw_ref)],
+                base_ref_paths=[str(bw_ref)],
+            )
+        )
+        row_d = db.one("SELECT status, qa_retries, edit_source_path FROM images WHERE id=?", (iid_drift,))
+        self.assertEqual(row_d["qa_retries"], 1)
+        self.assertEqual(row_d["status"], "pending")
+        self.assertEqual(row_d["edit_source_path"], "")
+        self.assertIsNotNone(db.one("SELECT id FROM jobs WHERE image_id=? AND state='queued'", (iid_drift,)))
 
 
 if __name__ == "__main__":

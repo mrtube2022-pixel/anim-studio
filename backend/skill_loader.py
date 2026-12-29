@@ -183,14 +183,18 @@ def prepare_named_extra_refs(
     project_id: int,
     items: list[dict],
     english_slug: str | None = None,
+    monochrome_guard: bool = False,
 ) -> tuple[list[Path], list[str]]:
     """Stage per-plan character/object refs under `named/extras/` with deterministic ASCII names.
 
     Each filename includes a 6-char SHA256 prefix of the file bytes so replacing a
     character's image automatically gets a fresh `@` name instead of matching an old one.
+    When `monochrome_guard=True` and a ref is colored, only the staged copy is desaturated
+    with a `_bw` suffix (leaving the original file on disk untouched).
     Returns `(staged_paths, filenames)`.
     """
     import hashlib
+    import io
     from .pipeline.storage import slugify_english
 
     if not items:
@@ -220,10 +224,34 @@ def prepare_named_extra_refs(
         short_hash = hashlib.sha256(data).hexdigest()[:6]
         ext = src.suffix.lower() or ".png"
         tag_slug = slugify_english(str((item or {}).get("tag") or src.stem), fallback=f"ref_{idx}")
-        fname = f"{slug}_char_{tag_slug}_{short_hash}{ext}"
+
+        bw_suffix = ""
+        write_bytes = data
+        if monochrome_guard:
+            try:
+                from PIL import Image
+                from .pipeline import visual_qa
+
+                with Image.open(io.BytesIO(data)) as im:
+                    rgb = im.convert("RGB")
+                    mean_s, pct_colored = visual_qa.measure_color_saturation(rgb)
+                    if mean_s >= 12.0 or pct_colored >= 4.0:
+                        fmt = (im.format or "").upper()
+                        if not fmt:
+                            fmt = "JPEG" if ext in (".jpg", ".jpeg") else "WEBP" if ext == ".webp" else "PNG"
+                        buf = io.BytesIO()
+                        save_kwargs = {"quality": 95} if fmt == "JPEG" else {}
+                        im.convert("L").convert("RGB").save(buf, format=fmt, **save_kwargs)
+                        write_bytes = buf.getvalue()
+                        bw_suffix = "_bw"
+            except Exception:
+                write_bytes = data
+                bw_suffix = ""
+
+        fname = f"{slug}_char_{tag_slug}_{short_hash}{bw_suffix}{ext}"
         dst = extras_dir / fname
-        if not dst.is_file() or dst.read_bytes() != data:
-            dst.write_bytes(data)
+        if not dst.is_file() or dst.read_bytes() != write_bytes:
+            dst.write_bytes(write_bytes)
         staged_paths.append(dst)
         filenames.append(fname)
 

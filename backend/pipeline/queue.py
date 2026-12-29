@@ -696,11 +696,17 @@ class QueueRunner:
                 try:
                     from . import visual_qa as _vqa
 
-                    if _vqa.is_monochrome_ref_set(base_refs):
+                    style_prof = _vqa.ref_style_profile(base_refs)
+                    if style_prof.get("is_white_bg_lineart"):
                         subject = (
                             f"{subject}\n"
-                            "[COLOR LOCK: Strictly black-and-white monochrome ink line art on a pure white background "
-                            "matching the attached style references — ZERO color, no colored fills, no shading tints.]"
+                            "[STYLE LOCK: Pure black ink line art on flat solid white background, "
+                            "exact match to attached style refs — zero color, zero gray wash, no 3D/painterly shading.]"
+                        )
+                    elif style_prof.get("is_monochrome"):
+                        subject = (
+                            f"{subject}\n"
+                            "[COLOR LOCK: Strictly black-and-white monochrome matching attached style refs — ZERO color.]"
                         )
                 except Exception:
                     pass
@@ -863,17 +869,54 @@ class QueueRunner:
                 base_ref_paths=base_ref_paths,
                 extra_ref_paths=extra_ref_paths,
             )
-            is_color_leak = "color_in_monochrome_project" in (qa.get("issues") or [])
+            issues = list(qa.get("issues") or [])
+            is_color_leak = "color_in_monochrome_project" in issues
+            is_style_drift = "style_lineart_drift" in issues
+            is_mild_tint_only = (
+                ("mild_color_tint" in issues)
+                and not is_color_leak
+                and not is_style_drift
+            )
+            row = db.one("SELECT qa_retries, review, status, version FROM images WHERE id=?", (image_id,))
+            version_ok = expected_version is None or (
+                row is not None and int(row.get("version") or 0) == int(expected_version)
+            )
+            if is_mild_tint_only:
+                if (
+                    row
+                    and row.get("review") == "pending"
+                    and row.get("status") == "done"
+                    and version_ok
+                    and visual_qa.clean_monochrome_tint(out_path)
+                ):
+                    db.ex(
+                        "UPDATE images SET version=version+1, updated_at=? WHERE id=?",
+                        (db.now(), image_id),
+                    )
+                    await visual_qa.evaluate_image(
+                        image_id=image_id,
+                        image_path=out_path,
+                        prompt=subject,
+                        target_width=target_width,
+                        target_height=target_height,
+                        allow_api_vision=False,
+                        project_id=project_id,
+                        plan_id=plan_id,
+                        ref_paths=ref_paths,
+                        base_ref_paths=base_ref_paths,
+                        extra_ref_paths=extra_ref_paths,
+                    )
+                    self._log(
+                        f"ناظر بصری: ته‌رنگ خفیف روی طرح سیاه‌وسفید تصویر #{image_id} بدون مصرف سهمیه اصلاح شد."
+                    )
+                return
+
             min_score = float(settings.get("qa_min_score") or 6.0)
-            should_auto_regen = is_color_leak or (
+            should_auto_regen = is_color_leak or is_style_drift or (
                 bool(settings.get("qa_auto_regen", False)) and float(qa.get("score") or 0.0) < min_score
             )
             if should_auto_regen:
-                row = db.one("SELECT qa_retries, review, status, version FROM images WHERE id=?", (image_id,))
                 retries = int((row or {}).get("qa_retries") or 0)
-                version_ok = expected_version is None or (
-                    row is not None and int(row.get("version") or 0) == int(expected_version)
-                )
                 if (
                     row
                     and row.get("review") == "pending"
@@ -887,11 +930,16 @@ class QueueRunner:
                         fix_hint=str(qa.get("fix_hint") or ""),
                         hint_source="qa",
                         priority=0,
+                        edit_current_image=False,
                     )
                     self.kick()
                     if is_color_leak:
                         self._log(
                             f"ناظر بصری: تشخیص رنگ در پروژه سیاه‌وسفید — بازتولید خودکار تصویر #{image_id}"
+                        )
+                    elif is_style_drift:
+                        self._log(
+                            f"ناظر بصری: خروج از سبک خطی سفید — بازتولید خودکار تصویر #{image_id}"
                         )
                     else:
                         self._log(
