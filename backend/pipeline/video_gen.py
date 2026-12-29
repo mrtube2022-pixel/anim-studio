@@ -371,6 +371,43 @@ async def _generate_via_custom_http(
         raise RuntimeError("پاسخ JSON سرویس ویدیو فاقد video_base64 یا video_url بود.")
 
 
+def build_video_prompt(plan: dict, project_id: int = 1) -> str:
+    """Build a style-locked, Persian-text-safe I2V prompt (including +1s edit-handle guidance)."""
+    import math
+    import re
+
+    base_prompt = (plan.get("prompt_en") or "").strip() or (plan.get("frame_text") or "").strip()
+    vnote = (plan.get("video_note") or "").strip()
+    parts: list[str] = []
+    if base_prompt and vnote:
+        parts.append(f"{base_prompt} — Motion: {vnote}")
+    elif vnote:
+        parts.append(vnote)
+    else:
+        parts.append(base_prompt or (plan.get("narration") or "").strip())
+
+    try:
+        from .. import skill_loader
+        from . import visual_qa
+
+        if visual_qa.ref_style_profile(skill_loader.get_refs(project_id)).get("is_white_bg_lineart"):
+            parts.append("2D hand-drawn black ink line animation on flat solid white background; preserve exact line style, zero color, zero gray fill, no 3D rendering.")
+    except Exception:
+        pass
+
+    combined_src = f"{base_prompt} {vnote}"
+    if re.search(r"[\"«»'][^\"«»']*[\u0600-\u06ff][^\"«»']*[\"«»']", combined_src):
+        parts.append("Keep all quoted Persian text sharp, static, and undistorted with properly connected right-to-left letters.")
+
+    s_sec = plan.get("start_sec")
+    e_sec = plan.get("end_sec")
+    if s_sec is not None and e_sec is not None and float(e_sec) > float(s_sec):
+        target_sec = max(2, math.ceil((float(e_sec) - float(s_sec)) + 1.0 - 0.05))
+        preset = 10 if target_sec > 6 else 6
+        parts.append(f"[Target duration: ~{target_sec}s (+1s edit handle); Grok preset: {preset}s.]")
+    return " ".join(p for p in parts if p).strip()
+
+
 async def generate_plan_video(
     plan_id: int,
     prompt: str | None = None,
@@ -397,14 +434,7 @@ async def generate_plan_video(
     if explicit_prompt:
         final_prompt = explicit_prompt
     else:
-        base_prompt = (plan.get("prompt_en") or "").strip() or (plan.get("frame_text") or "").strip()
-        vnote = (plan.get("video_note") or "").strip()
-        if base_prompt and vnote:
-            final_prompt = f"{base_prompt} — Motion: {vnote}"
-        elif vnote:
-            final_prompt = vnote
-        else:
-            final_prompt = base_prompt or (plan.get("narration") or "").strip()
+        final_prompt = build_video_prompt(plan, project_id=int(ep.get("project_id") or 1))
     if not final_prompt:
         raise ValueError("پرامپت ویدیو خالی است.")
 

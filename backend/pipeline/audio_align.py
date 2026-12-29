@@ -534,7 +534,42 @@ def align_episode_audio_sync(episode_id: int, model_size: str | None = None) -> 
                 )
         if total_sec > 0 and not ep.get("audio_sec"):
             db.ex("UPDATE episodes SET audio_sec=? WHERE id=?", (round(total_sec, 2), episode_id))
-        db.ex("UPDATE episodes SET audio_align_status='done', audio_align_error='' WHERE id=?", (episode_id,))
+
+        # Detect audio/script mismatch or multi-part partial slice (never silently mislead user)
+        align_warn = ""
+        has_nar = any(bool((p.get("narration") or "").strip()) for p in plans)
+        if has_nar and words:
+            p_full = "".join(_norm_fa(p.get("narration") or "") for p in plans)
+            w_chars = []
+            w_starts_m = []
+            w_ends_m = []
+            for w in sorted(words, key=lambda x: (float(x.get("start") or 0.0), float(x.get("end") or 0.0))):
+                nw = _norm_fa(str(w.get("word") or ""))
+                ws = max(0.0, float(w.get("start") or 0.0))
+                we = max(ws, float(w.get("end") or ws))
+                for ch in nw:
+                    w_chars.append(ch)
+                    w_starts_m.append(ws)
+                    w_ends_m.append(we)
+            w_full = "".join(w_chars)
+            if p_full and w_full:
+                sm_c = difflib.SequenceMatcher(None, p_full, w_full, autojunk=False)
+                blocks = [b for b in sm_c.get_matching_blocks() if b.size > 0]
+                matched = sum(b.size for b in blocks)
+                match_ratio = matched / max(1, len(p_full))
+                strong = [b for b in blocks if b.size >= 4] or blocks
+                lead_sec = w_starts_m[strong[0].b] if strong else 0.0
+                matched_end = w_ends_m[min(len(w_ends_m) - 1, strong[-1].b + strong[-1].size - 1)] if strong else total_sec
+                tail_gap = max(0.0, total_sec - matched_end)
+                if match_ratio < 0.45:
+                    align_warn = f"هشدار هم‌ترازی صوت: فقط {int(match_ratio * 100)}٪ متن نریشن در این فایل صوتی پیدا شد؛ احتمالاً فایل صوتی متعلق به قسمت دیگری است."
+                elif lead_sec > 15.0 or tail_gap > 20.0:
+                    align_warn = f"توجه: متن این قسمت فقط در بازه {lead_sec:.1f} تا {matched_end:.1f} ثانیه از فایل صوتی ({total_sec:.1f} ثانیه) قرار دارد؛ احتمالاً فایل صوتی چندقسمتی است."
+
+        db.ex(
+            "UPDATE episodes SET audio_align_status='done', audio_align_error=?, warning=? WHERE id=?",
+            ("", align_warn or None, episode_id),
+        )
 
         # Keep decoupage.txt & Excel sheets synced with the new exact timestamps
         ep_fresh = db.one("SELECT * FROM episodes WHERE id=?", (episode_id,))

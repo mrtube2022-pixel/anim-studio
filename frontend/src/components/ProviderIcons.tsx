@@ -194,6 +194,24 @@ export function GeminiVideoIcon({ size = 16, className = "", style }: IconProps)
   );
 }
 
+/** Grok Imagine video generator logo. */
+export function GrokVideoIcon({ size = 16, className = "", style }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={className}
+      style={{ display: "inline-block", flexShrink: 0, ...style }}
+      aria-hidden="true"
+    >
+      <rect x="2" y="3.5" width="20" height="17" rx="5" fill="#111827" />
+      <path d="M16.2 7.5 11.4 13.8M9.5 15.8a4.2 4.2 0 1 1 5.6-6.2" stroke="#fff" strokeWidth="1.9" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 /** Generic custom video site logo. */
 export function CustomVideoSiteIcon({ size = 16, className = "", style }: IconProps) {
   return (
@@ -214,6 +232,9 @@ export function CustomVideoSiteIcon({ size = 16, className = "", style }: IconPr
 
 export function VideoSiteLogo({ siteId, url, size = 18 }: { siteId?: string; url?: string; size?: number }) {
   const key = `${siteId || ""} ${url || ""}`.toLowerCase();
+  if (key.includes("grok")) {
+    return <GrokVideoIcon size={size} />;
+  }
   if (key.includes("flow") || key.includes("labs.google") || key.includes("veo")) {
     return <FlowVideoIcon size={size} />;
   }

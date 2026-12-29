@@ -148,8 +148,50 @@ def is_monochrome_ref_set(ref_paths: list[str] | None) -> bool:
     return bool(ref_style_profile(ref_paths)["is_monochrome"])
 
 
-def clean_monochrome_tint(image_path: Path) -> bool:
-    """Atomically desaturate mild color tint on an otherwise valid monochrome line-art image."""
+def _to_white_rgb(im):
+    """Convert any PIL image (including RGBA/LA/palette transparency) onto a solid white RGB canvas."""
+    from PIL import Image
+
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    return im.convert("RGB")
+
+
+def measure_flat_gray_fill_pct(gray_img) -> float:
+    """Percentage of flat painted mid-gray interior pixels (0.0% FP on hand-inked white-bg line art)."""
+    from PIL import Image, ImageFilter
+
+    w, h = gray_img.size
+    if w <= 0 or h <= 0:
+        return 0.0
+    if w > 512:
+        nh = max(1, int(round(h * 512.0 / w)))
+        small = gray_img.resize((512, nh), Image.Resampling.BILINEAR)
+    else:
+        small = gray_img
+    mx = small.filter(ImageFilter.MaxFilter(5))
+    mn = small.filter(ImageFilter.MinFilter(5))
+    l_raw = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
+    mx_raw = list(mx.get_flattened_data()) if hasattr(mx, "get_flattened_data") else list(mx.getdata())
+    mn_raw = list(mn.get_flattened_data()) if hasattr(mn, "get_flattened_data") else list(mn.getdata())
+    total = len(l_raw)
+    if total == 0:
+        return 0.0
+    flat_cnt = 0
+    for lv, hxv, lnv in zip(l_raw, mx_raw, mn_raw):
+        if 60 <= lv <= 215 and (hxv - lnv) <= 28:
+            flat_cnt += 1
+    return 100.0 * flat_cnt / total
+
+
+def clean_monochrome_tint(image_path: Path, white_bg: bool = False) -> bool:
+    """Atomically desaturate mild color tint on an otherwise valid monochrome line-art image.
+
+    When `white_bg=True`, lifts near-white paper pixels (>= 235) cleanly to pure #FFFFFF.
+    """
     p = Path(image_path)
     if not p.is_file():
         return False
@@ -162,7 +204,11 @@ def clean_monochrome_tint(image_path: Path) -> bool:
             if not fmt:
                 ext = p.suffix.lower()
                 fmt = "JPEG" if ext in (".jpg", ".jpeg") else "WEBP" if ext == ".webp" else "PNG"
-            cleaned = im.convert("L").convert("RGB")
+            gray = _to_white_rgb(im).convert("L")
+            if white_bg:
+                lut = [255 if v >= 235 else v for v in range(256)]
+                gray = gray.point(lut)
+            cleaned = gray.convert("RGB")
             save_kwargs: dict[str, Any] = {}
             if fmt == "JPEG":
                 save_kwargs["quality"] = 95
@@ -182,7 +228,7 @@ def _hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def _has_letterbox_borders(gray_img) -> bool:
+def _has_letterbox_borders(gray_img, is_white_bg_lineart: bool = False) -> bool:
     from PIL import ImageStat
 
     w, h = gray_img.size
@@ -194,13 +240,24 @@ def _has_letterbox_borders(gray_img) -> bool:
     c_std = float((ImageStat.Stat(center).stddev or [0.0])[0])
     if c_std <= 20.0:
         return False
-    top_std = float((ImageStat.Stat(gray_img.crop((0, 0, w, strip_h))).stddev or [0.0])[0])
-    bot_std = float((ImageStat.Stat(gray_img.crop((0, h - strip_h, w, h))).stddev or [0.0])[0])
-    if top_std < 4.0 and bot_std < 4.0:
+    top_st = ImageStat.Stat(gray_img.crop((0, 0, w, strip_h)))
+    bot_st = ImageStat.Stat(gray_img.crop((0, h - strip_h, w, h)))
+    left_st = ImageStat.Stat(gray_img.crop((0, 0, strip_w, h)))
+    right_st = ImageStat.Stat(gray_img.crop((w - strip_w, 0, w, h)))
+    t_mean, t_std = float((top_st.mean or [255.0])[0]), float((top_st.stddev or [0.0])[0])
+    b_mean, b_std = float((bot_st.mean or [255.0])[0]), float((bot_st.stddev or [0.0])[0])
+    l_mean, l_std = float((left_st.mean or [255.0])[0]), float((left_st.stddev or [0.0])[0])
+    r_mean, r_std = float((right_st.mean or [255.0])[0]), float((right_st.stddev or [0.0])[0])
+    if is_white_bg_lineart:
+        # On white-background ink sketches, white margins are natural; only flag dark or off-white bars
+        dark_tb = t_mean < 45.0 and b_mean < 45.0 and t_std < 6.0 and b_std < 6.0
+        dark_lr = l_mean < 45.0 and r_mean < 45.0 and l_std < 6.0 and r_std < 6.0
+        nonw_tb = abs(t_mean - 255.0) > 25.0 and abs(b_mean - 255.0) > 25.0 and t_std < 5.0 and b_std < 5.0
+        nonw_lr = abs(l_mean - 255.0) > 25.0 and abs(r_mean - 255.0) > 25.0 and l_std < 5.0 and r_std < 5.0
+        return bool(dark_tb or dark_lr or nonw_tb or nonw_lr)
+    if t_std < 4.0 and b_std < 4.0:
         return True
-    left_std = float((ImageStat.Stat(gray_img.crop((0, 0, strip_w, h))).stddev or [0.0])[0])
-    right_std = float((ImageStat.Stat(gray_img.crop((w - strip_w, 0, w, h))).stddev or [0.0])[0])
-    return left_std < 4.0 and right_std < 4.0
+    return l_std < 4.0 and r_std < 4.0
 
 
 def _ref_palette_drift(rgb_img, ref_paths: list[str]) -> float:
@@ -256,16 +313,14 @@ def local_technical_qa(
         with Image.open(p) as im:
             im.load()
             w, h = im.size
-            rgb = im.convert("RGB")
+            rgb = _to_white_rgb(im)
             gray = rgb.convert("L")
             g_stat = ImageStat.Stat(gray)
             stddev = float(g_stat.stddev[0]) if g_stat.stddev else 0.0
-            edges = gray.filter(ImageFilter.FIND_EDGES)
+            edge_gray = gray.resize((1024, max(1, int(round(h * 1024.0 / w)))), Image.Resampling.BILINEAR) if w > 1024 else gray
+            edges = edge_gray.filter(ImageFilter.FIND_EDGES)
             e_stat = ImageStat.Stat(edges)
             edge_mean = float(e_stat.mean[0]) if e_stat.mean else 0.0
-            has_borders = _has_letterbox_borders(gray)
-            my_hash = _dhash_bits(gray) if sibling_paths else 0
-            drift = _ref_palette_drift(rgb, ref_paths) if ref_paths else 0.0
             style_prof = ref_style_profile(ref_paths) if ref_paths else {
                 "has_refs": False,
                 "is_monochrome": False,
@@ -274,6 +329,10 @@ def local_technical_qa(
                 "avg_mid": 0.0,
                 "avg_sat": 0.0,
             }
+            is_wb_lineart = bool(style_prof["is_white_bg_lineart"])
+            has_borders = _has_letterbox_borders(gray, is_white_bg_lineart=is_wb_lineart)
+            my_hash = _dhash_bits(gray) if sibling_paths else 0
+            drift = _ref_palette_drift(rgb, ref_paths) if ref_paths else 0.0
             mono_project = bool(style_prof["is_monochrome"])
             style_m = measure_style_metrics(rgb) if style_prof["has_refs"] else {
                 "mean_s": 0.0,
@@ -282,6 +341,7 @@ def local_technical_qa(
                 "mid_pct": 0.0,
                 "dark_pct": 0.0,
             }
+            flat_gray_pct = measure_flat_gray_fill_pct(gray) if is_wb_lineart else 0.0
             img_mean_s = style_m["mean_s"]
             img_pct_colored = style_m["pct_colored"]
     except Exception:
@@ -331,8 +391,12 @@ def local_technical_qa(
     if has_borders:
         score -= 1.5
         issues.append("letterbox_border")
-        notes_fa.append("حاشیه سیاه یا سفید اضافه دور تصویر")
-        fix_hints.append("Remove all black or white borders/letterboxing and fill the entire frame edge-to-edge.")
+        if is_wb_lineart:
+            notes_fa.append("نوار تیره یا حاشیه غیرسفید اضافه دور تصویر")
+            fix_hints.append("Remove all dark or off-white borders/letterboxing; keep the background cleanly white edge-to-edge.")
+        else:
+            notes_fa.append("حاشیه سیاه یا سفید اضافه دور تصویر")
+            fix_hints.append("Remove all black or white borders/letterboxing and fill the entire frame edge-to-edge.")
 
     if sibling_paths:
         from PIL import Image
@@ -355,7 +419,7 @@ def local_technical_qa(
             except Exception:
                 continue
 
-    if mono_project and (img_pct_colored > 6.0 or img_mean_s > 16.0):
+    if mono_project and (img_pct_colored > 4.5 or img_mean_s > 16.0):
         score -= 4.5
         issues.append("color_in_monochrome_project")
         notes_fa.append("تصویر رنگی شده در حالی که رفرنس‌های پروژه سیاه‌وسفید هستند")
@@ -364,7 +428,7 @@ def local_technical_qa(
         )
     elif (
         mono_project
-        and (img_pct_colored > 1.5 or img_mean_s > 6.0)
+        and (img_pct_colored > 0.5 or img_mean_s > 3.5)
         and style_m["white_pct"] >= 50.0
         and style_m["mid_pct"] <= 35.0
     ):
@@ -372,17 +436,20 @@ def local_technical_qa(
         issues.append("mild_color_tint")
         notes_fa.append("ته‌رنگ خفیف روی طرح سیاه‌وسفید")
 
-    if style_prof["is_white_bg_lineart"] and (
-        style_m["white_pct"] < 42.0 or style_m["mid_pct"] > 42.0
+    if is_wb_lineart and (
+        style_m["white_pct"] < 55.0 or style_m["mid_pct"] > 34.0 or flat_gray_pct >= 2.5
     ):
         score -= 3.5
         issues.append("style_lineart_drift")
-        notes_fa.append("خروج از سبک خطی سفید (پس‌زمینه تیره، سایه‌زنی سنگین یا رندر سه‌بعدی)")
+        notes_fa.append("خروج از سبک خطی سفید (سطح خاکستری تخت، سایه‌زنی مدادی یا پس‌زمینه تیره)")
         fix_hints.append(
-            "Pure black ink line art on a flat solid white background matching the attached style references — zero gray wash, no dark background, no 3D/painterly shading."
+            "Pure black ink line art on a flat solid white background matching the attached style references — zero flat gray fills, no pencil/graphite shading, no dark background, no sepia or color."
         )
 
-    if ref_paths and drift > 115.0:
+    if ref_paths and (
+        (is_wb_lineart and drift > 55.0 and style_m["white_pct"] < 70.0)
+        or (not is_wb_lineart and drift > 115.0)
+    ):
         score -= 1.0
         issues.append("style_palette_drift")
         notes_fa.append("اختلاف شدید نور یا پالت رنگ با رفرنس‌ها")
@@ -403,7 +470,7 @@ def _make_thumb_b64(image_path: Path, max_side: int = 512) -> str:
     from PIL import Image
 
     with Image.open(image_path) as im:
-        rgb = im.convert("RGB")
+        rgb = _to_white_rgb(im)
         rgb.thumbnail((max_side, max_side))
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=80)
@@ -453,6 +520,8 @@ _DIRECTIVE_MARKERS = (
     "[color lock:",
     "[variant ",
     "[continuity ref:",
+    "[text lock:",
+    "[persian text lock:",
 )
 
 
@@ -550,6 +619,12 @@ async def _api_vision_qa(
         'Reply ONLY with JSON: {"score": 8.5, "issues": ["short Persian issue"], '
         '"hint": "short Persian hint", "fix_prompt": "concise English fix instruction if score < 8 else empty"}'
     )
+    if ref_style_profile(base_ref_paths or ref_paths).get("is_white_bg_lineart"):
+        qa_sys += (
+            " For this white-background 2D hand-inked caricature project: sparse irregular black ink hatching is acceptable; "
+            "penalize flat gray skin/background fills, soft pencil/graphite shading, color/sepia tint, dark backgrounds, "
+            "and unwanted speech bubbles/text when none were requested."
+        )
     b64 = _make_thumb_b64(image_path, max_side=512)
     selected_refs, base_cnt, extra_cnt = _select_qa_ref_paths(
         ref_paths=ref_paths,

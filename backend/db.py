@@ -193,6 +193,8 @@ MIGRATIONS = [
     ("projects", "directing_style", "TEXT NOT NULL DEFAULT 'balanced'"),
     ("projects", "cover_path", "TEXT"),
     ("projects", "style_playbook", "TEXT NOT NULL DEFAULT ''"),
+    ("episode_characters", "aliases", "TEXT NOT NULL DEFAULT ''"),
+    ("series_assets", "aliases", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "style_playbook_enabled", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "style_playbook_updated_at", "TEXT"),
     ("projects", "text_provider", "TEXT"),
@@ -407,7 +409,21 @@ def ex(sql: str, args: tuple | list = ()) -> int:
 # ---- settings ---------------------------------------------------------------
 
 def get_settings() -> dict[str, Any]:
-    return {r["key"]: json.loads(r["value"]) for r in q("SELECT key,value FROM settings")}
+    out = {r["key"]: json.loads(r["value"]) for r in q("SELECT key,value FROM settings")}
+    # Ensure newly added builtin video web sites (e.g. Grok Imagine) appear in existing DBs
+    default_sites = DEFAULT_SETTINGS.get("video_web_sites")
+    if isinstance(default_sites, list):
+        cur_sites = out.get("video_web_sites")
+        if isinstance(cur_sites, list):
+            seen_ids = {str((s or {}).get("id") or "") for s in cur_sites if isinstance(s, dict)}
+            merged = list(cur_sites)
+            for ds in default_sites:
+                if str(ds.get("id") or "") not in seen_ids:
+                    merged.append(dict(ds))
+            out["video_web_sites"] = merged
+        else:
+            out["video_web_sites"] = [dict(ds) for ds in default_sites]
+    return out
 
 
 def get_setting(key: str) -> Any:

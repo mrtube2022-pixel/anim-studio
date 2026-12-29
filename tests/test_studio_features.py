@@ -46,10 +46,14 @@ class NewStudioFeaturesTests(unittest.TestCase):
         self._orig_cfg_refs = config.REFS_DIR
         self._orig_profiles_dir = config.PROFILES_DIR
         self._orig_app_profiles = app_mod.PROFILES_DIR
+        self._orig_mcp_dir = app_mod.mcp_server.MCP_MEMORY_DIR
         if db._conn is not None:
             db._conn.close()
             db._conn = None
         db.DB_PATH = self._root / "test_features.db"
+        mcp_dir = self._root / "mcp_memory"
+        mcp_dir.mkdir(parents=True, exist_ok=True)
+        app_mod.mcp_server.MCP_MEMORY_DIR = mcp_dir
         refs_dir = self._root / "refs"
         refs_dir.mkdir(parents=True, exist_ok=True)
         skill_loader.REFS_DIR = refs_dir
@@ -72,6 +76,7 @@ class NewStudioFeaturesTests(unittest.TestCase):
         config.REFS_DIR = self._orig_cfg_refs
         config.PROFILES_DIR = self._orig_profiles_dir
         app_mod.PROFILES_DIR = self._orig_app_profiles
+        app_mod.mcp_server.MCP_MEMORY_DIR = self._orig_mcp_dir
         self._tmp.cleanup()
 
     def test_unlimited_auto_concurrency_starvation_cross_provider_and_chrome_badge(self):

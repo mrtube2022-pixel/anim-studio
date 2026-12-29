@@ -82,6 +82,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "video_web_sites": [
         {"id": "flow", "name": "Google Flow", "url": "https://labs.google/fx/tools/flow", "builtin": True},
         {"id": "seedance", "name": "Seedance (Dreamina)", "url": "https://dreamina.capcut.com/", "builtin": True},
+        {"id": "grok", "name": "Grok Imagine", "url": "https://grok.com/imagine", "builtin": True},
     ],
     "video_active_site_id": "flow",
     "video_web_account_id": None,            # legacy fallback

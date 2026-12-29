@@ -951,6 +951,7 @@ export function Gallery({
       : [
           { id: "flow", name: "Google Flow", url: "https://labs.google/fx/tools/flow", builtin: true },
           { id: "seedance", name: "Seedance (Dreamina)", url: "https://dreamina.capcut.com/", builtin: true },
+          { id: "grok", name: "Grok Imagine", url: "https://grok.com/imagine", builtin: true },
         ];
   const activeVideoSite = videoSites.find((s) => s.id === selectedSiteId) || videoSites[0];
   const resolvedPremSelectValue =
@@ -1162,8 +1163,19 @@ export function Gallery({
     if (p.id && videoPrompts[p.id] !== undefined) return videoPrompts[p.id];
     const base = (p.prompt_en || p.frame_text || "").trim();
     const vnote = (p.video_note || "").trim();
-    if (base && vnote) return `${base} — ${vnote}`;
-    return vnote || base;
+    const parts: string[] = [];
+    if (base && vnote) parts.push(`${base} — Motion: ${vnote}`);
+    else if (vnote || base) parts.push(vnote || base);
+    const combined = `${base} ${vnote}`;
+    if (/["«»'][^"«»']*[\u0600-\u06ff][^"«»']*["«»']/.test(combined)) {
+      parts.push("Keep quoted Persian text sharp and undistorted.");
+    }
+    if (p.start_sec != null && p.end_sec != null && p.end_sec > p.start_sec) {
+      const targetSec = Math.max(2, Math.ceil(p.end_sec - p.start_sec + 1.0 - 0.05));
+      const preset = targetSec > 6 ? 10 : 6;
+      parts.push(`[~${targetSec}s (+1s handle) · Grok: ${preset}s]`);
+    }
+    return parts.join(" ").trim();
   }
 
   function getBestRefImage(p: Plan): PlanImage | undefined {
@@ -1626,6 +1638,7 @@ export function Gallery({
               title="نرخ فریم تایم‌لاین"
             >
               <option value={25}>25 fps</option>
+              <option value={29.97}>29.97 fps</option>
               <option value={30}>30 fps</option>
               <option value={24}>24 fps</option>
             </select>
@@ -1751,9 +1764,10 @@ export function Gallery({
           <div className="premiere-preview-strip">
             {episode.plans.map((p) => {
               const thumb = getBestRefImage(p);
+              const minDur = episode.audio_align_status === "done" ? 0.25 : 1.5;
               const dur =
                 premTimingMode === "decoupage" && p.start_sec != null && p.end_sec != null && p.end_sec > p.start_sec
-                  ? Math.max(1.5, Number((p.end_sec - p.start_sec).toFixed(1)))
+                  ? Math.max(minDur, Number((p.end_sec - p.start_sec).toFixed(2)))
                   : premDefaultSec;
               const hasVid = (p.videos || []).some((v) => v.status === "done");
               return (

@@ -51,23 +51,46 @@ def _normalize_match_text(text: str) -> str:
 
 
 _FA_SUFFIX_OPT = r"(?:هایی|های|ها|ان|ین|ات|اش|ام|مان|تان|شان|مون|تون|شون|ش|ا)?"
+_KNOWN_FUSED_FA_PAIRS: tuple[tuple[str, str], ...] = (
+    ("سیاهپوست", "سیاه پوست"),
+    ("سرخپوست", "سرخ پوست"),
+    ("عموسام", "عمو سام"),
+    ("کاکاسیاه", "کاکا سیاه"),
+    ("سفیدپوست", "سفید پوست"),
+    ("امریکایی", "امریکای"),
+)
+
+
+def _token_match_count(token: str, normalized_haystack: str) -> int:
+    norm_tok = _normalize_match_text(token)
+    if not norm_tok or not normalized_haystack:
+        return 0
+    # Expand known bidirectional fused<->spaced Persian compounds (e.g. سیاهپوست <-> سیاه پوست)
+    variants = [norm_tok]
+    for fused, spaced in _KNOWN_FUSED_FA_PAIRS:
+        if norm_tok == fused and spaced not in variants:
+            variants.append(spaced)
+        elif norm_tok == spaced and fused not in variants:
+            variants.append(fused)
+    best = 0
+    for vt in variants:
+        parts = [re.escape(p) for p in vt.split(" ") if p]
+        if not parts:
+            continue
+        core = r"[\s\u200c]*".join(parts)
+        is_persian = any("\u0600" <= ch <= "\u06ff" for ch in vt)
+        compact_len = len(vt.replace(" ", ""))
+        # Bounded Persian plural/clitic suffixes only on tokens >= 4 chars so 3-char names (e.g. علی)
+        # never falsely match words like علیم or تعلیم.
+        suffix = _FA_SUFFIX_OPT if (is_persian and compact_len >= 4) else ""
+        cnt = len(re.findall(rf"(?<!\w){core}{suffix}(?!\w)", normalized_haystack))
+        if cnt > best:
+            best = cnt
+    return best
 
 
 def _token_matches_text(token: str, normalized_haystack: str) -> bool:
-    norm_tok = _normalize_match_text(token)
-    if not norm_tok or not normalized_haystack:
-        return False
-    parts = [re.escape(p) for p in norm_tok.split(" ") if p]
-    if not parts:
-        return False
-    # Allow fused/spaced/ZWNJ variants for multi-word tokens (e.g. "عمو سام" <-> "عموسام")
-    core = r"[\s\u200c]*".join(parts)
-    is_persian = any("\u0600" <= ch <= "\u06ff" for ch in norm_tok)
-    compact_len = len(norm_tok.replace(" ", ""))
-    # Bounded Persian plural/clitic suffixes only on tokens >= 4 chars so 3-char names (e.g. علی)
-    # never falsely match words like علیم or تعلیم.
-    suffix = _FA_SUFFIX_OPT if (is_persian and compact_len >= 4) else ""
-    return bool(re.search(rf"(?<!\w){core}{suffix}(?!\w)", normalized_haystack))
+    return _token_match_count(token, normalized_haystack) > 0
 
 
 class QueuePaused(Exception):
@@ -97,38 +120,50 @@ def _plan_match_text(pl: dict) -> str:
 
 
 def select_plan_characters(ep_chars: list[dict], plan: dict, all_plans: list[dict]) -> list[dict]:
-    """Return episode characters that belong to `plan`.
+    """Return episode/series characters that belong to `plan`.
 
-    Uses canonical Persian normalization, fused/spaced matching ('عمو سام' <-> 'عموسام'),
+    Uses canonical Persian normalization, bidirectional fused/spaced matching,
     bounded Persian plural/clitic suffixes (on stems >= 4 chars), optional `aliases`,
     and visual-first matching (falling back to narration only when visual fields are empty).
-    Only characters never mentioned anywhere in the episode fall back to all plans.
+    The `not mentioned_anywhere` fallback applies ONLY to episode-scoped assets so
+    series/project libraries never flood unrelated shots. Caps extra refs to top 4.
     """
     valid = [ch for ch in ep_chars if (ch.get("path") or "").strip() and Path(ch["path"]).is_file()]
     if not valid:
         return []
     plan_haystack = _normalize_match_text(_plan_match_text(plan))
     all_haystack = _normalize_match_text(" ".join(_plan_match_text(pl) for pl in (all_plans or [plan])))
-    chosen: list[dict] = []
-    for ch in valid:
+    scored_chosen: list[tuple[int, int, int, dict]] = []
+    for order_idx, ch in enumerate(valid):
         raw_aliases = ch.get("aliases") or ""
         alias_list: list[str] = []
         if isinstance(raw_aliases, str) and raw_aliases.strip():
             alias_list = [a.strip().lstrip("@#") for a in re.split(r"[,،;؛|\n]+", raw_aliases) if a.strip()]
         elif isinstance(raw_aliases, list):
             alias_list = [str(a).strip().lstrip("@#") for a in raw_aliases if str(a).strip()]
+        raw_name = (ch.get("name") or "").strip()
+        stripped_name = re.sub(r"[\s_-]+[0-9۰-۹]+$", "", raw_name).strip()
         tokens = [
             tok for tok in (
                 (ch.get("tag") or "").strip().lstrip("@#"),
                 (ch.get("english_tag") or "").strip().lstrip("@#"),
-                (ch.get("name") or "").strip(),
+                raw_name,
+                stripped_name if (stripped_name and stripped_name != raw_name) else "",
                 *alias_list,
             )
             if tok
         ]
-        mentioned_anywhere = any(_token_matches_text(tok, all_haystack) for tok in tokens)
-        if not mentioned_anywhere or any(_token_matches_text(tok, plan_haystack) for tok in tokens):
-            chosen.append(ch)
+        plan_hits = sum(_token_match_count(tok, plan_haystack) for tok in tokens)
+        mentioned_anywhere = plan_hits > 0 or any(_token_matches_text(tok, all_haystack) for tok in tokens)
+        scope = str(ch.get("scope") or "episode").strip().lower()
+        is_ep_scope = scope in ("", "episode")
+        if plan_hits > 0 or (is_ep_scope and not mentioned_anywhere):
+            scored_chosen.append((0 if is_ep_scope else 1, -plan_hits, order_idx, ch))
+    scored_chosen.sort(key=lambda t: (t[0], t[1], t[2]))
+    chosen = [item[3] for item in scored_chosen[:4]]
+    # Preserve original input order for deterministic downstream prompt notes
+    order_map = {id(c): idx for idx, c in enumerate(valid)}
+    chosen.sort(key=lambda c: order_map.get(id(c), 0))
     return chosen
 
 
@@ -702,7 +737,8 @@ class QueueRunner:
             if extra_refs:
                 subject = (
                     f"{subject}\n"
-                    "[Ref roles: Base project refs = style/palette only; Extra character/object refs = character/object identity.]"
+                    "[Ref roles: Base project refs = style/palette only; Extra character/object refs = identity only. "
+                    "Use model/turnaround sheets strictly for face/outfit/proportions — draw ONE single instance in the requested pose, never a multi-view sheet or collage.]"
                 )
             refs = base_refs + extra_refs
             regen_hint = (img.get("regen_hint") or "").strip()
@@ -720,6 +756,18 @@ class QueueRunner:
                 if (cont_ref_raw and Path(cont_ref_raw).is_file() and cont_ref_raw != edit_source)
                 else ""
             )
+            # First-pass automatic continuity (raccord) when decoupage explicitly cites an earlier plan
+            if not continuity_ref and not regen_hint:
+                dec_hint = (plan.get("decoupage_text") or "").strip()
+                if dec_hint and (_CONTINUITY_CUE_RE.search(dec_hint) or _CONTINUITY_PLAN_NUM_RE.search(dec_hint) or _CONTINUITY_ORDINAL_RE.search(dec_hint)):
+                    auto_cont = _resolve_continuity_ref_path(
+                        int(ep["id"]),
+                        int(plan.get("number") or 1),
+                        int(img["id"]),
+                        hint_text=dec_hint,
+                    )
+                    if auto_cont and auto_cont != edit_source:
+                        continuity_ref = auto_cont
             if regen_hint.startswith("USER_FIX:"):
                 user_fix = regen_hint[len("USER_FIX:"):].strip()
                 if user_fix:
@@ -749,8 +797,30 @@ class QueueRunner:
                         subject = (
                             f"{subject}\n"
                             "[STYLE LOCK: Pure black ink line art on flat solid white background, "
-                            "exact match to attached style refs — zero color, zero gray wash, no 3D/painterly shading.]"
+                            "sparse irregular hand-inked lines matching attached style refs — zero color, zero flat gray fills, zero pencil/graphite shading, no wood/sepia/skin tint, no 3D rendering.]"
                         )
+                        raw_scene_txt = " ".join([
+                            str(plan.get("decoupage_text") or ""),
+                            str(plan.get("frame_text") or ""),
+                            str(plan.get("prompt_en") or ""),
+                        ])
+                        has_text_cue = bool(re.search(
+                            r"(?:ابر\s*(?:بالای\s*سر|دیالوگ|فکر)|دیالوگ|تابلو|تیتر|کاور|بنر|نوشته|روزنامه|کتاب|"
+                            r"speech\s*bubble|thought\s*bubble|caption|banner|sign|headline|poster|label|title)",
+                            raw_scene_txt,
+                            re.I,
+                        ))
+                        has_quoted_fa = bool(re.search(r"[\"«»'][^\"«»']*[\u0600-\u06ff][^\"«»']*[\"«»']", raw_scene_txt))
+                        if has_quoted_fa:
+                            subject = (
+                                f"{subject}\n"
+                                "[PERSIAN TEXT LOCK: Render the exact quoted Persian text cleanly in hand-drawn black ink with properly connected right-to-left Persian letters; do not translate it to English.]"
+                            )
+                        elif not has_text_cue:
+                            subject = (
+                                f"{subject}\n"
+                                "[TEXT LOCK: No speech bubbles, captions, signs, labels, or random text — ignore the speech bubbles in the base style references.]"
+                            )
                     elif style_prof.get("is_monochrome"):
                         subject = (
                             f"{subject}\n"
@@ -930,12 +1000,13 @@ class QueueRunner:
                 row is not None and int(row.get("version") or 0) == int(expected_version)
             )
             if is_mild_tint_only:
+                is_wb = bool(visual_qa.ref_style_profile(base_ref_paths or ref_paths).get("is_white_bg_lineart"))
                 if (
                     row
                     and row.get("review") == "pending"
                     and row.get("status") == "done"
                     and version_ok
-                    and visual_qa.clean_monochrome_tint(out_path)
+                    and visual_qa.clean_monochrome_tint(out_path, white_bg=is_wb)
                 ):
                     db.ex(
                         "UPDATE images SET version=version+1, updated_at=? WHERE id=?",

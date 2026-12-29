@@ -117,6 +117,7 @@ def write_episode_excel(
     ws.print_title_rows = "1:3"
 
     has_sep_dec = any(bool((p.get("decoupage_text") or "").strip()) for p in plans_list)
+    has_video_note = any(bool((p.get("video_note") or "").strip()) for p in plans_list)
     if stage_norm == "prompts":
         if has_sep_dec:
             headers = ["شماره پلان", "متن نریشن", "دکوپاژ", "پرامپت فارسی", "پرامپت انگلیسی"]
@@ -131,6 +132,9 @@ def write_episode_excel(
         else:
             headers = ["شماره پلان", "دکوپاژ"]
             widths = [16, 92]
+    if has_video_note:
+        headers.append("یادداشت ویدیو")
+        widths.append(34)
 
     max_col = len(headers)
     end_col_letter = get_column_letter(max_col)
@@ -256,6 +260,16 @@ def write_episode_excel(
             c_en.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, readingOrder=1)
             c_en.border = cell_border
             line_counts.append(_estimate_lines(en_text, widths[col_ptr - 1]))
+            col_ptr += 1
+
+        if has_video_note:
+            vid_text = _clean_cell(p.get("video_note") or "")
+            c_vid = ws.cell(row=r, column=col_ptr, value=vid_text)
+            c_vid.font = Font(name=BRAND_THEME["font_fa"], size=10.5, color=BRAND_THEME["text_dark"])
+            c_vid.fill = PatternFill("solid", fgColor=bg)
+            c_vid.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2)
+            c_vid.border = cell_border
+            line_counts.append(_estimate_lines(vid_text, widths[col_ptr - 1]))
 
         max_lines = max(line_counts)
         ws.row_dimensions[r].height = max(32, min(360, max_lines * 21 + 18))
@@ -305,6 +319,8 @@ def _match_header_cols(row_vals: list[str]) -> dict[str, int] | None:
             cols.setdefault("prompt_fa", idx)
         elif any(k in h for k in ("نریشن", "گوینده", "متن", "narration", "script")):
             cols.setdefault("narration", idx)
+        elif any(k in h for k in ("ویدیو", "ویدئو", "حرکت", "video_note", "video note", "video", "motion")):
+            cols.setdefault("video_note", idx)
         elif any(k in h for k in ("دکوپاژ", "صحنه", "توصیف صحنه", "decoupage", "scene")):
             cols.setdefault("decoupage", idx)
         elif any(k in h for k in ("شماره", "ردیف", "shot", "plan", "no")) or h in ("#", "پلان"):
@@ -379,6 +395,7 @@ def read_plans_excel(source: Path | bytes) -> tuple[list[dict], str]:
 
         raw_nar = _get("narration")
         raw_dec = _get("decoupage")
+        raw_vid = _get("video_note")
         fa_text = _get("prompt_fa")
         en_text = _get("prompt_en")
 
@@ -416,6 +433,7 @@ def read_plans_excel(source: Path | bytes) -> tuple[list[dict], str]:
                 "end_sec": None,
                 "narration": nar_text,
                 "decoupage_text": dec_text,
+                "video_note": raw_vid,
                 "mood": "",
                 "director_note": "",
                 "is_contrast": 0,

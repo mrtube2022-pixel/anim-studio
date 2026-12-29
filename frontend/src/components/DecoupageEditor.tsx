@@ -68,9 +68,9 @@ const FA_TO_EN_DIGITS: Record<string, string> = {
   "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
 };
 
-const NUM_ITEM_RE = /^\s*([0-9۰-۹٠-٩]+)\s*[-–—.)]\s+(.*)$/;
+const NUM_ITEM_RE = /^\s*(?:\(([0-9۰-۹٠-٩]+)\)|([0-9۰-۹٠-٩]+)\s*[-–—.)]|([•▪◦*]))\s*(.*)$/;
 const SHOT_ITEM_RE =
-  /^\s*(?:نمای\s+[^:：\n]{1,22}|واید\s*شات|کلوز\s*آپ|مدیوم\s*(?:کلوز\s*آپ|شات)|اور\s*شولدر|لانگ\s*شات|اکستریم\s*کلوز\s*آپ|wide\s*shot|close[- ]?up|medium\s*shot)\s*[:：\-–]\s*.*$/i;
+  /^\s*(?:همان\s+نمای\s+[^:\n]{1,30}|نمای\s+[^:：\n]{1,28}|اکستریم\s*(?:کلوز\s*آپ|لانگ\s*شات)|مدیوم\s*(?:کلوز\s*آپ|لانگ\s*شات|شات)?|واید\s*شات|کلوز\s*آپ|لانگ\s*شات|اور\s*شولدر|تو\s*شات|فول\s*شات|wide\s*shot|close[- ]?up|medium\s*shot)(?:\s*[:：\-–]\s*|\s+).*$/i;
 
 function splitDecoupageOptions(text?: string): { items: string[]; kind: "numbered" | "shot" | "single" } {
   const raw = (text || "").trim();
@@ -86,8 +86,8 @@ function splitDecoupageOptions(text?: string): { items: string[]; kind: "numbere
     const items: string[] = [];
     for (const l of lines) {
       const m = l.match(NUM_ITEM_RE);
-      if (m) {
-        items.push((m[2] || "").trim());
+      if (m && (m[4] || "").trim()) {
+        items.push((m[4] || "").trim());
       } else if (items.length > 0) {
         items[items.length - 1] = `${items[items.length - 1]}\n${l}`.trim();
       } else {

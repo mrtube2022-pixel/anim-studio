@@ -488,13 +488,38 @@ def _sub(parent: ET.Element, tag: str, text: str | int | float | None = None) ->
     return el
 
 
-def _add_rate(parent: ET.Element, fps: int) -> None:
+def _video_meta(path: Path, default_w: int = 1920, default_h: int = 1080) -> tuple[int, int]:
+    """Probe actual MP4 dimensions via already-installed PyAV (no external ffprobe required)."""
+    try:
+        import av
+
+        with av.open(str(path)) as container:
+            v_streams = [s for s in container.streams if s.type == "video"]
+            if v_streams:
+                vw = int(v_streams[0].width or 0)
+                vh = int(v_streams[0].height or 0)
+                if vw > 0 and vh > 0:
+                    return vw, vh
+    except Exception:
+        pass
+    return default_w, default_h
+
+
+def _is_ntsc_2997(fps: int | float) -> bool:
+    return abs(float(fps) - 29.97) < 0.05
+
+
+def _add_rate(parent: ET.Element, fps: int | float) -> None:
     rate = _sub(parent, "rate")
-    _sub(rate, "timebase", fps)
-    _sub(rate, "ntsc", "FALSE")
+    if _is_ntsc_2997(fps):
+        _sub(rate, "timebase", 30)
+        _sub(rate, "ntsc", "TRUE")
+    else:
+        _sub(rate, "timebase", int(round(float(fps))))
+        _sub(rate, "ntsc", "FALSE")
 
 
-def _add_timecode(parent: ET.Element, fps: int) -> None:
+def _add_timecode(parent: ET.Element, fps: int | float) -> None:
     tc = _sub(parent, "timecode")
     _add_rate(tc, fps)
     _sub(tc, "string", "00:00:00:00")
@@ -505,7 +530,7 @@ def _add_timecode(parent: ET.Element, fps: int) -> None:
 def build_premiere_xml(
     episode: dict,
     plans: Iterable[dict],
-    fps: int = 25,
+    fps: int | float = 25,
     default_sec: float = 4.0,
     width: int = 1920,
     height: int = 1080,
@@ -525,7 +550,13 @@ def build_premiere_xml(
     - timing_mode="fixed": always uses default_sec per plan.
     - timing_mode="decoupage": uses plan start_sec..end_sec clamped to at least min_sec (fallback default_sec).
     """
-    fps_val = int(fps) if int(fps) in (24, 25, 30, 50, 60) else 25
+    fps_f = float(fps or 25)
+    if _is_ntsc_2997(fps_f):
+        fps_val: int | float = 29.97
+    elif int(round(fps_f)) in (24, 25, 30, 50, 60):
+        fps_val = int(round(fps_f))
+    else:
+        fps_val = 25
     fallback_sec = max(0.5, float(default_sec or 4.0))
     min_plan_sec = max(0.5, float(min_sec or 1.5))
     mode = "decoupage" if str(timing_mode or "").strip().lower() == "decoupage" else "fixed"
@@ -740,9 +771,11 @@ def build_premiere_xml(
         f_media = _sub(f_el, "media")
         f_vid = _sub(f_media, "video")
         f_sc = _sub(f_vid, "samplecharacteristics")
+        vid_w, vid_h = _video_meta(vid_path, width, height)
+        vid_scale_pct = round(100.0 * max(width / vid_w, height / vid_h), 2)
         _add_rate(f_sc, fps_val)
-        _sub(f_sc, "width", width)
-        _sub(f_sc, "height", height)
+        _sub(f_sc, "width", vid_w)
+        _sub(f_sc, "height", vid_h)
         _sub(f_sc, "pixelaspectratio", "square")
 
         st_el = _sub(ci, "sourcetrack")
@@ -761,7 +794,7 @@ def build_premiere_xml(
         _sub(param, "name", "Scale")
         _sub(param, "valuemin", 0)
         _sub(param, "valuemax", 10000)
-        _sub(param, "value", 100.0)
+        _sub(param, "value", vid_scale_pct)
 
     num_tracks = max_variants
     if v_mode == "replace_with_videos":

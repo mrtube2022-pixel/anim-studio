@@ -15,21 +15,23 @@ HEAD_RE = re.compile(r"^\s*(?:پلان|شات|نما|plan|shot)\s*(?:شماره)
 NUMHEAD_RE = re.compile(r"^\s*(\d+)\s*[.)\-–:]\s*(.*)$")
 FIELD_RE = re.compile(
     r"^\s*(بازه\s*متن|حالت|فضا|حس|مود|mood|متن\s*کامل|متن\s*نریشن|نریشن|گوینده|متن|narration|script|"
-    r"دکوپاژ(?:\s*پلان|\s*مربوط(?:\s*به\s*این\s*بخش)?)?|توصیف\s*صحنه|شرح\s*صحنه|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|"
-    r"ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|"
-    r"پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|english_prompt|"
+    r"دکوپاژ(?:\s*پلان|\s*مربوط(?:\s*به\s*این\s*بخش)?)?|توصیف\s*صحنه|شرح\s*صحنه|داستان\s*تصویری|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|"
+    r"پرامپت\s*ویدیو(?:سازی)?|ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|"
+    r"پرامپت\s*تصویر(?:سازی)?|پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|english_prompt|"
+    r"نوع\s*پایان\s*پلان|"
     r"فریم\s*اول|شرح|توصیف\s*تصویر(?:\s*\(موضوع\))?|توصیف|موضوع|frame(?:_1)?)\s*[:：]\s*(.*)$",
     re.I,
 )
 STANDALONE_FIELD_RE = re.compile(
     r"^\s*(?:[-•*#]+\s*)?(متن\s*کامل|متن\s*نریشن|نریشن|گوینده|narration|script|"
-    r"دکوپاژ(?:\s*پلان)?|توصیف\s*صحنه|شرح\s*صحنه|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|"
-    r"ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|"
-    r"پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|"
+    r"دکوپاژ(?:\s*پلان)?|توصیف\s*صحنه|شرح\s*صحنه|داستان\s*تصویری|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|"
+    r"پرامپت\s*ویدیو(?:سازی)?|ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|"
+    r"پرامپت\s*تصویر(?:سازی)?|پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|"
+    r"نوع\s*پایان\s*پلان|"
     r"حالت|فضا|حس|مود|mood)\s*[:：\-–]*\s*$",
     re.I,
 )
-_INLINE_SEP_RE = re.compile(r"\s*[|؛;]\s*(?=(?:متن\s*کامل|متن\s*نریشن|نریشن|گوینده|متن|narration|script|دکوپاژ|توصیف\s*صحنه|شرح\s*صحنه|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|english_prompt|فریم\s*اول|توصیف\s*تصویر|حالت|فضا|حس|مود|mood)\s*[:：])", re.I)
+_INLINE_SEP_RE = re.compile(r"\s*[|؛;]\s*(?=(?:متن\s*کامل|متن\s*نریشن|نریشن|گوینده|متن|narration|script|دکوپاژ|توصیف\s*صحنه|شرح\s*صحنه|داستان\s*تصویری|صحنه|تصاویر|تصویر|نما|decoupage(?:_text)?|scene|visual|پرامپت\s*ویدیو(?:سازی)?|ویدیو|ویدئو|حرکت|انیمیشن|video(?:_note)?|motion|پرامپت\s*تصویر(?:سازی)?|پرامپت\s*فارسی|پرامپت\s*انگلیسی|prompt_fa|prompt_en|english_prompt|فریم\s*اول|توصیف\s*تصویر|حالت|فضا|حس|مود|mood)\s*[:：])", re.I)
 
 
 def _classify_field_key(raw_key: str) -> str:
@@ -40,12 +42,14 @@ def _classify_field_key(raw_key: str) -> str:
         return "mood"
     if key in ("نریشن", "متن نریشن", "متن", "narration", "متن کامل", "گوینده", "script"):
         return "narration"
-    if key in ("ویدیو", "ویدئو", "حرکت", "انیمیشن", "video", "video_note", "motion"):
+    if key.startswith("پرامپت ویدیو") or key in ("ویدیو", "ویدئو", "حرکت", "انیمیشن", "video", "video_note", "motion"):
         return "video_note"
-    if key.startswith("دکوپاژ") or key in ("صحنه", "توصیف صحنه", "شرح صحنه", "تصویر", "تصاویر", "نما", "decoupage", "decoupage_text", "scene", "visual"):
+    if key.startswith("دکوپاژ") or key in ("صحنه", "توصیف صحنه", "شرح صحنه", "داستان تصویری", "تصویر", "تصاویر", "نما", "decoupage", "decoupage_text", "scene", "visual"):
         return "decoupage_text"
     if key in ("پرامپت انگلیسی", "prompt_en", "english_prompt"):
         return "prompt_en"
+    if key.startswith("نوع پایان"):
+        return "ignore"
     return "frame_text"
 
 
@@ -799,7 +803,10 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
 
         if _vqa.is_monochrome_ref_set(_sl.get_refs(project_id)):
             system += (
-                "\n\nتوجه به سبک سیاه‌وسفید پروژه: در «prompt_en» از کلمات رنگی (red, blue, green, yellow, golden, colorful) استفاده نکن و به‌جای رنگ از فرم، الگو و کنتراست سیاه‌وسفید استفاده کن."
+                "\n\nتوجه به سبک سیاه‌وسفید خطی پروژه: در «prompt_en» از هیچ کلمه رنگی یا محرک رنگ "
+                "(red, blue, green, yellow, golden, brown, sepia, tan, warm, wood-colored, colorful) و از "
+                "flat gray fill / pencil shading / 3D depth / cinematic lighting استفاده نکن؛ "
+                "فقط از خطوط جوهری سیاه روی زمینه سفید خالص و هاشور کم و نامنظم استفاده کن."
             )
     except Exception:
         pass
@@ -811,9 +818,10 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
 
 _NUM_ITEM_RE = re.compile(r"^\s*(?:\(([0-9۰-۹٠-٩]+)\)|([0-9۰-۹٠-٩]+)\s*[-–—.)]|([•▪◦*]))\s*(.*)$")
 _SHOT_ITEM_RE = re.compile(
-    r"^\s*(?:نمای\s+[^:：\n]{1,22}|واید\s*شات|کلوز\s*آپ|مدیوم\s*(?:کلوز\s*آپ|شات)|"
-    r"اور\s*شولدر|لانگ\s*شات|اکستریم\s*کلوز\s*آپ|wide\s*shot|close[- ]?up|medium\s*shot)"
-    r"\s*[:：\-–]\s*.*$",
+    r"^\s*(?:همان\s+نمای\s+[^:\n]{1,30}|نمای\s+[^:：\n]{1,28}|اکستریم\s*(?:کلوز\s*آپ|لانگ\s*شات)|"
+    r"مدیوم\s*(?:کلوز\s*آپ|لانگ\s*شات|شات)?|واید\s*شات|کلوز\s*آپ|لانگ\s*شات|"
+    r"اور\s*شولدر|تو\s*شات|فول\s*شات|wide\s*shot|close[- ]?up|medium\s*shot)"
+    r"(?:\s*[:：\-–]\s*|\s+).*$",
     re.I,
 )
 
@@ -948,7 +956,31 @@ def expand_selected_decoupages(plans: list[dict]) -> list[dict]:
     if len(expanded) != len(plans):
         for i, p in enumerate(expanded, 1):
             p["number"] = i
-        # Remap inline cross-plan references (e.g. "بچه پلان 8" -> "بچه پلان 16")
+        # Remap inline cross-plan references (including sub-shot cues like "تصویر دوم پلان 2")
+        _sub_ord_map = {"اول": 0, "یکم": 0, "دوم": 1, "سوم": 2, "چهارم": 3, "پنجم": 4}
+        _sub_ref_re = re.compile(
+            r"((?:تصویر|شات|نمای)\s*(اول|یکم|دوم|سوم|چهارم|پنجم|[1-5۱-۵])\s+(?:پلان|شات|plan|shot)\s*)([0-9۰-۹٠-٩]+)",
+            re.I,
+        )
+
+        def _remap_sub_ref(m: re.Match) -> str:
+            prefix, raw_sub, raw_n = m.group(1), m.group(2), m.group(3)
+            try:
+                old_n = int(raw_n.translate(_FA))
+            except Exception:
+                return m.group(0)
+            targets = old_to_new.get(old_n)
+            if not targets:
+                return m.group(0)
+            sub_idx = _sub_ord_map.get(raw_sub)
+            if sub_idx is None:
+                try:
+                    sub_idx = max(0, int(raw_sub.translate(_FA)) - 1)
+                except Exception:
+                    sub_idx = 0
+            picked = targets[min(sub_idx, len(targets) - 1)]
+            return f"{prefix}{picked}" if picked != old_n else m.group(0)
+
         def _remap_ref(m: re.Match) -> str:
             prefix, raw_n = m.group(1), m.group(2)
             try:
@@ -963,7 +995,17 @@ def expand_selected_decoupages(plans: list[dict]) -> list[dict]:
         for p in expanded:
             dec = p.get("decoupage_text") or ""
             if dec:
-                p["decoupage_text"] = _INLINE_PLAN_REF_RE.sub(_remap_ref, dec)
+                _sub_repls: list[str] = []
+
+                def _stash_sub_ref(m: re.Match) -> str:
+                    _sub_repls.append(_remap_sub_ref(m))
+                    return f"\x00SUBREF{len(_sub_repls) - 1}\x00"
+
+                dec = _sub_ref_re.sub(_stash_sub_ref, dec)
+                dec = _INLINE_PLAN_REF_RE.sub(_remap_ref, dec)
+                for _i, _val in enumerate(_sub_repls):
+                    dec = dec.replace(f"\x00SUBREF{_i}\x00", _val)
+                p["decoupage_text"] = dec
     return expanded
 
 
@@ -1109,6 +1151,7 @@ PROMPT_GEN_SYSTEM = """تو کارگردان انیمیشن و متخصص تبد
 - معادل‌سازی نماهای سینمایی فارسی (`واید شات`, `مدیوم کلوزآپ`, `اورشولدر`, `لانگ شات`) به اصطلاح دقیق انگلیسی کادربندی.
 - اگر یک پلان به جزئیات پلان قبلی ارجاع می‌دهد (مثل «همان بچه پلان قبل»)، جزئیات ظاهر آن را داخل «prompt_en» همین پلان بازنویسی کن تا مستقل بماند.
 - اگر متن حاوی مفاهیم حساس تاریخی/طنز (مثل بردگی، شلاق، سیلی، سلاح) است، با زبان کاریکاتور مطبوعاتی غیرخشن تصویرسازی کن تا توسط فیلترهای ایمنی رد نشود.
+- حفظ دقیق متن فارسی روی تصویر: هر متن داخل ابر دیالوگ/فکر، تیتر کتاب، روزنامه یا تابلو که به فارسی در دکوپاژ آمده را **عیناً به فارسی داخل گیومه** در «prompt_en» نگه دار (مثلاً: `Persian speech bubble "آزادی میخوایم!"`) و هرگز آن را به انگلیسی ترجمه نکن؛ برچسب‌های کوتاه انگلیسی مثل USA یا CIA فقط وقتی در متن آمده باشند انگلیسی بمانند. اگر هیچ متنی در دکوپاژ نیست، هیچ ابر دیالوگ یا تابلویی اضافه نکن.
 
 خروجی فقط و فقط یک آرایه JSON معتبر با این کلیدها (بدون هیچ توضیح اضافه):
 [{{"shot":1,"mood":"...","contrast":false,"director_note":"","prompt_fa":"...","prompt_en":"..."}}]"""
@@ -1237,7 +1280,10 @@ def build_prompt_gen_prompt(
 
         if _vqa.is_monochrome_ref_set(_sl.get_refs(project_id)):
             system += (
-                "\n\nتوجه به سبک سیاه‌وسفید پروژه: در «prompt_en» از کلمات رنگی (red, blue, green, yellow, golden, colorful) استفاده نکن و به‌جای رنگ از فرم، الگو و کنتراست سیاه‌وسفید استفاده کن."
+                "\n\nتوجه به سبک سیاه‌وسفید خطی پروژه: در «prompt_en» از هیچ کلمه رنگی یا محرک رنگ "
+                "(red, blue, green, yellow, golden, brown, sepia, tan, warm, wood-colored, colorful) و از "
+                "flat gray fill / pencil shading / 3D depth / cinematic lighting استفاده نکن؛ "
+                "فقط از خطوط جوهری سیاه روی زمینه سفید خالص و هاشور کم و نامنظم استفاده کن."
             )
     except Exception:
         pass
@@ -1628,6 +1674,9 @@ def extract_docx_text(raw_bytes: bytes) -> str:
         if child.tag == f"{w_ns}p":
             txt = _para_text(child)
             if txt:
+                # Reset per-list counter whenever a new plan or standalone field heading begins
+                if HEAD_RE.match(txt) or STANDALONE_FIELD_RE.match(txt):
+                    list_counter.clear()
                 num_pr = child.find(f"{w_ns}pPr/{w_ns}numPr")
                 if num_pr is not None and not re.match(r"^\s*(?:[0-9۰-۹٠-٩]+[-–—.)]|پلان|شات)", txt):
                     nid_el = num_pr.find(f"{w_ns}numId")
@@ -1653,9 +1702,11 @@ def extract_docx_text(raw_bytes: bytes) -> str:
                     hdr_cols.setdefault("narration", ci)
                 elif any(k in h for k in ("ویدیو", "ویدئو", "حرکت", "انیمیشن", "video", "motion")):
                     hdr_cols.setdefault("video", ci)
-                elif any(k in h for k in ("دکوپاژ", "صحنه", "توصیف", "تصویر", "نما", "decoupage", "scene", "visual")):
+                elif any(k in h for k in ("شرح تصویر", "توصیف تصویر", "دکوپاژ", "صحنه", "تصویر", "decoupage", "scene", "visual")):
                     hdr_cols.setdefault("decoupage", ci)
-                elif any(k in h for k in ("شماره", "ردیف", "پلان", "شات", "plan", "shot")) or h == "#":
+                elif any(k in h for k in ("سایز", "زاویه")):
+                    hdr_cols.setdefault("size", ci)
+                elif any(k in h for k in ("شماره", "ردیف", "پلان", "شات", "نما", "plan", "shot")) or h == "#":
                     hdr_cols.setdefault("number", ci)
             if "narration" in hdr_cols and "decoupage" in hdr_cols and len(rows) >= 2:
                 seq_num = 1
@@ -1681,6 +1732,23 @@ def extract_docx_text(raw_bytes: bytes) -> str:
                         lines.append(f"دکوپاژ: {dec_c}")
                     if vid_c:
                         lines.append(f"ویدیو: {vid_c}")
+            elif "decoupage" in hdr_cols and ("video" in hdr_cols or "size" in hdr_cols) and len(rows) >= 2:
+                # 4-column Pro shot tables where narration sits in a paragraph above the table
+                dec_parts: list[str] = []
+                vid_parts: list[str] = []
+                for idx_r, rcells in enumerate(rows[1:], 1):
+                    sz_c = rcells[hdr_cols["size"]].strip() if ("size" in hdr_cols and hdr_cols["size"] < len(rcells)) else ""
+                    dc_c = rcells[hdr_cols["decoupage"]].strip() if hdr_cols["decoupage"] < len(rcells) else ""
+                    vd_c = rcells[hdr_cols["video"]].strip() if ("video" in hdr_cols and hdr_cols["video"] < len(rcells)) else ""
+                    if dc_c or sz_c:
+                        shot_txt = f"{sz_c}: {dc_c}" if (sz_c and dc_c) else (dc_c or sz_c)
+                        dec_parts.append(f"{idx_r}- {shot_txt}")
+                    if vd_c:
+                        vid_parts.append(vd_c)
+                if dec_parts:
+                    lines.append("دکوپاژ:\n" + "\n".join(dec_parts))
+                if vid_parts:
+                    lines.append("ویدیو:\n" + "\n".join(vid_parts))
             else:
                 for rcells in rows:
                     non_empty = [c for c in rcells if c]

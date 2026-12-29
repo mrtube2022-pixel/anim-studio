@@ -905,13 +905,25 @@ async def add_sample(
     nar = narration_text
     dec = decoupage_text or text
     if narration_file is not None:
-        nar = _decode_uploaded_text(await narration_file.read())
+        raw_nf = await narration_file.read()
+        if Path(narration_file.filename or "").suffix.lower() == ".docx":
+            nar = decoupage.extract_docx_text(raw_nf)
+        else:
+            nar = _decode_uploaded_text(raw_nf)
         title = title or Path(narration_file.filename or "").stem
     if decoupage_file is not None:
-        dec = _decode_uploaded_text(await decoupage_file.read())
+        raw_df = await decoupage_file.read()
+        if Path(decoupage_file.filename or "").suffix.lower() == ".docx":
+            dec = decoupage.extract_docx_text(raw_df)
+        else:
+            dec = _decode_uploaded_text(raw_df)
         title = title or Path(decoupage_file.filename or "").stem
     if file is not None:
-        dec = _decode_uploaded_text(await file.read())
+        raw_ff = await file.read()
+        if Path(file.filename or "").suffix.lower() == ".docx":
+            dec = decoupage.extract_docx_text(raw_ff)
+        else:
+            dec = _decode_uploaded_text(raw_ff)
         title = title or Path(file.filename or "").stem
     if not nar.strip() and not dec.strip():
         err("حداقل متن نریشن یا دکوپاژ نمونه را وارد کنید.")
@@ -1654,6 +1666,9 @@ async def _maybe_auto_grow_playbook(pid: int, eid: int, trigger: str = "decoupag
             return
         s = db.get_settings()
         eff_text_prov = proj.get("text_provider") or s.get("provider", "web")
+        # Never open unrequested ChatGPT Web browser chats just to evolve style_playbook in background
+        if eff_text_prov == "web":
+            return
         allowed = set(proj["allowed_accounts"]) if proj.get("allowed_accounts") else None
         pname = "api" if eff_text_prov == "mock" else eff_text_prov
         if eff_text_prov != "mock" and pool.pick(pname, allowed=allowed) is None:
@@ -2182,7 +2197,7 @@ def expand_episode_decoupages_route(eid: int):
     proj = db.get_project(pid)
     s = db.get_settings()
     wps = float((proj or {}).get("words_per_sec") or s.get("words_per_sec") or 2.5)
-    if len(expanded) != len(plans) and ep.get("audio_sec"):
+    if len(expanded) != len(plans) and ep.get("audio_sec") and ep.get("audio_align_status") != "done":
         decoupage.retime(expanded, total_sec=ep.get("audio_sec"), wps=wps, force=True)
     _save_plans(eid, expanded)
     db.ex("UPDATE episodes SET workflow_stage='prompts' WHERE id=?", (eid,))
@@ -2264,7 +2279,7 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
         db.ex("UPDATE episodes SET status=?, error=? WHERE id=?", (restore_status, msg, eid))
         err(f"تولید پرامپت ناموفق بود: {e}")
 
-    if expanded_changed and ep.get("audio_sec"):
+    if expanded_changed and ep.get("audio_sec") and ep.get("audio_align_status") != "done":
         decoupage.retime(merged_plans, total_sec=ep.get("audio_sec"), wps=wps, force=True)
 
     _save_plans(eid, merged_plans)
@@ -2857,13 +2872,24 @@ async def align_episode_audio_route(eid: int):
     return episode_full(eid)
 
 
+def _clean_premiere_fps(raw_fps) -> int | float:
+    try:
+        val = float(raw_fps or 25)
+    except Exception:
+        return 25
+    if abs(val - 29.97) < 0.05:
+        return 29.97
+    iv = int(round(val))
+    return iv if iv in (24, 25, 30, 50, 60) else 25
+
+
 @app.get("/api/episodes/{eid}/premiere/xml")
-def download_premiere_xml(eid: int, fps: int = 0, default_sec: float = 0.0, timing_mode: str = "", video_mode: str = "images_only"):
+def download_premiere_xml(eid: int, fps: float = 0.0, default_sec: float = 0.0, timing_mode: str = "", video_mode: str = "images_only"):
     ep = db.one("SELECT * FROM episodes WHERE id=?", (eid,))
     if not ep:
         err("قسمت یافت نشد", 404)
     s = db.get_settings()
-    fps_val = int(fps or s.get("premiere_fps") or 25)
+    fps_val = _clean_premiere_fps(fps or s.get("premiere_fps") or 25)
     def_sec = float(default_sec or s.get("premiere_default_sec") or 4.0)
     default_t_mode = "decoupage" if ep.get("audio_align_status") == "done" else str(s.get("premiere_timing_mode") or "fixed")
     t_mode = (timing_mode or default_t_mode).strip().lower()
@@ -2904,7 +2930,7 @@ def download_premiere_xml(eid: int, fps: int = 0, default_sec: float = 0.0, timi
 
 class PremiereOpenIn(BaseModel):
     version: Optional[str] = None
-    fps: Optional[int] = None
+    fps: Optional[float] = None
     default_sec: Optional[float] = None
     timing_mode: Optional[str] = None
     video_mode: Optional[str] = None
@@ -2919,8 +2945,10 @@ def open_episode_in_premiere(eid: int, body: Optional[PremiereOpenIn] = None):
     patch: dict[str, Any] = {}
     if body and body.version is not None:
         patch["premiere_version"] = body.version
-    if body and body.fps is not None and int(body.fps) in (24, 25, 30, 50, 60):
-        patch["premiere_fps"] = int(body.fps)
+    if body and body.fps is not None:
+        cf = _clean_premiere_fps(body.fps)
+        if cf in (24, 25, 29.97, 30, 50, 60):
+            patch["premiere_fps"] = cf
     if body and body.default_sec is not None and float(body.default_sec) >= 0.5:
         patch["premiere_default_sec"] = float(body.default_sec)
     if body and body.timing_mode in ("fixed", "decoupage"):
@@ -2929,7 +2957,7 @@ def open_episode_in_premiere(eid: int, body: Optional[PremiereOpenIn] = None):
         db.set_settings(patch)
         s.update(patch)
 
-    fps_val = int(s.get("premiere_fps") or 25)
+    fps_val = _clean_premiere_fps(s.get("premiere_fps") or 25)
     def_sec = float(s.get("premiere_default_sec") or 4.0)
     if body and body.timing_mode in ("fixed", "decoupage"):
         t_mode = body.timing_mode
@@ -2977,7 +3005,7 @@ def reveal_episode_premiere_xml(eid: int, body: Optional[PremiereOpenIn] = None)
     if not ep:
         err("قسمت یافت نشد", 404)
     s = db.get_settings()
-    fps_val = int((body.fps if body and body.fps else s.get("premiere_fps")) or 25)
+    fps_val = _clean_premiere_fps((body.fps if body and body.fps else s.get("premiere_fps")) or 25)
     def_sec = float((body.default_sec if body and body.default_sec else s.get("premiere_default_sec")) or 4.0)
     if body and body.timing_mode in ("fixed", "decoupage"):
         t_mode = body.timing_mode
@@ -3180,7 +3208,7 @@ class VideoGenerateIn(BaseModel):
 class VideoPremiereIn(BaseModel):
     action: Optional[str] = "replace"  # replace | add
     version: Optional[str] = None
-    fps: Optional[int] = None
+    fps: Optional[float] = None
     default_sec: Optional[float] = None
     timing_mode: Optional[str] = None
 
@@ -3397,7 +3425,7 @@ def send_video_to_premiere(vid: int, body: Optional[VideoPremiereIn] = None):
         err("قسمت یافت نشد", 404)
 
     s = db.get_settings()
-    fps_val = int((body.fps if body and body.fps else s.get("premiere_fps")) or 25)
+    fps_val = _clean_premiere_fps((body.fps if body and body.fps else s.get("premiere_fps")) or 25)
     def_sec = float((body.default_sec if body and body.default_sec else s.get("premiere_default_sec")) or 4.0)
     if body and body.timing_mode in ("fixed", "decoupage"):
         t_mode = body.timing_mode
