@@ -294,6 +294,21 @@ async def _cdp_alive(port: int) -> bool:
         return False
 
 
+_launch_sems: dict[int, asyncio.Semaphore] = {}
+
+
+def _get_launch_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    sem = _launch_sems.get(key)
+    if sem is None:
+        if len(_launch_sems) > 8:
+            _launch_sems.clear()
+        sem = asyncio.Semaphore(2)
+        _launch_sems[key] = sem
+    return sem
+
+
 async def ensure_browser_running(
     account: dict,
     settings: dict,
@@ -313,58 +328,65 @@ async def ensure_browser_running(
     if await _cdp_alive(port):
         return port
 
-    exe = find_browser_executable(str(settings.get("web_browser_channel", "chrome")))
-    if not exe:
-        raise ProviderError("مرورگر Chrome یا Edge روی سیستم پیدا نشد. لطفاً Chrome نصب کنید یا setup.bat را اجرا نمایید.")
-
-    use_headless = bool(settings.get("web_headless", False)) if headless is None else headless
-    use_bg = bool(settings.get("web_background_window", True)) if background is None else background
-    args = [
-        exe,
-        "--remote-debugging-address=127.0.0.1",
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={profile}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--window-size=1280,900",
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
-        "--disable-ipc-flooding-protection",
-    ]
-    if use_headless:
-        args.append("--headless=new")
-    elif use_bg:
-        args.append("--start-minimized")
-    if open_url is None:
-        try:
-            open_url = load_selectors().get("new_chat_url", "https://chatgpt.com/")
-        except Exception:
-            open_url = "https://chatgpt.com/"
-    if open_url:
-        args.append(open_url)
-
-    kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    if sys.platform.startswith("win"):
-        kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-        if not use_headless and use_bg:
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
-            kw["startupinfo"] = si
-    else:
-        kw["start_new_session"] = True
-    subprocess.Popen(args, **kw)
-
-    deadline = time.time() + 20
-    while time.time() < deadline:
+    async with _get_launch_sem():
+        active_port = _read_devtools_port(profile)
+        if active_port and await _cdp_alive(active_port):
+            return active_port
         if await _cdp_alive(port):
             return port
-        ap = _read_devtools_port(profile)
-        if ap and ap != port and await _cdp_alive(ap):
-            return ap
-        await asyncio.sleep(0.4)
+
+        exe = find_browser_executable(str(settings.get("web_browser_channel", "chrome")))
+        if not exe:
+            raise ProviderError("مرورگر Chrome یا Edge روی سیستم پیدا نشد. لطفاً Chrome نصب کنید یا setup.bat را اجرا نمایید.")
+
+        use_headless = bool(settings.get("web_headless", False)) if headless is None else headless
+        use_bg = bool(settings.get("web_background_window", True)) if background is None else background
+        args = [
+            exe,
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1280,900",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
+            "--disable-ipc-flooding-protection",
+        ]
+        if use_headless:
+            args.append("--headless=new")
+        elif use_bg:
+            args.append("--start-minimized")
+        if open_url is None:
+            try:
+                open_url = load_selectors().get("new_chat_url", "https://chatgpt.com/")
+            except Exception:
+                open_url = "https://chatgpt.com/"
+        if open_url:
+            args.append(open_url)
+
+        kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if sys.platform.startswith("win"):
+            kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            if not use_headless and use_bg:
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+                kw["startupinfo"] = si
+        else:
+            kw["start_new_session"] = True
+        subprocess.Popen(args, **kw)
+
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if await _cdp_alive(port):
+                return port
+            ap = _read_devtools_port(profile)
+            if ap and ap != port and await _cdp_alive(ap):
+                return ap
+            await asyncio.sleep(0.4)
     has_lock = any((profile / n).exists() for n in ("SingletonLock", "lockfile"))
     is_managed_profile = False
     try:
@@ -437,7 +459,7 @@ class WebProvider(ChatGPTProvider):
         # Disconnect Playwright cleanly without killing the user's open Chrome window.
         try:
             if self._pw:
-                await self._pw.stop()
+                await asyncio.wait_for(self._pw.stop(), timeout=5.0)
         except Exception:
             pass
         finally:
@@ -496,8 +518,19 @@ class WebProvider(ChatGPTProvider):
             await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             deadline = time.time() + 30
             box_found = False
+            tried_restore = False
             while time.time() < deadline:
-                await self._check_blockers(page)
+                try:
+                    await self._check_blockers(page)
+                except AuthError:
+                    if not tried_restore and session_state_path(self.profile).is_file():
+                        tried_restore = True
+                        if await _restore_session_state(ctx, self.profile):
+                            await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                            await page.wait_for_timeout(1200)
+                            deadline = max(deadline, time.time() + 15)
+                            continue
+                    raise
                 if await page.locator(self.sel["prompt_box"]).count():
                     box_found = True
                     break
@@ -509,19 +542,22 @@ class WebProvider(ChatGPTProvider):
                     "کادر پرامپت ChatGPT پیدا نشد. مطمئن شوید در پنجره مرورگر این پروفایل وارد اکانت ChatGPT شده‌اید."
                 )
             # Double-check user is actually signed in; if cookies were lost, try restoring from session_state.json
-            need_login = bool(await page.locator(self.sel["login_button"]).count())
             sess = await _read_page_session(page)
-            if not need_login and sess.get("status") == 200 and not sess.get("signed_in"):
-                need_login = True
-            if need_login and session_state_path(self.profile).is_file():
+            has_login_btn = bool(await page.locator(self.sel["login_button"]).count())
+            need_login = False if sess.get("signed_in") is True else (
+                has_login_btn or (sess.get("status") == 200 and not sess.get("signed_in"))
+            )
+            if need_login and not tried_restore and session_state_path(self.profile).is_file():
+                tried_restore = True
                 restored = await _restore_session_state(ctx, self.profile)
                 if restored:
                     await page.goto(url, wait_until="domcontentloaded", timeout=35000)
                     await page.wait_for_timeout(1500)
-                    need_login = bool(await page.locator(self.sel["login_button"]).count())
                     sess = await _read_page_session(page)
-                    if not need_login and sess.get("status") == 200 and not sess.get("signed_in"):
-                        need_login = True
+                    has_login_btn = bool(await page.locator(self.sel["login_button"]).count())
+                    need_login = False if sess.get("signed_in") is True else (
+                        has_login_btn or (sess.get("status") == 200 and not sess.get("signed_in"))
+                    )
             if need_login:
                 raise AuthError("این پروفایل وارد ChatGPT نشده است. از بخش اکانت‌ها وارد ChatGPT شوید.")
             if sess.get("email"):
@@ -557,7 +593,7 @@ class WebProvider(ChatGPTProvider):
         try:
             # Never close the very last tab of the window, otherwise Chrome exits.
             if not page.is_closed() and len(page.context.pages) > 1:
-                await page.close()
+                await asyncio.wait_for(page.close(), timeout=5.0)
         except Exception:
             pass
 
@@ -685,6 +721,7 @@ class WebProvider(ChatGPTProvider):
             "having trouble processing",
             "failed to upload",
             "error uploading",
+            "unable to upload",
             "unable to process upload",
             "something went wrong while uploading",
         )
@@ -692,6 +729,9 @@ class WebProvider(ChatGPTProvider):
             idx = low.find(s)
             if idx != -1:
                 return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+        if "something went wrong" in low and "try again later" in low:
+            idx = low.find("something went wrong")
+            return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
         return None
 
     def _is_generating_image_status(self, reply_text: str) -> bool:
@@ -722,9 +762,15 @@ class WebProvider(ChatGPTProvider):
                             if (last.querySelector('[role="progressbar"], .animate-spin, [data-testid*="image-gen"]')) return true;
                             for (const im of last.querySelectorAll('img')) {
                                 if (!im.complete) return true;
-                                const flt = (getComputedStyle(im).filter || '');
-                                const m = flt.match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
-                                if (m && parseFloat(m[1]) > 1) return true;
+                                let cur = im;
+                                for (let depth = 0; cur && depth < 4; depth++) {
+                                    const st = getComputedStyle(cur);
+                                    if (parseFloat(st.opacity || '1') < 0.9) return true;
+                                    const flt = (st.filter || '');
+                                    const m = flt.match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
+                                    if (m && parseFloat(m[1]) > 1) return true;
+                                    cur = cur.parentElement;
+                                }
                             }
                             return false;
                         }"""
@@ -827,11 +873,18 @@ class WebProvider(ChatGPTProvider):
                 """() => {
                     const form = document.querySelector('form');
                     if (!form) return 0;
-                    const items = form.querySelectorAll(
-                        'img[src^="blob:"], img[src^="data:"], img[alt], [data-testid*="attachment"], [data-testid*="file-tile"], button[aria-label*="Remove"], button[aria-label*="حذف"]'
-                    );
+                    const tiles = form.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-tile"]');
+                    if (tiles.length > 0) {
+                        let cnt = 0;
+                        for (const el of tiles) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width >= 10 && r.height >= 10) cnt++;
+                        }
+                        if (cnt > 0) return cnt;
+                    }
+                    const imgs = form.querySelectorAll('img[src^="blob:"], img[src^="data:"]');
                     let cnt = 0;
-                    for (const el of items) {
+                    for (const el of imgs) {
                         const r = el.getBoundingClientRect();
                         if (r.width >= 10 && r.height >= 10) cnt++;
                     }
@@ -986,6 +1039,17 @@ class WebProvider(ChatGPTProvider):
                 return
             await page.wait_for_timeout(500)
         await page.keyboard.press("Enter")
+        await page.wait_for_timeout(2000)
+        if await page.locator(self.sel["stop_button"]).count():
+            return
+        if await page.locator(user_sel).count() > before_user:
+            return
+        try:
+            if not (await box.inner_text()).strip():
+                return
+        except Exception:
+            return
+        raise ProviderError("ارسال پرامپت در ChatGPT تأیید نشد.")
 
     async def _wait_done(self, page, timeout: float):
         """Wait until the assistant finishes streaming and text length stabilizes."""
@@ -1042,22 +1106,34 @@ class WebProvider(ChatGPTProvider):
                         const imgs = Array.from(document.querySelectorAll('img'));
                         let last = null;
                         for (const img of imgs) {
-                            if (img.closest('[data-message-author-role="user"], [data-user-message-bubble="true"], [data-content-search-unit-key$=":user"]')) continue;
+                            if (img.closest('[data-message-author-role="user"], [data-user-message-bubble="true"], [data-content-search-unit-key$=":user"], form, nav, aside, header')) continue;
                             const curSrc = img.currentSrc || img.src || '';
                             if (!curSrc || excluded.has(curSrc) || (img.src && excluded.has(img.src))) continue;
+                            const owner = img.closest(asstSel);
                             if (oldAsst.size > 0) {
-                                const owner = img.closest(asstSel);
-                                if (owner && oldAsst.has(owner)) continue;
+                                if (!owner || oldAsst.has(owner)) continue;
                             }
                             if (!img.complete || img.naturalWidth < 256 || img.naturalHeight < 256) continue;
                             const rect = img.getBoundingClientRect();
-                            const st = getComputedStyle(img);
-                            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.9) continue;
+                            let obscured = false;
+                            let cur = img;
+                            for (let depth = 0; cur && depth < 4; depth++) {
+                                const st = getComputedStyle(cur);
+                                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.9) {
+                                    obscured = true;
+                                    break;
+                                }
+                                const blurMatch = (st.filter || '').match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
+                                if (blurMatch && parseFloat(blurMatch[1]) > 1) {
+                                    obscured = true;
+                                    break;
+                                }
+                                cur = cur.parentElement;
+                            }
+                            if (obscured) continue;
                             const smallBoxOk = img.naturalWidth >= 384 && img.naturalHeight >= 256;
                             if ((rect.width < 100 || rect.height < 100) && !smallBoxOk) continue;
-                            const blurMatch = (st.filter || '').match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
-                            if (blurMatch && parseFloat(blurMatch[1]) > 1) continue;
-                            const inAsst = !!img.closest(asstSel);
+                            const inAsst = !!owner;
                             const altOk = /generated|image|تصویر|dalle/i.test(img.alt || '');
                             const srcOk = /oaiusercontent|files\\.oaiusercontent|estuary\\/content|backend-api\\/estuary|chatgpt\\.com\\/backend-api|^blob:/i.test(curSrc);
                             if (inAsst || altOk || srcOk) {
@@ -1099,13 +1175,15 @@ class WebProvider(ChatGPTProvider):
                     await self._save_debug_screenshot(page, "empty_reply")
                     raise ProviderError("پاسخی از ChatGPT دریافت نشد")
                 return reply
+            except asyncio.CancelledError:
+                raise
             except (AuthError, BotCheckError, RateLimitError, ProviderError):
                 raise
             except Exception as e:
                 if self._is_disconnect_err(e):
                     await self.close()
                     raise ProviderError("اتصال با پنجره کروم قطع شد؛ اتصال مجدد برقرار می‌شود.") from e
-                raise
+                raise ProviderError(f"خطای مرورگر ChatGPT: {str(e)[:280]}") from e
             finally:
                 await self._safe_close_page(page)
 
@@ -1348,6 +1426,7 @@ class WebProvider(ChatGPTProvider):
         except Exception:
             before_paste_len = 0
         pasted = False
+        paste_delta = 0
         try:
             await box.evaluate(
                 """(el, val) => {
@@ -1360,10 +1439,11 @@ class WebProvider(ChatGPTProvider):
             )
             await page.wait_for_timeout(300)
             cur = (await box.inner_text()).strip()
-            pasted = (len(cur) - before_paste_len) >= max(1, int(len(norm_text.strip()) * 0.4))
+            paste_delta = len(cur) - before_paste_len
+            pasted = paste_delta >= max(1, int(len(norm_text.strip()) * 0.4))
         except Exception:
             pasted = False
-        if not pasted:
+        if not pasted and paste_delta <= 10:
             lines = norm_text.split("\n")
             for idx, line in enumerate(lines):
                 if line:
@@ -1398,6 +1478,12 @@ class WebProvider(ChatGPTProvider):
                 return
             await page.wait_for_timeout(500)
         await page.keyboard.press("Enter")
+        await page.wait_for_timeout(2000)
+        if await page.locator(self.sel["stop_button"]).count():
+            return
+        if await page.locator(user_sel).count() > before_user:
+            return
+        raise ProviderError("ارسال پرامپت در ChatGPT تأیید نشد.")
 
     async def generate_image(self, prompt: str, ref_paths: list[str], out_path: Path) -> Path:
         from .. import db as _db, skill_loader
@@ -1551,6 +1637,30 @@ class WebProvider(ChatGPTProvider):
                     )
                     needed.extend(zip(staged_extras, extra_names))
 
+            pending_sync_info: dict | None = None
+            pre_srcs: set[str] = set()
+            pre_asst_count = 0
+            try:
+                snap = await asyncio.wait_for(
+                    page.evaluate(
+                        """() => {
+                            const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]';
+                            const srcs = [];
+                            for (const im of document.querySelectorAll('img')) {
+                                const s = im.currentSrc || im.src || '';
+                                if (s) srcs.push(s);
+                            }
+                            return { srcs, asst: document.querySelectorAll(asstSel).length };
+                        }"""
+                    ),
+                    timeout=5.0,
+                )
+                if isinstance(snap, dict):
+                    pre_srcs = {str(s) for s in (snap.get("srcs") or []) if s}
+                    pre_asst_count = int(snap.get("asst") or 0)
+            except Exception:
+                pass
+
             if use_mentions and needed:
                 sync_row = _db.one(
                     "SELECT refs_hash, ref_filenames, uploaded_extra_refs "
@@ -1627,40 +1737,23 @@ class WebProvider(ChatGPTProvider):
                 else:
                     await self._send(page, full_prompt, all_uploads or None)
 
-                # Record uploaded base filenames + extra ref hashes so future chats reuse via @ with 0 uploads
-                # (never record one-off edit_source_path files).
+                # Defer persisting chatgpt_project_sync until AFTER image succeeds
                 now_ts = _db.now()
-                merged_base_names = sorted(known_base_names | set(base_names)) if base_names else sorted(known_base_names)
+                merged_base_names = sorted(set(base_names)) if base_names else sorted(known_base_names)
                 for en in extra_names:
                     known_extra_map[en] = now_ts
-                # Cap stored extra refs map so JSON stays compact over long projects
                 if len(known_extra_map) > 200:
                     for old_k in sorted(known_extra_map, key=lambda k: known_extra_map[k])[:-200]:
                         known_extra_map.pop(old_k, None)
-                try:
-                    _db.ex(
-                        "INSERT INTO chatgpt_project_sync("
-                        "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error, uploaded_extra_refs"
-                        ") VALUES(?,?,'',?,?,?,1,?,NULL,?) "
-                        "ON CONFLICT(account_id, project_id) DO UPDATE SET "
-                        "chatgpt_project_url='', "
-                        "chatgpt_project_name=excluded.chatgpt_project_name, "
-                        "refs_hash=CASE WHEN excluded.refs_hash!='' THEN excluded.refs_hash ELSE chatgpt_project_sync.refs_hash END, "
-                        "ref_filenames=excluded.ref_filenames, "
-                        "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL, "
-                        "uploaded_extra_refs=excluded.uploaded_extra_refs",
-                        (
-                            aid,
-                            pid,
-                            project_name or english_slug or f"Project {pid}",
-                            base_hash,
-                            json.dumps(merged_base_names, ensure_ascii=False),
-                            now_ts,
-                            json.dumps(known_extra_map, ensure_ascii=False),
-                        ),
-                    )
-                except Exception:
-                    pass
+                pending_sync_info = {
+                    "aid": aid,
+                    "pid": pid,
+                    "proj_name": project_name or english_slug or f"Project {pid}",
+                    "base_hash": base_hash,
+                    "merged_base_names": merged_base_names,
+                    "now_ts": now_ts,
+                    "known_extra_map": known_extra_map,
+                }
 
                 if mentioned_names and not missing_paths:
                     self._log_project_note(
@@ -1686,7 +1779,11 @@ class WebProvider(ChatGPTProvider):
             retries_clicked = 0
             while time.time() < deadline:
                 await self._check_blockers(page)
-                found = await self._find_generated_image(page)
+                found = await self._find_generated_image(
+                    page,
+                    exclude_srcs=pre_srcs or None,
+                    min_asst_count=pre_asst_count,
+                )
                 streaming = await page.locator(self.sel["stop_button"]).count()
                 if found and found.get("src"):
                     finished_no_img_since = None
@@ -1701,13 +1798,39 @@ class WebProvider(ChatGPTProvider):
                             except Exception:
                                 pass
                             raw = await self._fetch(page, src)
-                            return finalize_image(
+                            result_path = finalize_image(
                                 raw,
                                 out_path,
                                 crop_16_9=bool(self.settings.get("crop_16_9", True)),
                                 target_width=int(tw) if tw else None,
                                 target_height=int(th) if th else None,
                             )
+                            if pending_sync_info:
+                                try:
+                                    _db.ex(
+                                        "INSERT INTO chatgpt_project_sync("
+                                        "account_id, project_id, chatgpt_project_url, chatgpt_project_name, refs_hash, ref_filenames, supported, last_synced_at, last_error, uploaded_extra_refs"
+                                        ") VALUES(?,?,'',?,?,?,1,?,NULL,?) "
+                                        "ON CONFLICT(account_id, project_id) DO UPDATE SET "
+                                        "chatgpt_project_url='', "
+                                        "chatgpt_project_name=excluded.chatgpt_project_name, "
+                                        "refs_hash=CASE WHEN excluded.refs_hash!='' THEN excluded.refs_hash ELSE chatgpt_project_sync.refs_hash END, "
+                                        "ref_filenames=excluded.ref_filenames, "
+                                        "supported=1, last_synced_at=excluded.last_synced_at, last_error=NULL, "
+                                        "uploaded_extra_refs=excluded.uploaded_extra_refs",
+                                        (
+                                            pending_sync_info["aid"],
+                                            pending_sync_info["pid"],
+                                            pending_sync_info["proj_name"],
+                                            pending_sync_info["base_hash"],
+                                            json.dumps(pending_sync_info["merged_base_names"], ensure_ascii=False),
+                                            pending_sync_info["now_ts"],
+                                            json.dumps(pending_sync_info["known_extra_map"], ensure_ascii=False),
+                                        ),
+                                    )
+                                except Exception:
+                                    pass
+                            return result_path
                     else:
                         last_src, stable_since = src, time.time()
                 else:
@@ -1762,24 +1885,41 @@ class WebProvider(ChatGPTProvider):
                 await page.wait_for_timeout(1000)
             dbg = await self._save_debug_screenshot(page, "image_timeout")
             raise ProviderError("تصویر در زمان مقرر ساخته نشد" + (f" (اسکرین‌شات: {dbg})" if dbg else ""))
+        except asyncio.CancelledError:
+            raise
         except (AuthError, BotCheckError, RateLimitError, PolicyRefusalError, ProviderError):
             raise
         except Exception as e:
             if self._is_disconnect_err(e):
                 await self.close()
                 raise ProviderError("اتصال با پنجره کروم قطع شد؛ اتصال مجدد برقرار می‌شود.") from e
-            raise
+            raise ProviderError(f"خطای مرورگر ChatGPT: {str(e)[:280]}") from e
         finally:
             await self._safe_close_page(page)
 
     async def _fetch(self, page, src: str) -> bytes:
         for attempt in range(3):
-            # 1) In-page fetch with browser cookies (handles blob:, data:, and authenticated estuary/content URLs)
+            # 1) In-page fetch (use credentials only for same-origin / blob: / data: to avoid CORS failures)
             try:
                 b64 = await page.evaluate(
                     """async (u) => {
-                        const res = await fetch(u, { credentials: 'include' });
+                        let sameOrigin = true;
+                        if (!u.startsWith('blob:') && !u.startsWith('data:')) {
+                            try {
+                                sameOrigin = new URL(u, location.href).origin === location.origin;
+                            } catch (e) {
+                                sameOrigin = false;
+                            }
+                        }
+                        let res = await fetch(u, sameOrigin ? { credentials: 'include' } : {});
+                        if (!res.ok && !sameOrigin) {
+                            res = await fetch(u, { credentials: 'include' });
+                        }
                         if (!res.ok) throw new Error('HTTP ' + res.status);
+                        const ct = (res.headers.get('content-type') || '').toLowerCase();
+                        if (ct && (ct.includes('text/html') || ct.includes('application/json'))) {
+                            throw new Error('Unexpected content-type: ' + ct);
+                        }
                         const b = await res.blob();
                         return await new Promise((resolve, reject) => {
                             const fr = new FileReader();
@@ -1794,15 +1934,17 @@ class WebProvider(ChatGPTProvider):
                     return base64.b64decode(b64)
             except Exception:
                 pass
-            # 2) Playwright request context
+            # 2) Playwright request context (verify image/binary response, not HTML/JSON error page)
             if not (src.startswith("blob:") or src.startswith("data:")):
                 try:
                     r = await page.request.get(src)
                     if r.ok:
-                        return await r.body()
+                        ct = (r.headers.get("content-type") or "").lower()
+                        if not ct or ct.startswith("image/") or "octet-stream" in ct:
+                            return await r.body()
                 except Exception:
                     pass
-            # 3) Screenshot the rendered generated <img> directly via JS match (avoids invalid CSS img[currentSrc=...])
+            # 3) Screenshot the rendered generated <img> directly only when visible at >=256x256
             handle = None
             try:
                 handle = await page.evaluate_handle(
@@ -1818,7 +1960,9 @@ class WebProvider(ChatGPTProvider):
                 )
                 el = handle.as_element() if handle else None
                 if el is not None:
-                    return await el.screenshot(timeout=10000)
+                    box = await el.bounding_box()
+                    if box and box.get("width", 0) >= 256 and box.get("height", 0) >= 256:
+                        return await el.screenshot(timeout=10000)
             except Exception:
                 pass
             finally:
@@ -1862,9 +2006,22 @@ async def close_idle_browser(account: dict) -> bool:
     finally:
         if pw is not None:
             try:
-                await pw.stop()
+                await asyncio.wait_for(pw.stop(), timeout=5.0)
             except Exception:
                 pass
+
+
+def _build_win_kill_cmd(profile: Path) -> str:
+    """Build a PowerShell command that kills ONLY managed browser processes bound to `profile`
+    (with a strict path boundary so `acct_1` never matches `acct_10` or `acct_11`)."""
+    prof_str = str(profile.resolve()).replace("'", "''")
+    return (
+        f"$p = [regex]::Escape('{prof_str}') + '(?=$|[\\s\"''\\\\/])'; "
+        f"Get-CimInstance Win32_Process | "
+        f"Where-Object {{ ($_.Name -like 'chrome*' -or $_.Name -like 'msedge*' -or $_.Name -like 'headless_shell*') "
+        f"-and $_.CommandLine -and ($_.CommandLine -match $p) }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
 
 
 async def restart_browser(account: dict) -> bool:
@@ -1885,17 +2042,18 @@ async def restart_browser(account: dict) -> bool:
         is_managed = False
 
     port = _read_devtools_port(profile) or cdp_port_for(account)
+    # Give graceful Browser.close up to ~3.5s to exit and release locks before Force-Killing
+    wait_deadline = time.time() + 3.5
     still_alive = await _cdp_alive(port)
     has_lock = any((profile / n).exists() for n in ("SingletonLock", "lockfile"))
+    while closed and (still_alive or has_lock) and time.time() < wait_deadline:
+        await asyncio.sleep(0.35)
+        still_alive = await _cdp_alive(port)
+        has_lock = any((profile / n).exists() for n in ("SingletonLock", "lockfile"))
 
     if is_managed and (still_alive or has_lock or not closed):
         if sys.platform.startswith("win"):
-            prof_str = str(profile.resolve()).replace("'", "''")
-            ps_cmd = (
-                f"Get-CimInstance Win32_Process | "
-                f"Where-Object {{ $_.Name -like 'chrome*' -and $_.CommandLine -like '*{prof_str}*' }} | "
-                f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-            )
+            ps_cmd = _build_win_kill_cmd(profile)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "powershell",
@@ -2069,17 +2227,43 @@ def start_login_watcher(account: dict, on_signed_in, timeout_sec: int = 600, por
                             pw = await async_playwright().start()
                         browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{target_port}", timeout=5000)
                     signed_in, email = await _inspect_cdp_session(browser)
+                    has_bot_check = False
                     if signed_in:
+                        bot_markers = [m.lower() for m in (sel.get("bot_check_markers") or [])]
+                        bot_frames = list(sel.get("bot_check_frames") or [])
+                        for ctx in browser.contexts:
+                            for pg in ctx.pages:
+                                if pg.is_closed():
+                                    continue
+                                try:
+                                    t = (await pg.title()).lower()
+                                    if any(bm in t for bm in bot_markers):
+                                        has_bot_check = True
+                                        break
+                                    for fsel in bot_frames:
+                                        if await pg.locator(fsel).count():
+                                            has_bot_check = True
+                                            break
+                                    if has_bot_check:
+                                        break
+                                except Exception:
+                                    continue
+                            if has_bot_check:
+                                break
+                    if signed_in and not has_bot_check:
                         if browser.contexts:
                             await _save_session_state(browser.contexts[0], _resolve_profile_dir(account))
-                        on_signed_in(aid, email)
-                        # Let Chrome flush its SQLite cookies, then close the login browser cleanly
-                        await asyncio.sleep(1.2)
+                        # Close login browser FIRST and wait until it exits before kicking workers
+                        await asyncio.sleep(0.8)
                         try:
                             cdp = await browser.new_browser_cdp_session()
                             await cdp.send("Browser.close")
                         except Exception:
                             pass
+                        close_deadline = time.time() + 3.0
+                        while time.time() < close_deadline and await _cdp_alive(target_port):
+                            await asyncio.sleep(0.25)
+                        on_signed_in(aid, email)
                         return
                     try:
                         await _assist_login_page(browser, account, sel, state=assist_state)
@@ -2172,18 +2356,27 @@ async def open_chat_url(account: dict, settings: dict, url: str) -> dict:
 
 async def test_web_account(account: dict, settings: dict) -> dict:
     """Check whether the web profile is open/launchable and signed into ChatGPT."""
+    profile = _resolve_profile_dir(account)
+    existing_port = _read_devtools_port(profile) or cdp_port_for(account)
+    was_alive = await _cdp_alive(existing_port)
     prov = WebProvider(account, settings)
     try:
-        page = await prov._new_chat(temporary=False)
-        port = prov._port
-        email = prov._last_email
-        await prov._safe_close_page(page)
-        email_part = f" ({email})" if email else ""
-        return {
-            "ok": True,
-            "cdp_port": port,
-            "email": email,
-            "message": f"اتصال به پروفایل «{account['name']}»{email_part} برقرار و آماده دکوپاژ و ساخت تصویر است.",
-        }
+        async with prov._lock():
+            page = await prov._new_chat(temporary=False)
+            port = prov._port
+            email = prov._last_email
+            await prov._safe_close_page(page)
+            email_part = f" ({email})" if email else ""
+            return {
+                "ok": True,
+                "cdp_port": port,
+                "email": email,
+                "message": f"اتصال به پروفایل «{account['name']}»{email_part} برقرار و آماده دکوپاژ و ساخت تصویر است.",
+            }
     finally:
         await prov.close()
+        if not was_alive:
+            try:
+                await asyncio.wait_for(close_idle_browser(account), timeout=6.0)
+            except Exception:
+                pass

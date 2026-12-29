@@ -261,8 +261,7 @@ class QueueRunner:
             accts = [
                 a for a in pool.list_accounts()
                 if a["kind"] in active_providers
-                and a["enabled"]
-                and a["status"] not in ("auth_error", "bot_check")
+                and pool._available(a)
                 and (a["kind"] != "web" or a.get("logged_in"))
             ]
             n = len(accts)
@@ -331,23 +330,24 @@ class QueueRunner:
             if prefer_override is not None and (not allowed or int(prefer_override) in allowed):
                 prefer = int(prefer_override)
             only = None if settings.get("auto_switch_account", True) else prefer
+            effective_lease = True if (lease or prov_name == "web") else False
             acct = None
             if prov_name == "mock" and not pool.list_accounts("api"):
                 acct = None
             else:
-                base_exclude = self._busy if lease else set()
+                base_exclude = self._busy if effective_lease else set()
                 exclude = base_exclude | tried_failed_accounts
                 acct = pool.pick(pname, prefer, exclude=exclude, only=only, allowed=allowed)
-                if acct is None and tried_failed_accounts:
-                    acct = pool.pick(pname, prefer, exclude=base_exclude, only=only, allowed=allowed)
                 if acct is None:
+                    if tried_failed_accounts and pool.pick(pname, prefer, exclude=base_exclude, only=only, allowed=allowed) is None:
+                        raise ProviderError("همه اکانت‌های در دسترس پس از خطا بررسی شدند؛ تلاش بعدی در صف انجام می‌شود.")
                     if pool.pick(pname, prefer, only=only, allowed=allowed):   # free accounts exist but busy
                         await asyncio.sleep(1)
                         continue
                     await self._wait_for_cooldown(pname, kind, settings, only=only, allowed=allowed)
                     continue
             aid = acct["id"] if acct else None
-            if lease and aid is not None:
+            if effective_lease and aid is not None:
                 self._busy.add(aid)
             if on_account:
                 on_account(acct)
@@ -355,10 +355,10 @@ class QueueRunner:
             try:
                 prov = self._providers.get(key)
                 if prov is None:
-                    prov = pool.make_provider(prov_name, acct, settings)
+                    prov = pool.make_provider(prov_name, acct, dict(settings))
                     self._providers[key] = prov
                 else:
-                    prov.settings = settings
+                    prov.settings = dict(settings)
                 result = await op(prov)
                 if acct:
                     pool.mark_ok(aid)
@@ -432,9 +432,14 @@ class QueueRunner:
                             self._log(f"ریستارت خودکار مرورگر اکانت «{acct['name']}» پس از خطا/توقف.")
                         except Exception:
                             pass
-                if settings.get("auto_switch_account", True) and aid is not None and int(aid) not in tried_failed_accounts:
+                if (
+                    settings.get("auto_switch_account", True)
+                    and aid is not None
+                    and int(aid) not in tried_failed_accounts
+                    and len(tried_failed_accounts) < 3
+                ):
                     tried_failed_accounts.add(int(aid))
-                    alt_exclude = (self._busy if lease else set()) | tried_failed_accounts
+                    alt_exclude = (self._busy if effective_lease else set()) | tried_failed_accounts
                     alt = pool.pick(pname, exclude=alt_exclude, only=only, allowed=allowed)
                     if alt is not None:
                         self._log(f"سوییچ خودکار از اکانت «{acct['name']}» به «{alt['name']}» پس از خطای موقت.")
@@ -443,7 +448,7 @@ class QueueRunner:
             finally:
                 if prov_name == "web" and aid is not None:
                     self._worker_account_last_used[int(aid)] = time.monotonic()
-                if lease and aid is not None:
+                if effective_lease and aid is not None:
                     self._busy.discard(aid)
 
     async def _reap_idle_browsers(self) -> list[int]:

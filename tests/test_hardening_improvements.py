@@ -375,6 +375,7 @@ class HardeningImprovementsTests(unittest.TestCase):
         # _fetch retries transient failure and succeeds on 2nd attempt via JS handle screenshot fallback
         sample_png = _png_bytes(64, 64)
         fake_el = MagicMock()
+        fake_el.bounding_box = AsyncMock(return_value={"width": 512, "height": 512})
         fake_el.screenshot = AsyncMock(side_effect=[RuntimeError("transient"), sample_png])
         fake_handle = MagicMock()
         fake_handle.as_element.return_value = fake_el

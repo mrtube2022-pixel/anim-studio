@@ -1107,10 +1107,11 @@ def _public(a: dict, chrome_emails: set[str] | None = None, chrome_names: set[st
 
 
 async def _test_one_account(a: dict, s: dict) -> dict:
-    aid = a["id"]
+    aid = int(a["id"])
     if runner.is_account_busy(aid):
         return {"id": aid, "name": a["name"], "ok": True,
                 "message": f"اکانت «{a['name']}» هم‌اکنون متصل و در حال تولید تصویر است."}
+    runner._busy.add(aid)
     from .providers.base import AuthError
     try:
         if a["kind"] == "web":
@@ -1129,7 +1130,7 @@ async def _test_one_account(a: dict, s: dict) -> dict:
             finally:
                 await prov.client.close()
             res = {"ok": True, "message": f"کلید API اکانت «{a['name']}» معتبر و متصل است."}
-        pool.mark_ok(aid, email=res.get("email"))
+        pool.mark_test_ok(aid, email=res.get("email"))
         return {"id": aid, "name": a["name"], **res}
     except AuthError as e:
         msg = str(e)[:500] or e.__class__.__name__
@@ -1139,6 +1140,8 @@ async def _test_one_account(a: dict, s: dict) -> dict:
         msg = str(e)[:500] or e.__class__.__name__
         db.ex("UPDATE accounts SET last_error=? WHERE id=?", (msg, aid))
         return {"id": aid, "name": a["name"], "ok": False, "message": msg}
+    finally:
+        runner._busy.discard(aid)
 
 
 @app.get("/api/chrome_profiles")
@@ -1191,7 +1194,9 @@ async def test_all_accounts(kind: Optional[str] = None):
         accts = [a for a in pool.list_accounts() if a["enabled"]]
     if not accts:
         return {"results": [], "ok_count": 0, "total": 0}
-    sem = asyncio.Semaphore(max(3, min(8, len(accts))))
+    has_web = any(a.get("kind") == "web" for a in accts)
+    max_conc = min(3, len(accts)) if has_web else max(3, min(8, len(accts)))
+    sem = asyncio.Semaphore(max(1, max_conc))
 
     async def run_test(acct: dict) -> dict:
         async with sem:
@@ -1336,7 +1341,7 @@ async def login_account(aid: int):
 
     try:
         res = await open_login(a, db.get_settings())
-        db.ex("UPDATE accounts SET status='ok', last_error=NULL WHERE id=?", (aid,))
+        db.ex("UPDATE accounts SET last_error=NULL WHERE id=?", (aid,))
         if runner.blocked_account_id == aid:
             runner.blocked_account_id = None
             runner.blocked_account_name = None
@@ -4288,7 +4293,7 @@ async def split_narration_decoupage_route(eid: int):
         try:
             updated_plans, _ = await runner.run_with_failover(
                 lambda p: decoupage.split_plans_narration_decoupage_with_llm(p, plans),
-                lease=False,
+                lease=(eff_prov == "web"),
                 allowed=allowed,
                 provider_override=eff_prov,
             )
@@ -4326,7 +4331,7 @@ async def clean_text_route(body: TextCleanIn):
         try:
             cleaned, _ = await runner.run_with_failover(
                 lambda p: decoupage.clean_raw_text_with_llm(p, raw, mode=clean_mode),
-                lease=False,
+                lease=(eff_prov == "web"),
                 allowed=allowed,
                 provider_override=eff_prov,
             )

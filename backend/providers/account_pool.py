@@ -20,20 +20,38 @@ def list_accounts(kind: str | None = None) -> list[dict]:
 def _available(a: dict) -> bool:
     if not a["enabled"] or a["status"] in ("auth_error", "bot_check"):
         return False
+    if a.get("kind") == "web":
+        try:
+            from .web_provider import is_watching_login
+
+            if is_watching_login(a["id"]):
+                return False
+        except Exception:
+            pass
     cu = a.get("cooldown_until")
     return not cu or datetime.fromisoformat(cu) <= datetime.now()
 
 
 def account_health_score(a: dict) -> float:
-    """Compute a 0..100 health score from reliability, streak, and current status."""
+    """Compute a 0..100 health score using Laplace smoothing, streak, and active cooldown."""
     done = int(a.get("images_done") or 0)
     fails = int(a.get("fail_count") or 0)
     streak = int(a.get("success_streak") or 0)
-    total = done + fails
-    base = 100.0 if total == 0 else (done / total) * 100.0
+    # Laplace smoothing prevents brand-new accounts from dropping 100 -> 0 after one transient error
+    base = ((done + 2.0) / (done + fails + 2.0)) * 100.0
     bonus = min(8.0, streak * 1.0) if fails > 0 else 0.0
     st = str(a.get("status") or "ok")
-    penalty = 15.0 if st == "limited" else 50.0 if st in ("auth_error", "bot_check") else 0.0
+    cu = a.get("cooldown_until")
+    active_limit = False
+    if st == "limited":
+        if cu:
+            try:
+                active_limit = datetime.fromisoformat(cu) > datetime.now()
+            except Exception:
+                active_limit = False
+        else:
+            active_limit = False
+    penalty = 15.0 if active_limit else 50.0 if st in ("auth_error", "bot_check") else 0.0
     return round(max(0.0, min(100.0, base + bonus - penalty)), 1)
 
 
@@ -104,18 +122,20 @@ def parse_retry_after_sec(text: str) -> int | None:
     if not text:
         return None
     t = text.translate(_FA_DIGITS).lower()
+    # Strip filename tokens (e.g. scene_10s.png, part_1h.jpg) so they never hijack cooldown parsing
+    t_clean = re.sub(r"\b[\w.-]+\.(?:png|jpe?g|webp|gif)\b", " ", t)
     now_dt = datetime.now()
     # 1) Relative duration: e.g. "2 hours 15 minutes", "1h 30m", "45 minutes", "90 seconds", "۲ ساعت و ۱۵ دقیقه"
-    h = re.search(r"(\d+)\s*(?:hours?|hrs?|h\b|ساعت)", t)
-    m = re.search(r"(\d+)\s*(?:minutes?|mins?|m\b|دقیقه)", t)
-    s = re.search(r"(\d+)\s*(?:seconds?|secs?|s\b|ثانیه)", t)
+    h = re.search(r"(?<![a-z0-9_])(\d+)\s*(?:hours?|hrs?|h\b|ساعت)", t_clean)
+    m = re.search(r"(?<![a-z0-9_])(\d+)\s*(?:minutes?|mins?|m\b|دقیقه)", t_clean)
+    s = re.search(r"(?<![a-z0-9_])(\d+)\s*(?:seconds?|secs?|s\b|ثانیه)", t_clean)
     total = (int(h.group(1)) * 3600 if h else 0) + (int(m.group(1)) * 60 if m else 0) + (int(s.group(1)) if s else 0)
     if total > 0:
         return total
     # 2) Month + day + time: e.g. "try again dec 29, 1:49 pm", "try again dec 30, 9:06 am", "after dec 30 at 9:06 am"
     md = re.search(
         r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(?:at\s+)?)(\d{1,2}):(\d{2})(?:\s*(am|pm))?",
-        t,
+        t_clean,
     )
     if md:
         mon = _MONTHS.get(md.group(1)[:4] if md.group(1).startswith("sept") else md.group(1)[:3])
@@ -124,15 +144,16 @@ def parse_retry_after_sec(text: str) -> int | None:
         mn = int(md.group(4))
         if mon and 1 <= day <= 31 and 0 <= hr <= 23 and 0 <= mn <= 59:
             try:
-                target = datetime(now_dt.year, mon, day, hr, mn, 0)
-                if (now_dt - target).total_seconds() > 12 * 3600:
-                    target = datetime(now_dt.year + 1, mon, day, hr, mn, 0)
+                year = now_dt.year
+                if now_dt.month == 12 and mon == 1:
+                    year += 1
+                target = datetime(year, mon, day, hr, mn, 0)
                 if target > now_dt:
                     return max(60, min(7 * 86400, int((target - now_dt).total_seconds())))
             except ValueError:
                 pass
     # 3) Tomorrow at HH:MM am/pm
-    tmr = re.search(r"tomorrow(?:\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t)
+    tmr = re.search(r"tomorrow(?:\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t_clean)
     if tmr:
         hr = _to_24h(int(tmr.group(1)), tmr.group(3))
         mn = int(tmr.group(2))
@@ -140,7 +161,7 @@ def parse_retry_after_sec(text: str) -> int | None:
             target = (now_dt + timedelta(days=1)).replace(hour=hr, minute=mn, second=0, microsecond=0)
             return max(60, min(7 * 86400, int((target - now_dt).total_seconds())))
     # 4) Time only: e.g. "after 3:45 PM", "at 14:30", "try again at 1:49 pm"
-    tm = re.search(r"(?:after|at|until|try again(?:\s+at)?)\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t)
+    tm = re.search(r"(?:after|at|until|try again(?:\s+at)?)\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t_clean)
     if tm:
         hr = _to_24h(int(tm.group(1)), tm.group(3))
         mn = int(tm.group(2))
@@ -232,6 +253,21 @@ def mark_failure(acct_id: int, err: str = "") -> None:
         "UPDATE accounts SET fail_count=COALESCE(fail_count,0)+1, success_streak=0, last_error=? WHERE id=?",
         ((err or "")[:500] or None, acct_id),
     )
+
+
+def mark_test_ok(acct_id: int, email: str | None = None) -> None:
+    """Record a healthy account connectivity check without clearing active rate-limit cooldowns
+    or inflating success_streak."""
+    db.ex(
+        "UPDATE accounts SET logged_in=1, "
+        "status=CASE WHEN status IN ('auth_error','bot_check') THEN 'ok' ELSE status END, "
+        "last_error=CASE WHEN status IN ('auth_error','bot_check') THEN NULL ELSE last_error END "
+        "WHERE id=?",
+        (acct_id,),
+    )
+    clean_email = (email or "").strip()
+    if clean_email:
+        db.ex("UPDATE accounts SET email=? WHERE id=?", (clean_email, acct_id))
 
 
 def mark_ok(acct_id: int, email: str | None = None, gen_sec: float | None = None) -> None:

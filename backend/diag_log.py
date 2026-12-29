@@ -108,6 +108,15 @@ def build_diagnostic_report(include_log_tail: int = 500) -> str:
         lines.append(f"\n--- SETTINGS ERROR: {e} ---")
 
     try:
+        projects = db.q(
+            "SELECT id, name, image_provider, text_provider, allowed_accounts FROM projects ORDER BY id"
+        )
+        lines.append(f"\n--- PROJECTS ({len(projects)}) ---")
+        lines.append(json.dumps(projects, ensure_ascii=False, indent=2))
+    except Exception as e:
+        lines.append(f"\n--- PROJECTS ERROR: {e} ---")
+
+    try:
         accts = db.q(
             "SELECT id, kind, name, enabled, status, logged_in, priority, "
             "fail_count, success_streak, avg_gen_sec, images_done, session_images, "

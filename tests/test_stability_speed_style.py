@@ -566,6 +566,136 @@ class TestStabilitySpeedStyle(unittest.TestCase):
         self.assertEqual(row_d["edit_source_path"], "")
         self.assertIsNotNone(db.one("SELECT id FROM jobs WHERE image_id=? AND state='queued'", (iid_drift,)))
 
+    def test_win_kill_cmd_regex_boundary_safety(self):
+        import re
+        from backend.providers.web_provider import _build_win_kill_cmd
+
+        prof1 = self._tmp_path / "profiles" / "acct_1"
+        cmd = _build_win_kill_cmd(prof1)
+        self.assertIn("chrome*", cmd)
+        self.assertIn("msedge*", cmd)
+        self.assertIn("headless_shell*", cmd)
+        # Verify the exact regex boundary logic matches acct_1 and rejects acct_10 / acct_11
+        pat = re.compile(re.escape(str(prof1.resolve())) + r'(?=$|[\s"\'\\/])')
+        self.assertIsNotNone(pat.search(f'--user-data-dir="{prof1.resolve()}"'))
+        self.assertIsNotNone(pat.search(f"--user-data-dir={prof1.resolve()} --flag"))
+        self.assertIsNotNone(pat.search(f"--user-data-dir={prof1.resolve()}\\"))
+        self.assertIsNone(pat.search(f"--user-data-dir={self._tmp_path / 'profiles' / 'acct_10'}"))
+        self.assertIsNone(pat.search(f"--user-data-dir={self._tmp_path / 'profiles' / 'acct_11'}"))
+
+    def test_parse_retry_after_no_7day_lock_and_no_filename_hijack(self):
+        from datetime import datetime, timedelta
+        from backend.providers import account_pool as pool
+
+        now = datetime.now()
+        # Filename tokens must NOT hijack cooldown parsing
+        future_dt = now + timedelta(days=2)
+        mon_abbr = future_dt.strftime("%b").lower()
+        msg_fn = f"you've reached the limit. try again {mon_abbr} {future_dt.day}, 9:06 am processing scene_10s.png part_1h.jpg"
+        sec_fn = pool.parse_retry_after_sec(msg_fn)
+        self.assertIsNotNone(sec_fn)
+        self.assertGreater(sec_fn, 12 * 3600)
+
+        # Past date earlier today (more than 12h ago) must NOT jump to next year (no 7-day lockout)
+        msg_past = "try again dec 29, 12:49 am"
+        if now.month == 12 and now.day == 29 and now.hour >= 13:
+            self.assertIsNone(pool.parse_retry_after_sec(msg_past))
+        # Explicitly verify with a past date in the current month via same-year logic
+        past_dt = now - timedelta(days=2)
+        msg_past2 = f"try again {past_dt.strftime('%b').lower()} {past_dt.day}, 12:05 am"
+        if past_dt.year == now.year:
+            self.assertIsNone(pool.parse_retry_after_sec(msg_past2))
+
+    def test_health_score_smoothing_and_mark_test_ok_preserves_cooldown(self):
+        from datetime import datetime, timedelta
+        from backend.providers import account_pool as pool
+
+        # Brand-new account with 1 transient failure must NOT plummet to 0.0
+        a_new = db.ex(
+            "INSERT INTO accounts(kind, name, enabled, status, logged_in, priority, images_done, fail_count, success_streak) "
+            "VALUES('web','New1',1,'ok',1,0,0,1,0)"
+        )
+        row_new = db.one("SELECT * FROM accounts WHERE id=?", (a_new,))
+        self.assertGreater(pool.account_health_score(row_new), 60.0)
+
+        # Expired limited status gets no -15 penalty; active limited does
+        past_iso = (datetime.now() - timedelta(hours=2)).isoformat(timespec="seconds")
+        future_iso = (datetime.now() + timedelta(hours=2)).isoformat(timespec="seconds")
+        db.ex("UPDATE accounts SET status='limited', cooldown_until=?, session_images=7, success_streak=3 WHERE id=?", (past_iso, a_new))
+        s_exp = pool.account_health_score(db.one("SELECT * FROM accounts WHERE id=?", (a_new,)))
+        db.ex("UPDATE accounts SET status='limited', cooldown_until=? WHERE id=?", (future_iso, a_new))
+        s_act = pool.account_health_score(db.one("SELECT * FROM accounts WHERE id=?", (a_new,)))
+        self.assertAlmostEqual(s_exp - s_act, 15.0, places=1)
+
+        # mark_test_ok must NOT clear active limited/cooldown_until or inflate success_streak
+        pool.mark_test_ok(a_new, email="new1@example.com")
+        after_t = db.one("SELECT status, cooldown_until, session_images, success_streak, email, logged_in FROM accounts WHERE id=?", (a_new,))
+        self.assertEqual(after_t["status"], "limited")
+        self.assertEqual(after_t["cooldown_until"], future_iso)
+        self.assertEqual(after_t["session_images"], 7)
+        self.assertEqual(after_t["success_streak"], 3)
+        self.assertEqual(after_t["email"], "new1@example.com")
+        self.assertEqual(after_t["logged_in"], 1)
+
+        # mark_test_ok DOES recover auth_error -> ok
+        db.ex("UPDATE accounts SET status='auth_error', logged_in=0, last_error='expired' WHERE id=?", (a_new,))
+        pool.mark_test_ok(a_new)
+        after_auth = db.one("SELECT status, logged_in, last_error FROM accounts WHERE id=?", (a_new,))
+        self.assertEqual(after_auth["status"], "ok")
+        self.assertEqual(after_auth["logged_in"], 1)
+        self.assertIsNone(after_auth["last_error"])
+
+    def test_failover_switch_cap_no_repick_and_web_lease(self):
+        # Add 3 more accounts (total 5)
+        for i in range(3, 6):
+            db.ex(
+                "INSERT INTO accounts(kind, name, profile_dir, enabled, status, logged_in, priority) "
+                "VALUES('web', ?, ?, 1, 'ok', 1, ?)",
+                (f"A{i}", f"p{i}", i),
+            )
+        r = queue_mod.QueueRunner()
+        tried: list[int] = []
+        busy_during_call: list[bool] = []
+
+        def fake_make(pn, acct, settings):
+            async def _fail_op():
+                busy_during_call.append(int(acct["id"]) in r._busy)
+                tried.append(int(acct["id"]))
+                raise ProviderError("خطای موقت تست")
+
+            p = _FakeProvider(acct, settings)
+            p.generate_image = lambda *a, **kw: _fail_op()
+            return p
+
+        with (
+            patch.object(queue_mod.pool, "make_provider", side_effect=fake_make),
+            patch("backend.providers.web_provider.restart_browser", AsyncMock(return_value=True)),
+        ):
+            with self.assertRaises(ProviderError):
+                # Pass lease=False — web MUST still enforce effective_lease=True
+                asyncio.run(
+                    r.run_with_failover(
+                        lambda p: p.generate_image("t", [], self._tmp_path / "x.png"),
+                        lease=False,
+                        provider_override="web",
+                    )
+                )
+        # Initial attempt + max 3 switches = 4 unique accounts tried (no re-picking!)
+        self.assertEqual(len(tried), 4)
+        self.assertEqual(len(set(tried)), 4)
+        self.assertTrue(all(busy_during_call))
+
+    def test_transient_upload_markers_and_diag_projects(self):
+        from backend import diag_log
+
+        prov = WebProvider({"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "p_m")}, {})
+        self.assertIsNotNone(prov._match_transient_upload_error("Unable to upload file right now"))
+        self.assertIsNotNone(prov._match_transient_upload_error("Something went wrong. Please try again later."))
+        self.assertIsNone(prov._match_transient_upload_error("You've reached the limit for file attachments"))
+
+        report = diag_log.build_diagnostic_report(include_log_tail=5)
+        self.assertIn("--- PROJECTS (", report)
+
 
 if __name__ == "__main__":
     unittest.main()

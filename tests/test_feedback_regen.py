@@ -429,7 +429,7 @@ class FeedbackRegenTests(unittest.TestCase):
             web_captured["prompt"] = prompt_txt
             web_captured["files"] = [Path(f).name for f in (files or [])]
 
-        async def fake_find(_page):
+        async def fake_find(_page, **_kw):
             return {"src": "https://img/1.png"}
 
         async def fake_fetch(_page, _src):

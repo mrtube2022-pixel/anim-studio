@@ -169,7 +169,7 @@ class AnimStudioHardeningTests(unittest.TestCase):
         prov._new_chat = fake_new_chat  # type: ignore[method-assign]
         prov._send = AsyncMock(side_effect=RuntimeError("stop_after_new_chat"))  # type: ignore[method-assign]
         prov._safe_close_page = AsyncMock()  # type: ignore[method-assign]
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(Exception, "stop_after_new_chat"):
             asyncio.run(prov.generate_image("prompt", [], Path(self._tmp.name) / "x.png"))
         self.assertEqual(called_temp, [False])
 

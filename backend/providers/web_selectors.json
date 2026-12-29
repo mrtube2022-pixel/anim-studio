@@ -6,7 +6,7 @@
   "file_input": "input[type=file]",
   "file_input_image": "input[type=file][accept*='image']",
   "attach_button": "[data-testid=composer-plus-btn], button[aria-label='Add files and more'], button[aria-label*='Attach'], button[aria-label*='Add photos'], button[aria-label*='Upload']",
-  "send_button": "[data-testid=send-button], #composer-submit-button, button[aria-label='Send'], button[aria-label*='Send'], button[aria-label*='ارسال']",
+  "send_button": "form [data-testid=send-button], form #composer-submit-button, form button[aria-label='Send'], form button[aria-label*='Send'], form button[aria-label*='ارسال'], [data-testid=send-button], #composer-submit-button",
   "stop_button": "[data-testid=stop-button], button[aria-label*='Stop'], button[aria-label*='توقف']",
   "login_button": "[data-testid=login-button], button:has-text('Log in'), a[href*='/auth/login']",
   "login_email_input": "input[type='email'], input[name='email'], input[name='username'], input[id='email-input']",
@@ -20,8 +20,10 @@
     "You've hit the", "you've reached", "hit the plus plan limit", "hit the free plan limit",
     "image generation limit", "limit for creating images", "too many requests",
     "file upload limit", "upload limit", "reached your upload limit",
-    "can't upload more", "cannot upload more", "unable to upload", "too many files",
+    "can't upload more", "cannot upload more", "too many files",
     "try again later", "try again in", "try again after", "reached our limit",
+    "before generating more images", "generating more images",
+    "can't generate more images right now", "cannot generate more images right now",
     "rate limit", "wait until",
     "محدودیت تعداد", "محدودیت تولید", "محدودیت مصرف", "محدودیت استفاده", "محدودیت پیام", "محدودیت حساب", "محدودیت پلن",
     "محدودیت آپلود", "سقف آپلود", "سقف تولید", "به حد مجاز", "بعداً دوباره"
@@ -43,5 +45,5 @@
   "projects_modal_submit": "[role='dialog'] button:has-text('Create project'), [role='dialog'] button:has-text('Create'), [role='dialog'] button[type='submit']",
   "project_files_button": "button:has-text('Project files'), button:has-text('Add files'), button:has-text('Files'), [data-testid*='project-files']",
   "project_files_input": "[role='dialog'] input[type='file'], input[type='file']",
-  "mention_popover_items": "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], [data-radix-popper-content-wrapper] [role='option'], [data-radix-popper-content-wrapper] button, [data-testid*='mention'] button, [data-testid*='typeahead'] [role='option'], [cmdk-item]"
+  "mention_popover_items": "[role='listbox'] [role='option'], [role='menu'] [role='menuitem'], [data-radix-popper-content-wrapper] [role='option'], [data-testid*='mention'] button, [data-testid*='typeahead'] [role='option'], [cmdk-item]"
 }
