@@ -1856,6 +1856,9 @@ async def create_episode(body: EpisodeIn):
             (plans, warning, smart_analysis), _ = await _run_decoupage()
         except ProviderError:
             (plans, warning, smart_analysis), _ = await _run_decoupage()
+    except asyncio.CancelledError:
+        db.ex("DELETE FROM episodes WHERE id=?", (eid,))
+        raise
     except (QueuePaused, NoAccount) as e:
         db.ex("DELETE FROM episodes WHERE id=?", (eid,))
         err(str(e) or runner.message or "صف متوقف است")
@@ -2016,7 +2019,7 @@ async def redecoupage_episode(eid: int, body: RedecoupageIn):
     limit = int(s.get("max_rules_injected", 15))
     allowed = set(proj["allowed_accounts"]) if proj.get("allowed_accounts") else None
 
-    restore_status = prev_status if (free_test and prev_status != "draft") else "draft"
+    restore_status = prev_status if (free_test and prev_status not in ("draft", "decoupaging", "failed")) else "draft"
     db.ex("UPDATE episodes SET status='decoupaging', error=NULL WHERE id=?", (eid,))
     try:
         eff_text_prov = proj.get("text_provider") or s.get("provider", "web")
@@ -2038,6 +2041,9 @@ async def redecoupage_episode(eid: int, body: RedecoupageIn):
             (plans, warning, smart_analysis), _ = await _run_redo()
         except ProviderError:
             (plans, warning, smart_analysis), _ = await _run_redo()
+    except asyncio.CancelledError:
+        db.ex("UPDATE episodes SET status=? WHERE id=?", (restore_status, eid))
+        raise
     except (QueuePaused, NoAccount) as e:
         msg = str(e) or runner.message or "صف متوقف است"
         db.ex("UPDATE episodes SET status=?, error=? WHERE id=?", (restore_status, msg, eid))
@@ -2197,7 +2203,7 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
     expanded_changed = len(effective_plans) != len(plans)
     wps = float(proj.get("words_per_sec") or s.get("words_per_sec") or 2.5)
 
-    restore_status = prev_status if (free_test and prev_status != "draft") else "draft"
+    restore_status = prev_status if (free_test and prev_status not in ("draft", "decoupaging", "failed")) else "draft"
     db.ex("UPDATE episodes SET status='decoupaging', error=NULL WHERE id=?", (eid,))
     try:
         if runner.paused and (eff_text_prov == "mock" or pool.pick(pname, allowed=allowed)):
@@ -2224,6 +2230,9 @@ async def generate_prompts_endpoint(eid: int, body: Optional[GeneratePromptsIn] 
             (merged_plans, smart_analysis), _ = await _run_gen()
         except ProviderError:
             (merged_plans, smart_analysis), _ = await _run_gen()
+    except asyncio.CancelledError:
+        db.ex("UPDATE episodes SET status=? WHERE id=?", (restore_status, eid))
+        raise
     except (QueuePaused, NoAccount) as e:
         msg = str(e) or runner.message or "صف متوقف است"
         db.ex("UPDATE episodes SET status=?, error=? WHERE id=?", (restore_status, msg, eid))

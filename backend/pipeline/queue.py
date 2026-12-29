@@ -129,8 +129,9 @@ class QueueRunner:
         self.log: list[str] = []
 
     def recover_stale_jobs(self) -> int:
-        """Reset orphaned 'running' jobs/images left behind by an unclean restart."""
+        """Reset orphaned 'running' jobs/images and stuck episodes left behind by an unclean restart."""
         affected: list[tuple[int, int]] = []
+        recovered_eps = 0
         with db._lock:
             rows = db.q(
                 "SELECT DISTINCT p.id AS plan_id, p.episode_id "
@@ -146,14 +147,31 @@ class QueueRunner:
             n_jobs = db.ex("UPDATE jobs SET state='queued', run_after=NULL WHERE state='running'")
             db.ex("UPDATE images SET status='pending' WHERE status='running'")
             affected = [(int(r["plan_id"]), int(r["episode_id"])) for r in rows]
+
+            stuck_eps = db.q(
+                "SELECT e.id, e.status, "
+                "(SELECT COUNT(*) FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=e.id) AS img_count "
+                "FROM episodes e "
+                "WHERE e.status='decoupaging' "
+                "   OR (e.status IN ('running', 'failed') AND NOT EXISTS ("
+                "       SELECT 1 FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=e.id"
+                "   ))"
+            )
+            for se in stuck_eps:
+                img_count = int(se.get("img_count") or 0)
+                new_status = "draft" if img_count == 0 else "stopped"
+                db.ex("UPDATE episodes SET status=? WHERE id=?", (new_status, int(se["id"])))
+                recovered_eps += 1
         for pid, eid in affected:
             try:
                 refresh_status(pid, eid, runner_inst=self)
             except Exception:
                 pass
-        if affected or n_jobs:
-            self._log(f"بازیابی خودکار کارهای ناتمام پس از ریستارت ({len(affected)} پلان).")
-        return len(affected)
+        if affected or n_jobs or recovered_eps:
+            self._log(
+                f"بازیابی خودکار کارهای ناتمام پس از ریستارت ({len(affected)} پلان، {recovered_eps} قسمت)."
+            )
+        return len(affected) + recovered_eps
 
     def has_inflight_qa(self, episode_id: int) -> bool:
         tasks = self._inflight_qa.get(int(episode_id))

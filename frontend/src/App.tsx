@@ -997,6 +997,10 @@ export default function App() {
                                     ? " · تکمیل"
                                     : ep.status === "running"
                                     ? " · در حال اجرا"
+                                    : ep.status === "decoupaging"
+                                    ? " · در حال آماده‌سازی"
+                                    : ep.status === "failed"
+                                    ? " · خطا"
                                     : ep.status === "draft"
                                     ? " · پیش‌نویس"
                                     : ""}
@@ -1038,6 +1042,10 @@ export default function App() {
                                 ? " · تکمیل"
                                 : ep.status === "running"
                                 ? " · در حال اجرا"
+                                : ep.status === "decoupaging"
+                                ? " · در حال آماده‌سازی"
+                                : ep.status === "failed"
+                                ? " · خطا"
                                 : ep.status === "draft"
                                 ? " · پیش‌نویس"
                                 : ""}
@@ -1073,6 +1081,10 @@ export default function App() {
                         ? " · تکمیل"
                         : ep.status === "running"
                         ? " · در حال اجرا"
+                        : ep.status === "decoupaging"
+                        ? " · در حال آماده‌سازی"
+                        : ep.status === "failed"
+                        ? " · خطا"
                         : ep.status === "draft"
                         ? " · پیش‌نویس"
                         : ""}

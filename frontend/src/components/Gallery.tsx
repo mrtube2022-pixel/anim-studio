@@ -923,6 +923,7 @@ export function Gallery({
   ]);
 
   const allImages = episode.plans.flatMap((p) => p.images || []);
+  const hasNoImagesYet = episode.plans.length > 0 && allImages.length === 0;
   const doneCount = allImages.filter((i) => i.status === "done").length;
   const failedCount = allImages.filter((i) => i.status === "failed").length;
   const approvedCount = allImages.filter((i) => i.review === "approved").length;
@@ -1381,7 +1382,7 @@ export function Gallery({
           <div className="stage2-controls">
             {currentStage === 2 && (
               <>
-                {episode.status === "running" && (
+                {episode.status === "running" && !hasNoImagesYet && (
                   <>
                     <button type="button" className="sm" onClick={togglePause}>
                       {queue?.state === "paused" ? (
@@ -1400,9 +1401,16 @@ export function Gallery({
                   </>
                 )}
 
-                {(episode.status === "stopped" || (freeStageTesting && episode.status === "draft")) && (
+                {(episode.status === "stopped" ||
+                  episode.status === "failed" ||
+                  episode.status === "decoupaging" ||
+                  hasNoImagesYet ||
+                  (freeStageTesting && episode.status === "draft")) && (
                   <button type="button" className="sm primary" disabled={actionBusy} onClick={handleResumeEpisode}>
-                    <Play size={13.5} /> {episode.status === "draft" ? "شروع ساخت تصاویر" : "ادامه تولید"}
+                    <Play size={13.5} />{" "}
+                    {hasNoImagesYet || episode.status === "draft" || episode.status === "decoupaging"
+                      ? "شروع ساخت تصاویر"
+                      : "ادامه تولید"}
                   </button>
                 )}
 
@@ -1482,7 +1490,11 @@ export function Gallery({
             )}
 
             {currentStage === 2 && onChangeStage && (
-              <button type="button" className="sm primary" onClick={() => onChangeStage(3)}>
+              <button
+                type="button"
+                className={hasNoImagesYet ? "sm" : "sm primary"}
+                onClick={() => onChangeStage(3)}
+              >
                 <Film size={14} /> تایم‌لاین پریمیر ←
               </button>
             )}

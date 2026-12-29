@@ -202,11 +202,45 @@ class TestStabilitySpeedStyle(unittest.TestCase):
         )
         jid = db.ex("INSERT INTO jobs(image_id, state, created_at) VALUES(?,'running',?)", (iid, db.now()))
 
+        # Stuck 'decoupaging' episode with 0 images -> 'draft'
+        ep_dec0 = db.ex(
+            "INSERT INTO episodes(name, created_at, folder, mode, status, project_id) VALUES(?,?,?,?,?,?)",
+            ("Dec0", db.now(), str(self._tmp_path / "out" / "d0"), "decoupage", "decoupaging", self.proj_id),
+        )
+        # Stuck 'decoupaging' episode that already has images -> 'stopped'
+        ep_dec1 = db.ex(
+            "INSERT INTO episodes(name, created_at, folder, mode, status, project_id) VALUES(?,?,?,?,?,?)",
+            ("Dec1", db.now(), str(self._tmp_path / "out" / "d1"), "decoupage", "decoupaging", self.proj_id),
+        )
+        pl_d1 = db.ex("INSERT INTO plans(episode_id, number, frame_text, status) VALUES(?,1,'S','done')", (ep_dec1,))
+        db.ex("INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,1,'done',?)", (pl_d1, db.now()))
+        # 0-image 'running' and 'failed' episodes -> 'draft'
+        ep_run0 = db.ex(
+            "INSERT INTO episodes(name, created_at, folder, mode, status, project_id) VALUES(?,?,?,?,?,?)",
+            ("Run0", db.now(), str(self._tmp_path / "out" / "r0"), "decoupage", "running", self.proj_id),
+        )
+        ep_fail0 = db.ex(
+            "INSERT INTO episodes(name, created_at, folder, mode, status, project_id) VALUES(?,?,?,?,?,?)",
+            ("Fail0", db.now(), str(self._tmp_path / "out" / "f0"), "decoupage", "failed", self.proj_id),
+        )
+        # Valid 'done' episode with image -> untouched
+        ep_done = db.ex(
+            "INSERT INTO episodes(name, created_at, folder, mode, status, project_id) VALUES(?,?,?,?,?,?)",
+            ("Done1", db.now(), str(self._tmp_path / "out" / "dn"), "decoupage", "done", self.proj_id),
+        )
+        pl_dn = db.ex("INSERT INTO plans(episode_id, number, frame_text, status) VALUES(?,1,'S','done')", (ep_done,))
+        db.ex("INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,1,'done',?)", (pl_dn, db.now()))
+
         r = queue_mod.QueueRunner()
         recovered = r.recover_stale_jobs()
-        self.assertEqual(recovered, 1)
+        self.assertEqual(recovered, 5)
         self.assertEqual(db.one("SELECT state FROM jobs WHERE id=?", (jid,))["state"], "queued")
         self.assertEqual(db.one("SELECT status FROM images WHERE id=?", (iid,))["status"], "pending")
+        self.assertEqual(db.one("SELECT status FROM episodes WHERE id=?", (ep_dec0,))["status"], "draft")
+        self.assertEqual(db.one("SELECT status FROM episodes WHERE id=?", (ep_dec1,))["status"], "stopped")
+        self.assertEqual(db.one("SELECT status FROM episodes WHERE id=?", (ep_run0,))["status"], "draft")
+        self.assertEqual(db.one("SELECT status FROM episodes WHERE id=?", (ep_fail0,))["status"], "draft")
+        self.assertEqual(db.one("SELECT status FROM episodes WHERE id=?", (ep_done,))["status"], "done")
 
     def test_failover_and_browser_restart_on_provider_error(self):
         r = queue_mod.QueueRunner()
