@@ -54,7 +54,15 @@ def _f(x: str) -> float:
 
 
 def _norm(text: str) -> str:
-    return text.translate(_FA).replace("\r\n", "\n")
+    from . import persian_nlp
+
+    return persian_nlp.normalize_persian(
+        text,
+        zwnj_mode="keep",
+        strip_diacritics=False,
+        normalize_digits=True,
+        fold_alef=False,
+    )
 
 
 def _from_json_list(data) -> list[dict]:
@@ -87,13 +95,41 @@ def _from_json_list(data) -> list[dict]:
     return [p for p in plans if p["frame_text"] or p["narration"] or p["decoupage_text"] or p["prompt_en"]]
 
 
+def _normalize_json_outside_strings(raw: str) -> str:
+    """Convert unquoted Persian/Arabic digits and stray Persian commas outside JSON string literals."""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    for ch in raw:
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+            elif ch == "،":
+                out.append(",")
+            else:
+                out.append(ch.translate(_FA))
+    return "".join(out)
+
+
 def _parse_json_candidate(raw: str):
-    cleaned = raw.lstrip("\ufeff").strip()
-    cleaned = re.sub(r"[\u200b\u200d-\u200f\u202a-\u202e]", "", cleaned)
+    from . import persian_nlp
+
+    cleaned = persian_nlp.clean_invisible(raw).strip()
+    norm_outer = _normalize_json_outside_strings(cleaned)
     for attempt in (
         cleaned,
         re.sub(r",\s*([}\]])", r"\1", cleaned),
-        re.sub(r",\s*([}\]])", r"\1", cleaned.replace("“", '"').replace("”", '"')),
+        re.sub(r",\s*([}\]])", r"\1", norm_outer),
+        re.sub(r",\s*([}\]])", r"\1", norm_outer.replace("“", '"').replace("”", '"')),
     ):
         try:
             data = json.loads(attempt)
@@ -112,9 +148,18 @@ def extract_json(text: str):
     candidates: list[str] = []
     for m in re.finditer(r"```(?:json)?\s*([\[{].*?[\]}])\s*```", text, re.S):
         candidates.append(m.group(1))
-    s, e = text.find("["), text.rfind("]")
-    if s != -1 and e > s:
-        candidates.append(text[s:e + 1])
+    # Try every '[' opening position so Persian preambles containing '[...]' never break extraction
+    e_arr = text.rfind("]")
+    if e_arr != -1:
+        pos = 0
+        seen_arr = 0
+        while seen_arr < 8:
+            s = text.find("[", pos)
+            if s == -1 or s >= e_arr:
+                break
+            candidates.append(text[s:e_arr + 1])
+            pos = s + 1
+            seen_arr += 1
     os_, oe = text.find("{"), text.rfind("}")
     if os_ != -1 and oe > os_:
         candidates.append(text[os_:oe + 1])
@@ -741,7 +786,7 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
                     system += f"\n--- {hdr} ---\n" + "\n".join(parts) + "\n"
 
     if style_key == "smart":
-        hist_ctx = _collect_project_history_context(project_id, exclude_episode_id=exclude_episode_id)
+        hist_ctx = _collect_project_history_context(project_id, exclude_episode_id=exclude_episode_id, query_text=narration)
         if hist_ctx:
             system += f"\n\n{hist_ctx[:5000]}"
 
@@ -764,7 +809,7 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
     return system, user_msg
 
 
-_NUM_ITEM_RE = re.compile(r"^\s*([0-9۰-۹٠-٩]+)\s*[-–—.)]\s+(.*)$")
+_NUM_ITEM_RE = re.compile(r"^\s*(?:\(([0-9۰-۹٠-٩]+)\)|([0-9۰-۹٠-٩]+)\s*[-–—.)]|([•▪◦*]))\s*(.*)$")
 _SHOT_ITEM_RE = re.compile(
     r"^\s*(?:نمای\s+[^:：\n]{1,22}|واید\s*شات|کلوز\s*آپ|مدیوم\s*(?:کلوز\s*آپ|شات)|"
     r"اور\s*شولدر|لانگ\s*شات|اکستریم\s*کلوز\s*آپ|wide\s*shot|close[- ]?up|medium\s*shot)"
@@ -774,8 +819,8 @@ _SHOT_ITEM_RE = re.compile(
 
 
 def split_decoupage_options(text: str) -> list[str]:
-    """Split a plan's decoupage_text into selectable options (1-/2-/3- or multi-shot lines)."""
-    raw = (text or "").strip()
+    """Split a plan's decoupage_text into selectable options (1-/2-/3-, (1), bullet, or multi-shot lines)."""
+    raw = _norm(text or "").strip()
     if not raw:
         return []
     lines = [l.strip() for l in raw.replace("\r\n", "\n").split("\n") if l.strip()]
@@ -787,8 +832,8 @@ def split_decoupage_options(text: str) -> list[str]:
         items: list[str] = []
         for l in lines:
             m = _NUM_ITEM_RE.match(l)
-            if m:
-                items.append(m.group(2).strip())
+            if m and (m.group(4) or "").strip():
+                items.append(m.group(4).strip())
             elif items:
                 items[-1] = f"{items[-1]}\n{l}".strip()
             else:
@@ -843,28 +888,56 @@ def parse_selected_indices(raw: str | list | None, total: int) -> list[int]:
     return sorted(out)
 
 
+_TRANSITION_NOTE_RE = re.compile(r"(?:ترانزیشن|فلاش\s*بک|فلاش\u200cبک|transition|flashback)", re.I)
+_INLINE_PLAN_REF_RE = re.compile(r"((?:پلان|شات|plan|shot)\s*)([0-9۰-۹٠-٩]+)", re.I)
+
+
 def expand_selected_decoupages(plans: list[dict]) -> list[dict]:
-    """Expand multi-option decoupage plans into one plan per selected option."""
+    """Expand multi-option decoupage plans into one plan per selected option.
+
+    Also remaps inline `پلان N` / `شات N` cross-references after renumbering and avoids
+    blindly duplicating transition/single-beat `video_note` lines across every sub-shot.
+    """
     if not plans:
         return []
     expanded: list[dict] = []
-    for p in plans:
+    old_to_new: dict[int, list[int]] = {}
+    for orig_idx, p in enumerate(plans, 1):
+        old_num = int(p.get("number") or orig_idx)
         opts = split_decoupage_options(p.get("decoupage_text") or "")
         if len(opts) <= 1:
+            new_num = len(expanded) + 1
+            old_to_new.setdefault(old_num, []).append(new_num)
             expanded.append({**p, "selected_decoupages": ""})
             continue
         sel = parse_selected_indices(p.get("selected_decoupages"), len(opts))
         if len(sel) == 0:
+            new_num = len(expanded) + 1
+            old_to_new.setdefault(old_num, []).append(new_num)
             expanded.append({**p, "decoupage_text": "", "selected_decoupages": ""})
             continue
         k = len(sel)
         s_raw = p.get("start_sec")
         e_raw = p.get("end_sec")
         has_span = (s_raw is not None and e_raw is not None and float(e_raw) > float(s_raw))
+        raw_vnote = (p.get("video_note") or "").strip()
+        v_lines = [ln.strip() for ln in raw_vnote.replace("\r\n", "\n").splitlines() if ln.strip()]
+        is_trans = bool(raw_vnote and _TRANSITION_NOTE_RE.search(raw_vnote))
         for j, idx in enumerate(sel):
+            new_num = len(expanded) + 1
+            old_to_new.setdefault(old_num, []).append(new_num)
+            if k == 1 or not raw_vnote:
+                sub_vnote = raw_vnote
+            elif len(v_lines) == k:
+                sub_vnote = v_lines[j]
+            elif is_trans:
+                sub_vnote = raw_vnote if j == k - 1 else ""
+            else:
+                sub_vnote = raw_vnote if j == 0 else ""
             item = {
                 **p,
                 "decoupage_text": opts[idx],
+                "video_note": sub_vnote,
                 "selected_decoupages": "",
             }
             if has_span and k > 1:
@@ -875,11 +948,29 @@ def expand_selected_decoupages(plans: list[dict]) -> list[dict]:
     if len(expanded) != len(plans):
         for i, p in enumerate(expanded, 1):
             p["number"] = i
+        # Remap inline cross-plan references (e.g. "بچه پلان 8" -> "بچه پلان 16")
+        def _remap_ref(m: re.Match) -> str:
+            prefix, raw_n = m.group(1), m.group(2)
+            try:
+                old_n = int(raw_n.translate(_FA))
+            except Exception:
+                return m.group(0)
+            targets = old_to_new.get(old_n)
+            if not targets or targets[0] == old_n:
+                return m.group(0)
+            return f"{prefix}{targets[0]}"
+
+        for p in expanded:
+            dec = p.get("decoupage_text") or ""
+            if dec:
+                p["decoupage_text"] = _INLINE_PLAN_REF_RE.sub(_remap_ref, dec)
     return expanded
 
 
 def word_count(text: str) -> int:
-    return len(re.findall(r"\w+", text or ""))
+    from . import persian_nlp
+
+    return persian_nlp.count_persian_words(text or "")
 
 
 def retime(plans: list[dict], total_sec: float | None = None, wps: float = 2.5,
@@ -936,7 +1027,16 @@ def _letters(s: str) -> str:
 def coverage_warning(narration: str, plans: list[dict]) -> str | None:
     import difflib
     a = _letters(narration)
-    b = _letters("".join(p.get("narration", "") for p in plans))
+    dedup_nars: list[str] = []
+    last_key = ""
+    for p in plans:
+        n_txt = p.get("narration", "") or ""
+        k = _letters(n_txt)
+        if k and k == last_key:
+            continue
+        dedup_nars.append(n_txt)
+        last_key = k
+    b = _letters("".join(dedup_nars))
     if not a:
         return None
     if not b:
@@ -970,7 +1070,7 @@ async def auto_decoupage(provider, narration: str, limit: int, wps: float = 2.5,
     if not plans:
         repair_text = await provider.generate_text(
             "تو یک مبدل دقیق JSON هستی. خروجی فقط و فقط یک آرایه JSON معتبر از پلان‌ها باشد، بدون هیچ متن یا توضیح اضافه.",
-            f"خروجی قبلی JSON معتبر نبود؛ آن را اصلاح کن و فقط آرایه JSON معتبر با کلیدهای shot, start_sec, end_sec, narration_segment, mood, contrast, director_note, frame_1 برگردان:\n\n{text[:12000]}",
+            f"خروجی قبلی JSON معتبر نبود؛ آن را اصلاح کن و فقط آرایه JSON معتبر با کلیدهای shot, start_sec, end_sec, narration_segment, mood, contrast, director_note, frame_1, prompt_en برگردان:\n\n{text[:12000]}",
         )
         if (directing_style or "") == "smart":
             raw_list, rep_an = _extract_smart_response(repair_text)
@@ -1005,6 +1105,10 @@ PROMPT_GEN_SYSTEM = """تو کارگردان انیمیشن و متخصص تبد
 - کلیات سبک گرافیکی، نورپردازی کلی یا کلمات کیفیت (مثل 8k, masterpiece, cartoon style) را ننویس چون در پرامپت ثابت پروژه وجود دارد؛ فقط محتوای صحنه («موضوع») را بنویس.
 - اگر تضاد طنزآمیز یا کنایه بصری بین متن و تصویر مناسب‌تر است، مقدار «contrast» را true بگذار و صحنه متضاد را تصویرسازی کن و در «director_note» یک جمله خیلی کوتاه دلیلش را بنویس؛ در غیر این صورت «contrast» را false و «director_note» را خالی ("") بگذار.
 - مقدار «prompt_fa» و «prompt_en» باید کاملاً هم‌معنی و منطبق با هم باشند.
+- درک اصطلاحات و کنایه‌های فارسی: ضرب‌المثل‌ها و عبارت‌های محاوره‌ای (مثل «آدم کردن»، «له شده»، «ترکیده»، «تور کردن») را هرگز کلمه‌به‌کلمه ترجمه نکن؛ منظور تصویری و طنزآمیز آن‌ها را ترسیم کن.
+- معادل‌سازی نماهای سینمایی فارسی (`واید شات`, `مدیوم کلوزآپ`, `اورشولدر`, `لانگ شات`) به اصطلاح دقیق انگلیسی کادربندی.
+- اگر یک پلان به جزئیات پلان قبلی ارجاع می‌دهد (مثل «همان بچه پلان قبل»)، جزئیات ظاهر آن را داخل «prompt_en» همین پلان بازنویسی کن تا مستقل بماند.
+- اگر متن حاوی مفاهیم حساس تاریخی/طنز (مثل بردگی، شلاق، سیلی، سلاح) است، با زبان کاریکاتور مطبوعاتی غیرخشن تصویرسازی کن تا توسط فیلترهای ایمنی رد نشود.
 
 خروجی فقط و فقط یک آرایه JSON معتبر با این کلیدها (بدون هیچ توضیح اضافه):
 [{{"shot":1,"mood":"...","contrast":false,"director_note":"","prompt_fa":"...","prompt_en":"..."}}]"""
@@ -1024,6 +1128,9 @@ def build_prompt_gen_prompt(
     style_key = directing_style or "balanced"
     style_guidance = DIRECTING_STYLES.get(style_key, DIRECTING_STYLES["balanced"])
     system = PROMPT_GEN_SYSTEM.format(style_guidance=style_guidance)
+    skill_notes = _skill_guidance_excerpt()
+    if skill_notes:
+        system += f"\n\nدستورالعمل‌های اسکیل دکوپاژ نصب‌شده:\n{skill_notes[:1500]}"
     if style_key == "smart":
         system += (
             '\n\nقالب خروجی ویژه سبک هوشمند:\n'
@@ -1231,6 +1338,7 @@ async def generate_prompts_for_plans(
                 visual_bible=visual_bible,
                 characters=characters,
                 series_context=series_context,
+                project_id=project_id,
             )
         except Exception:
             pass
@@ -1271,18 +1379,30 @@ async def extract_episode_visual_bible(
             for ch in characters
         ]
         parts.append("کاراکترها و آبجکت‌های قسمت/مجموعه:\n" + "\n".join(c_lines))
-    p_lines = [
+    parts.append("دکوپاژ پلان‌های قسمت:\n" + "\n".join(
         f"پلان {p.get('number') or i}: "
         + (
             f"نریشن: {(p.get('narration') or '').strip()[:120]} | دکوپاژ: {(p.get('decoupage_text') or '').strip()[:140]}"
             if (p.get("narration") or "").strip() and (p.get("decoupage_text") or "").strip()
             else (p.get("decoupage_text") or p.get("narration") or p.get("frame_text") or "").strip()[:160]
         )
+        + (f" | ویدیو: {(p.get('video_note') or '').strip()[:100]}" if (p.get("video_note") or "").strip() else "")
         for i, p in enumerate(plans[:30], 1)
-    ]
-    parts.append("دکوپاژ پلان‌های قسمت:\n" + "\n".join(p_lines))
+    ))
+    sys_msg = VISUAL_BIBLE_SYSTEM
     try:
-        out = (await provider.generate_text(VISUAL_BIBLE_SYSTEM, "\n\n".join(parts))).strip()
+        from .. import skill_loader as _sl
+        from . import visual_qa as _vqa
+
+        if _vqa.is_monochrome_ref_set(_sl.get_refs(project_id)):
+            sys_msg += (
+                "\n\nقید اجباری سبک پروژه: رفرنس‌های این پروژه کاملاً سیاه‌وسفید (خطی تک‌رنگ) هستند؛ "
+                "هیچ رنگ یا پالت رنگی (مثل قرمز، آبی، طلایی یا خاکی) پیشنهاد نده و فقط بر کنتراست سیاه‌وسفید و ضخامت خطوط تأکید کن."
+            )
+    except Exception:
+        pass
+    try:
+        out = (await provider.generate_text(sys_msg, "\n\n".join(parts))).strip()
         return out[:2500]
     except Exception:
         return ""
@@ -1302,11 +1422,20 @@ async def critique_and_refine_prompts(
     visual_bible: str = "",
     characters: list[dict] | None = None,
     series_context: str = "",
+    project_id: int = 1,
 ) -> list[dict]:
-    """Second-pass critic that improves camera variety, character tags, and visual continuity."""
+    """Second-pass critic that improves camera variety, character tags, fidelity to Persian script, and visual continuity."""
     if not plans:
         return plans
     system = DIRECTOR_CRITIC_SYSTEM
+    try:
+        from .. import skill_loader as _sl
+        from . import visual_qa as _vqa
+
+        if _vqa.is_monochrome_ref_set(_sl.get_refs(project_id)):
+            system += "\n5) رفرنس‌های پروژه سیاه‌وسفید هستند؛ هیچ کلمه رنگی در prompt_en باقی نگذار."
+    except Exception:
+        pass
     if (series_context or "").strip():
         system += (
             "\n\nزمینه داستانی مجموعه (برای پیوستگی همه قسمت‌ها):\n"
@@ -1325,8 +1454,16 @@ async def critique_and_refine_prompts(
             user_parts.append(f"تگ کاراکترهای مهم: {tags}")
     lines = []
     for p in plans:
+        src_parts = []
+        if (p.get("narration") or "").strip():
+            src_parts.append(f"nar={(p.get('narration') or '').strip()[:120]}")
+        if (p.get("decoupage_text") or "").strip():
+            src_parts.append(f"dec={(p.get('decoupage_text') or '').strip()[:140]}")
+        if (p.get("video_note") or "").strip():
+            src_parts.append(f"vid={(p.get('video_note') or '').strip()[:90]}")
+        src_txt = (" | " + " | ".join(src_parts)) if src_parts else ""
         lines.append(
-            f"پلان {p['number']} | mood={p.get('mood', '')} | fa={p.get('frame_text', '')} | en={p.get('prompt_en', '')}"
+            f"پلان {p['number']}{src_txt} | mood={p.get('mood', '')} | fa={p.get('frame_text', '')} | en={p.get('prompt_en', '')}"
         )
     user_parts.append("پرامپت‌های فعلی برای بازبینی:\n" + "\n".join(lines))
 
@@ -1485,17 +1622,24 @@ def extract_docx_text(raw_bytes: bytes) -> str:
                 parts.append("\n")
         return "".join(parts).strip()
 
+    list_counter: dict[str, int] = {}
     lines: list[str] = []
     for child in body:
         if child.tag == f"{w_ns}p":
             txt = _para_text(child)
             if txt:
+                num_pr = child.find(f"{w_ns}pPr/{w_ns}numPr")
+                if num_pr is not None and not re.match(r"^\s*(?:[0-9۰-۹٠-٩]+[-–—.)]|پلان|شات)", txt):
+                    nid_el = num_pr.find(f"{w_ns}numId")
+                    nid = nid_el.get(f"{w_ns}val", "0") if nid_el is not None else "0"
+                    list_counter[nid] = list_counter.get(nid, 0) + 1
+                    txt = f"{list_counter[nid]}- {txt}"
                 lines.append(txt)
         elif child.tag == f"{w_ns}tbl":
             rows: list[list[str]] = []
             for tr in child.findall("w:tr", ns):
                 cells = [
-                    " ".join(t for t in (_para_text(p) for p in tc.findall("w:p", ns)) if t).strip()
+                    "\n".join(t for t in (_para_text(p) for p in tc.findall("w:p", ns)) if t).strip()
                     for tc in tr.findall("w:tc", ns)
                 ]
                 if any(cells):
@@ -1504,9 +1648,11 @@ def extract_docx_text(raw_bytes: bytes) -> str:
                 continue
             hdr_cols: dict[str, int] = {}
             for ci, raw_h in enumerate(rows[0]):
-                h = re.sub(r"\s+", " ", raw_h.translate(_FA).strip().lower())
+                h = re.sub(r"\s+", " ", _norm(raw_h).strip().lower())
                 if any(k in h for k in ("نریشن", "گوینده", "متن", "narration", "script")):
                     hdr_cols.setdefault("narration", ci)
+                elif any(k in h for k in ("ویدیو", "ویدئو", "حرکت", "انیمیشن", "video", "motion")):
+                    hdr_cols.setdefault("video", ci)
                 elif any(k in h for k in ("دکوپاژ", "صحنه", "توصیف", "تصویر", "نما", "decoupage", "scene", "visual")):
                     hdr_cols.setdefault("decoupage", ci)
                 elif any(k in h for k in ("شماره", "ردیف", "پلان", "شات", "plan", "shot")) or h == "#":
@@ -1521,13 +1667,20 @@ def extract_docx_text(raw_bytes: bytes) -> str:
                     seq_num = pnum + 1
                     nar_c = rcells[hdr_cols["narration"]].strip() if hdr_cols["narration"] < len(rcells) else ""
                     dec_c = rcells[hdr_cols["decoupage"]].strip() if hdr_cols["decoupage"] < len(rcells) else ""
-                    if not (nar_c or dec_c):
+                    vid_c = (
+                        rcells[hdr_cols["video"]].strip()
+                        if ("video" in hdr_cols and hdr_cols["video"] < len(rcells))
+                        else ""
+                    )
+                    if not (nar_c or dec_c or vid_c):
                         continue
                     lines.append(f"پلان {pnum}:")
                     if nar_c:
                         lines.append(f"نریشن: {nar_c}")
                     if dec_c:
                         lines.append(f"دکوپاژ: {dec_c}")
+                    if vid_c:
+                        lines.append(f"ویدیو: {vid_c}")
             else:
                 for rcells in rows:
                     non_empty = [c for c in rcells if c]
@@ -1607,7 +1760,7 @@ SPLIT_NARRATION_DECOUPAGE_SYSTEM = """تو یک دستیار تقطیع دقیق
 
 def _split_flattened_blob(text: str) -> tuple[str, str, str] | None:
     """Split flattened single-line text like 'نریشن ... تصویر ... ویدیو ...'."""
-    t = (text or "").strip()
+    t = _norm(text or "").strip()
     if not t:
         return None
     # Strip optional leading 'نریشن' / 'نریشن:' marker

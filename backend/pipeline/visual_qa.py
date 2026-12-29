@@ -411,11 +411,15 @@ def _make_thumb_b64(image_path: Path, max_side: int = 512) -> str:
 
 
 def _parse_qa_json(text: str) -> dict[str, Any] | None:
-    m = re.search(r"\{.*\}", text or "", re.S)
+    from . import persian_nlp
+
+    cleaned_all = persian_nlp.clean_invisible(text or "")
+    m = re.search(r"\{.*\}", cleaned_all, re.S)
     if not m:
         return None
+    cand = re.sub(r",\s*([}\]])", r"\1", m.group(0))
     try:
-        obj = json.loads(m.group(0))
+        obj = json.loads(cand)
         if not isinstance(obj, dict) or "score" not in obj:
             return None
         sc = float(obj["score"])
@@ -445,6 +449,10 @@ _DIRECTIVE_MARKERS = (
     "[qa fix",
     "[edit target:",
     "[ref roles:",
+    "[style lock:",
+    "[color lock:",
+    "[variant ",
+    "[continuity ref:",
 )
 
 
@@ -713,11 +721,16 @@ async def evaluate_image(
 
     rules: list[dict] = []
     if project_id is not None:
-        rules = db.q(
-            "SELECT type, text FROM rules WHERE project_id=? AND enabled=1 AND scope IN ('image', 'both') "
-            "ORDER BY weight DESC, id DESC LIMIT 10",
-            (int(project_id),),
-        )
+        try:
+            from . import memory
+
+            rules = memory.retrieve_relevant_rules(int(project_id), prompt, "image", limit=10)
+        except Exception:
+            rules = db.q(
+                "SELECT type, text FROM rules WHERE project_id=? AND enabled=1 AND scope IN ('image', 'both') "
+                "ORDER BY weight DESC, id DESC LIMIT 10",
+                (int(project_id),),
+            )
 
     res = local_technical_qa(
         Path(image_path),

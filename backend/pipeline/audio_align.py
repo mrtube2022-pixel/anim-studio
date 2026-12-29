@@ -44,14 +44,10 @@ _KEEP_RE = re.compile(r"[^\w\u0600-\u06ff]+", re.UNICODE)
 
 
 def _norm_fa(text: str) -> str:
-    """Normalize Persian/Arabic text into a compact character stream for robust matching."""
-    if not text:
-        return ""
-    s = _DIACRITICS_RE.sub("", text.translate(_CHAR_MAP).lower())
-    # Drop ZWNJ, spaces, and punctuation so "می‌شود" == "میشود" == "می شود"
-    s = s.replace("\u200c", "")
-    s = _KEEP_RE.sub("", s)
-    return s
+    """Normalize Persian/Arabic text into a compact phonetically-folded character stream."""
+    from . import persian_nlp
+
+    return persian_nlp.normalize_for_audio(text)
 
 
 def align_plans_to_words(
@@ -104,10 +100,12 @@ def align_plans_to_words(
 
     # Group consecutive plans that share the exact same non-empty narration
     # (e.g., multiple selected decoupage shots for a single narration beat).
+    # Never inject visual-only frame_text into spoken alignment when any plan has narration.
+    has_any_nar = any(bool((p.get("narration") or "").strip()) for p in plans)
     groups: list[list[int]] = []
     group_norms: list[str] = []
     for idx, p in enumerate(plans):
-        raw_txt = (p.get("narration") or p.get("frame_text") or "").strip()
+        raw_txt = (p.get("narration") or "").strip() if has_any_nar else (p.get("frame_text") or "").strip()
         np = _norm_fa(raw_txt)
         if groups and np and np == group_norms[-1]:
             groups[-1].append(idx)
@@ -441,18 +439,31 @@ def transcribe_words_offline(
             model, batched = entry, None
         _LAST_DEVICE = actual_dev
 
+        _FA_PUNCT = ".?!،؛؟«»:,)"
         if batched is not None:
             try:
                 batch_sz = 16 if actual_dev == "cuda" else 8
-                segments, info = batched.transcribe(
-                    audio_array,
-                    language="fa",
-                    word_timestamps=True,
-                    vad_filter=True,
-                    beam_size=1,
-                    condition_on_previous_text=False,
-                    batch_size=batch_sz,
-                )
+                try:
+                    segments, info = batched.transcribe(
+                        audio_array,
+                        language="fa",
+                        word_timestamps=True,
+                        vad_filter=True,
+                        beam_size=1,
+                        condition_on_previous_text=False,
+                        batch_size=batch_sz,
+                        append_punctuations=_FA_PUNCT,
+                    )
+                except TypeError:
+                    segments, info = batched.transcribe(
+                        audio_array,
+                        language="fa",
+                        word_timestamps=True,
+                        vad_filter=True,
+                        beam_size=1,
+                        condition_on_previous_text=False,
+                        batch_size=batch_sz,
+                    )
                 return _collect_words(segments, info)
             except RuntimeError as exc:
                 if _is_cuda_runtime_error(exc):
@@ -460,14 +471,25 @@ def transcribe_words_offline(
             except Exception:
                 pass
 
-        segments, info = model.transcribe(
-            audio_array,
-            language="fa",
-            word_timestamps=True,
-            vad_filter=True,
-            beam_size=1,
-            condition_on_previous_text=False,
-        )
+        try:
+            segments, info = model.transcribe(
+                audio_array,
+                language="fa",
+                word_timestamps=True,
+                vad_filter=True,
+                beam_size=1,
+                condition_on_previous_text=False,
+                append_punctuations=_FA_PUNCT,
+            )
+        except TypeError:
+            segments, info = model.transcribe(
+                audio_array,
+                language="fa",
+                word_timestamps=True,
+                vad_filter=True,
+                beam_size=1,
+                condition_on_previous_text=False,
+            )
         return _collect_words(segments, info)
 
     try:
@@ -522,9 +544,9 @@ def align_episode_audio_sync(episode_id: int, model_size: str | None = None) -> 
 
             storage.write_decoupage_txt(ep_fresh["folder"], ep_fresh, saved_plans)
             try:
-                excel_io.write_decoupage_excel(ep_fresh, saved_plans)
+                excel_io.write_episode_excel(ep_fresh["folder"], ep_fresh, saved_plans, stage="decoupage")
                 if ep_fresh.get("workflow_stage") != "decoupage":
-                    excel_io.write_prompts_excel(ep_fresh, saved_plans)
+                    excel_io.write_episode_excel(ep_fresh["folder"], ep_fresh, saved_plans, stage="prompts")
             except Exception:
                 pass
         return {"ok": True, "episode_id": episode_id, "plans_aligned": len(aligned), "words_count": len(words)}

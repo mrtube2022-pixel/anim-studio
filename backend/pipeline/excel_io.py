@@ -286,9 +286,15 @@ def _parse_plan_num(val, default_num: int) -> int:
 
 
 def _match_header_cols(row_vals: list[str]) -> dict[str, int] | None:
+    from . import persian_nlp
+
     cols: dict[str, int] = {}
     for idx, raw in enumerate(row_vals):
-        h = re.sub(r"\s+", " ", _strip_bidi(str(raw or "")).translate(_FA_DIGITS).strip().lower())
+        h = re.sub(
+            r"\s+",
+            " ",
+            persian_nlp.normalize_persian(str(raw or ""), zwnj_mode="keep", strip_diacritics=True, normalize_digits=True).strip().lower(),
+        )
         if not h or "|" in h or "•" in h or "ara agent" in h or "پروژه:" in h or "تعداد پلان:" in h or len(h) > 45:
             continue
         if any(k in h for k in ("انگلیسی", "english", "prompt_en", "prompt en")):

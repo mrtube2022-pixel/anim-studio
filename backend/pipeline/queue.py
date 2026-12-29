@@ -36,19 +36,38 @@ _FA_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670\u06d6-\u06ed]")
 
 
 def _normalize_match_text(text: str) -> str:
+    from . import persian_nlp
+
     if not text:
         return ""
-    cleaned = _FA_DIACRITICS_RE.sub("", str(text).translate(_FA_NORM_MAP).lower())
+    cleaned = persian_nlp.normalize_persian(
+        str(text),
+        zwnj_mode="space",
+        strip_diacritics=True,
+        normalize_digits=True,
+        fold_alef=True,
+    ).lower()
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+_FA_SUFFIX_OPT = r"(?:هایی|های|ها|ان|ین|ات|اش|ام|مان|تان|شان|مون|تون|شون|ش|ا)?"
 
 
 def _token_matches_text(token: str, normalized_haystack: str) -> bool:
     norm_tok = _normalize_match_text(token)
     if not norm_tok or not normalized_haystack:
         return False
-    # Python 3 Unicode \w covers all ASCII/Persian/Arabic letters, digits, and '_'
-    # while properly treating Persian punctuation (، ؛ ؟) and @/# as word boundaries.
-    return bool(re.search(rf"(?<!\w){re.escape(norm_tok)}(?!\w)", normalized_haystack))
+    parts = [re.escape(p) for p in norm_tok.split(" ") if p]
+    if not parts:
+        return False
+    # Allow fused/spaced/ZWNJ variants for multi-word tokens (e.g. "عمو سام" <-> "عموسام")
+    core = r"[\s\u200c]*".join(parts)
+    is_persian = any("\u0600" <= ch <= "\u06ff" for ch in norm_tok)
+    compact_len = len(norm_tok.replace(" ", ""))
+    # Bounded Persian plural/clitic suffixes only on tokens >= 4 chars so 3-char names (e.g. علی)
+    # never falsely match words like علیم or تعلیم.
+    suffix = _FA_SUFFIX_OPT if (is_persian and compact_len >= 4) else ""
+    return bool(re.search(rf"(?<!\w){core}{suffix}(?!\w)", normalized_haystack))
 
 
 class QueuePaused(Exception):
@@ -64,40 +83,46 @@ def _pool_name(prov_name: str) -> str:
     return "api" if prov_name == "mock" else prov_name
 
 
+def _plan_match_text(pl: dict) -> str:
+    """Visual-first text for character matching: use narration only when all visual fields are empty."""
+    vis = " ".join(
+        s for s in (
+            str(pl.get("decoupage_text") or "").strip(),
+            str(pl.get("frame_text") or "").strip(),
+            str(pl.get("prompt_en") or "").strip(),
+        )
+        if s
+    )
+    return vis if vis else str(pl.get("narration") or "").strip()
+
+
 def select_plan_characters(ep_chars: list[dict], plan: dict, all_plans: list[dict]) -> list[dict]:
     """Return episode characters that belong to `plan`.
 
-    Uses Persian character normalization (ي/ی, ك/ک, آ/ا, ZWNJ->space, diacritic strip)
-    and Unicode word-boundary matching so short tags never falsely match inside unrelated words.
-    If a character's tag/english_tag/name is mentioned in at least one plan of the episode,
-    attach it ONLY to the plans that mention it (preventing bleed).
+    Uses canonical Persian normalization, fused/spaced matching ('عمو سام' <-> 'عموسام'),
+    bounded Persian plural/clitic suffixes (on stems >= 4 chars), optional `aliases`,
+    and visual-first matching (falling back to narration only when visual fields are empty).
     Only characters never mentioned anywhere in the episode fall back to all plans.
     """
     valid = [ch for ch in ep_chars if (ch.get("path") or "").strip() and Path(ch["path"]).is_file()]
     if not valid:
         return []
-    plan_haystack = _normalize_match_text(" ".join([
-        str(plan.get("narration") or ""),
-        str(plan.get("decoupage_text") or ""),
-        str(plan.get("frame_text") or ""),
-        str(plan.get("prompt_en") or ""),
-    ]))
-    all_haystack = _normalize_match_text(" ".join(
-        " ".join([
-            str(pl.get("narration") or ""),
-            str(pl.get("decoupage_text") or ""),
-            str(pl.get("frame_text") or ""),
-            str(pl.get("prompt_en") or ""),
-        ])
-        for pl in (all_plans or [plan])
-    ))
+    plan_haystack = _normalize_match_text(_plan_match_text(plan))
+    all_haystack = _normalize_match_text(" ".join(_plan_match_text(pl) for pl in (all_plans or [plan])))
     chosen: list[dict] = []
     for ch in valid:
+        raw_aliases = ch.get("aliases") or ""
+        alias_list: list[str] = []
+        if isinstance(raw_aliases, str) and raw_aliases.strip():
+            alias_list = [a.strip().lstrip("@#") for a in re.split(r"[,،;؛|\n]+", raw_aliases) if a.strip()]
+        elif isinstance(raw_aliases, list):
+            alias_list = [str(a).strip().lstrip("@#") for a in raw_aliases if str(a).strip()]
         tokens = [
             tok for tok in (
                 (ch.get("tag") or "").strip().lstrip("@#"),
                 (ch.get("english_tag") or "").strip().lstrip("@#"),
                 (ch.get("name") or "").strip(),
+                *alias_list,
             )
             if tok
         ]
@@ -1053,13 +1078,20 @@ def enqueue_episode(episode_id: int, images_per_plan: int):
 
 
 _CONTINUITY_CUE_RE = re.compile(
-    r"(?:راکورد|رکورد|تداوم|پلان\s*قبل|شات\s*قبل|صحنه\s*قبل|تصویر\s*قبل|"
+    r"(?:راکورد|رکورد|تداوم|پلان\s*قبل|شات\s*قبل|صحنه\s*قبل|تصویر\s*قبل|فریم\s*قبلی|ادامه\s*صحنه|"
+    r"شبیه\s*قبلی|مثل\s*قبلی|همون\s*لباس|همون\s*لوکیشن|"
     r"مثل\s*قبل|مثل\s*پلان|همسان\s*با\s*پلان|مطابق\s*پلان|"
     r"continuity|raccord|previous\s+(?:shot|plan|frame|scene)|match\s+(?:plan|shot|previous))",
     re.IGNORECASE,
 )
 _CONTINUITY_PLAN_NUM_RE = re.compile(
     r"(?:پلان|شات|plan|shot|#)\s*([0-9۰-۹٠-٩]+)",
+    re.IGNORECASE,
+)
+_CONTINUITY_ORDINAL_RE = re.compile(
+    r"(?:پلان|شات)\s*(اولین|نخستین|دومین|سومین|چهارمین|پنجمین|ششمین|هفتمین|هشتمین|نهمین|دهمین|"
+    r"یازدهم|دوازدهم|سیزدهم|چهاردهم|پانزدهم|شانزدهم|هفدهم|هجدهم|نوزدهم|بیستم|"
+    r"اول|یکم|نخست|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)",
     re.IGNORECASE,
 )
 _PERSIAN_DIGITS_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -1097,23 +1129,30 @@ def _resolve_continuity_ref_path(
     if not clean:
         return ""
 
-    # Check if user referenced a specific plan number (e.g. "پلان 3", "شبیه پلان ۱", "plan 3")
+    # Check if user referenced a specific plan number (digits or Persian ordinals like "پلان اول", "پلان سوم")
+    target_num: int | None = None
     m_num = _CONTINUITY_PLAN_NUM_RE.search(clean)
     if m_num:
         try:
             target_num = int(m_num.group(1).translate(_PERSIAN_DIGITS_MAP))
-            if target_num != int(current_plan_number):
-                row = db.one(
-                    "SELECT i.path FROM images i JOIN plans p ON p.id=i.plan_id "
-                    "WHERE p.episode_id=? AND p.number=? AND i.id!=? AND i.status='done' "
-                    "ORDER BY CASE WHEN i.review='approved' THEN 0 ELSE 1 END, i.idx ASC, i.id DESC LIMIT 1",
-                    (int(episode_id), target_num, int(current_image_id)),
-                )
-                p_str = str((row or {}).get("path") or "").strip()
-                if p_str and Path(p_str).is_file():
-                    return p_str
         except Exception:
-            pass
+            target_num = None
+    if target_num is None:
+        m_ord = _CONTINUITY_ORDINAL_RE.search(clean)
+        if m_ord:
+            from . import persian_nlp
+
+            target_num = persian_nlp.PERSIAN_ORDINALS.get(m_ord.group(1))
+    if target_num is not None and target_num != int(current_plan_number):
+        row = db.one(
+            "SELECT i.path FROM images i JOIN plans p ON p.id=i.plan_id "
+            "WHERE p.episode_id=? AND p.number=? AND i.id!=? AND i.status='done' "
+            "ORDER BY CASE WHEN i.review='approved' THEN 0 ELSE 1 END, i.idx ASC, i.id DESC LIMIT 1",
+            (int(episode_id), target_num, int(current_image_id)),
+        )
+        p_str = str((row or {}).get("path") or "").strip()
+        if p_str and Path(p_str).is_file():
+            return p_str
 
     if not _CONTINUITY_CUE_RE.search(clean):
         return ""

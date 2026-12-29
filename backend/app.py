@@ -787,7 +787,22 @@ async def upload_font(file: UploadFile = File(...)):
 
 # ---- rich episode samples --------------------------------------------------
 def _decode_uploaded_text(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-16", "cp1256"):
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    # Only attempt BOM-less UTF-16 when a high share of null bytes indicates UTF-16 encoding
+    null_ratio = raw.count(0) / max(1, len(raw))
+    if null_ratio >= 0.2 and len(raw) % 2 == 0:
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+    for enc in ("utf-8-sig", "cp1256"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -796,8 +811,10 @@ def _decode_uploaded_text(raw: bytes) -> str:
 
 
 def _extract_plan_num(filename: str) -> int | None:
-    stem = Path(filename or "").stem
-    m = re.search(r"(?:plan|shot|پلان)[_\-\s]*(\d+)", stem, re.I) or re.match(r"^(\d+)(?:[_\-\s.]|$)", stem)
+    from .pipeline import persian_nlp
+
+    stem = persian_nlp.normalize_persian(Path(filename or "").stem, zwnj_mode="space", normalize_digits=True)
+    m = re.search(r"(?:plan|shot|پلان|شات|نما)[_\-\s]*(\d+)", stem, re.I) or re.match(r"^(\d+)(?:[_\-\s.]|$)", stem)
     if m:
         val = int(m.group(1))
         return val if 1 <= val <= 999 else None
@@ -3912,15 +3929,22 @@ async def open_image_chat(iid: int):
 
 
 @app.post("/api/images/{iid}/regenerate")
-def regenerate(iid: int, body: Optional[RegenerateIn] = None):
+async def regenerate(iid: int, body: Optional[RegenerateIn] = None):
     edit_curr = bool(body.edit_current_image) if body else False
     cont_img_id = body.continuity_image_id if body else None
     cont_plan_id = body.continuity_plan_id if body else None
     if body and (body.user_feedback or "").strip():
         fb = (body.user_feedback or "").strip()
+        row = db.one(
+            "SELECT e.project_id FROM images i JOIN plans p ON p.id=i.plan_id "
+            "JOIN episodes e ON e.id=p.episode_id WHERE i.id=?",
+            (iid,),
+        )
+        pid = int(row["project_id"]) if row else 1
+        fix_hint_used = await _build_user_revision_hint(iid, fb, pid)
         cont_ref = enqueue_regenerate(
             iid,
-            fix_hint=fb,
+            fix_hint=fix_hint_used,
             hint_source="user",
             priority=10,
             edit_current_image=edit_curr,

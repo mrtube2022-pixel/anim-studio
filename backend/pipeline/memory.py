@@ -11,23 +11,19 @@ import re
 from collections import Counter
 
 from .. import db
+from . import persian_nlp
 
-_CHAR_MAP = str.maketrans({
-    "ي": "ی",
-    "ى": "ی",
-    "ك": "ک",
-    "ة": "ه",
-    "ۀ": "ه",
-    "أ": "ا",
-    "إ": "ا",
-    "آ": "ا",
-    "ؤ": "و",
-    "ئ": "ی",
-    "\u200c": " ",  # ZWNJ -> space for token matching
-})
+_TOKEN_SPLIT_RE = re.compile(r"[^\w\u0600-\u06ff\u200c]+", re.UNICODE)
+_PERSIAN_SUFFIX_RE = re.compile(
+    r"(?:هایی|های|ترین|ها|ان|ات|تر|اش|ام|مان|تان|شان|مون|تون|شون)$"
+)
 
-_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670\u06d6-\u06ed]")
-_TOKEN_SPLIT_RE = re.compile(r"[^\w\u0600-\u06ff]+", re.UNICODE)
+_GLOSSARY_TERM_TO_GROUPS: dict[str, list[str]] = {}
+for _g_key, _g_terms in persian_nlp.BILINGUAL_CINEMA_GLOSSARY.items():
+    for _gt in _g_terms:
+        _norm_gt = persian_nlp.normalize_persian(_gt, zwnj_mode="strip", fold_alef=True).replace(" ", "").lower()
+        if _norm_gt:
+            _GLOSSARY_TERM_TO_GROUPS.setdefault(_norm_gt, []).append(f"g:{_g_key}")
 
 _STOPWORDS = frozenset({
     # Persian
@@ -41,12 +37,68 @@ _STOPWORDS = frozenset({
 })
 
 
+def _light_stem_persian(tok: str) -> str:
+    if tok.isascii() or len(tok) < 5:
+        return tok
+    stemmed = _PERSIAN_SUFFIX_RE.sub("", tok)
+    return stemmed if len(stemmed) >= 3 else tok
+
+
 def normalize_tokens(text: str) -> list[str]:
     if not text:
         return []
-    clean = _DIACRITICS_RE.sub("", text.translate(_CHAR_MAP).lower())
+    # Keep ZWNJ so compounds like "پس‌زمینه" or "سیاه‌وسفید" stay intact instead of splitting into stopwords
+    clean = persian_nlp.normalize_persian(
+        text,
+        zwnj_mode="keep",
+        strip_diacritics=True,
+        normalize_digits=True,
+        fold_alef=True,
+    ).lower()
     raw = _TOKEN_SPLIT_RE.split(clean)
-    return [tok for tok in raw if len(tok) >= 2 and tok not in _STOPWORDS and not tok.isdigit()]
+    out: list[str] = []
+    seen_grams: set[str] = set()
+    content_flats: list[str] = []
+    for tok in raw:
+        if len(tok) < 2 or tok.isdigit():
+            continue
+        flat = tok.replace("\u200c", "")
+        if tok in _STOPWORDS or (flat in _STOPWORDS and "\u200c" not in tok):
+            continue
+        # Primary whole token (without ZWNJ so سرخ‌پوست == سرخپوست)
+        if flat not in _STOPWORDS and len(flat) >= 2:
+            out.append(flat)
+            content_flats.append(flat)
+        stemmed = _light_stem_persian(flat)
+        if stemmed != flat and stemmed not in _STOPWORDS:
+            out.append(stemmed)
+        # Bilingual cinema/animation glossary canonical tags
+        for g_tag in _GLOSSARY_TERM_TO_GROUPS.get(flat, ()):
+            out.append(g_tag)
+        if stemmed != flat:
+            for g_tag in _GLOSSARY_TERM_TO_GROUPS.get(stemmed, ()):
+                out.append(g_tag)
+        # Character 4-grams bridge fused/spaced forms (e.g. عموسام <-> عمو سام) and mild typos offline
+        if len(flat) >= 4:
+            for i in range(len(flat) - 3):
+                g4 = f"c4:{flat[i:i + 4]}"
+                if g4 not in seen_grams:
+                    seen_grams.add(g4)
+                    out.append(g4)
+    # Emit fused adjacent token pairs so short multi-word names ("عمو سام") match fused forms ("عموسام")
+    for idx_f in range(len(content_flats) - 1):
+        a_f, b_f = content_flats[idx_f], content_flats[idx_f + 1]
+        if a_f.isascii() != b_f.isascii():
+            continue
+        fused = a_f + b_f
+        if 4 <= len(fused) <= 18:
+            out.append(fused)
+            for i in range(len(fused) - 3):
+                g4 = f"c4:{fused[i:i + 4]}"
+                if g4 not in seen_grams:
+                    seen_grams.add(g4)
+                    out.append(g4)
+    return out
 
 
 def _idf_map(docs_tokens: list[list[str]]) -> dict[str, float]:
@@ -56,6 +108,15 @@ def _idf_map(docs_tokens: list[list[str]]) -> dict[str, float]:
         for t in set(toks):
             df[t] += 1
     return {t: math.log((n + 1.0) / (cnt + 1.0)) + 1.0 for t, cnt in df.items()}
+
+
+def _tok_weight(tok: str, idf: dict[str, float] | None) -> float:
+    base = idf.get(tok, 1.0) if idf else 1.0
+    if tok.startswith("g:"):
+        return base * 1.5
+    if tok.startswith("c4:"):
+        return base * 0.5
+    return base
 
 
 def score_similarity(query_tokens: list[str], doc_tokens: list[str], idf: dict[str, float] | None = None) -> float:
@@ -69,10 +130,10 @@ def score_similarity(query_tokens: list[str], doc_tokens: list[str], idf: dict[s
         return 0.0
     dot = 0.0
     for tok in common:
-        w = idf.get(tok, 1.0) if idf else 1.0
+        w = _tok_weight(tok, idf)
         dot += (q_cnt[tok] * w) * (d_cnt[tok] * w)
-    q_norm = math.sqrt(sum(((c * (idf.get(t, 1.0) if idf else 1.0)) ** 2) for t, c in q_cnt.items()))
-    d_norm = math.sqrt(sum(((c * (idf.get(t, 1.0) if idf else 1.0)) ** 2) for t, c in d_cnt.items()))
+    q_norm = math.sqrt(sum(((c * _tok_weight(t, idf)) ** 2) for t, c in q_cnt.items()))
+    d_norm = math.sqrt(sum(((c * _tok_weight(t, idf)) ** 2) for t, c in d_cnt.items()))
     if q_norm <= 0 or d_norm <= 0:
         return 0.0
     return float(min(1.0, dot / (q_norm * d_norm)))

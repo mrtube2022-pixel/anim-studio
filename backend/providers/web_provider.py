@@ -672,7 +672,11 @@ class WebProvider(ChatGPTProvider):
             return ""
 
     def _match_policy_refusal(self, text: str) -> str | None:
-        low = (text or "").lower()
+        from ..pipeline import persian_nlp
+
+        raw = text or ""
+        low = raw.lower()
+        norm_low = persian_nlp.normalize_persian(raw, zwnj_mode="space", strip_diacritics=True).lower()
         if not low.strip():
             return None
         markers = self.sel.get("policy_refusal_markers") or [
@@ -709,7 +713,11 @@ class WebProvider(ChatGPTProvider):
         for s in markers:
             idx = low.find(s.lower())
             if idx != -1:
-                return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+                return raw[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+            s_norm = persian_nlp.normalize_persian(s, zwnj_mode="space", strip_diacritics=True).lower()
+            n_idx = norm_low.find(s_norm)
+            if n_idx != -1:
+                return raw[max(0, n_idx - 40): n_idx + 180].replace("\n", " ").strip()
         return None
 
     def _match_transient_upload_error(self, text: str) -> str | None:
@@ -782,11 +790,19 @@ class WebProvider(ChatGPTProvider):
             return False
 
     def _match_rate_limit(self, text: str) -> str | None:
-        low = (text or "").lower()
+        from ..pipeline import persian_nlp
+
+        raw = text or ""
+        low = raw.lower()
+        norm_low = persian_nlp.normalize_persian(raw, zwnj_mode="space", strip_diacritics=True).lower()
         for s in self.sel["rate_limit_markers"]:
             idx = low.find(s.lower())
             if idx != -1:
-                return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+                return raw[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+            s_norm = persian_nlp.normalize_persian(s, zwnj_mode="space", strip_diacritics=True).lower()
+            n_idx = norm_low.find(s_norm)
+            if n_idx != -1:
+                return raw[max(0, n_idx - 40): n_idx + 180].replace("\n", " ").strip()
         return None
 
     async def _check_blockers(self, page, *, check_policy_refusal: bool = True):
