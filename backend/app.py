@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -39,6 +39,10 @@ async def lifespan(app: FastAPI):
     db.backup_db()
     LOAD_REPORT.update(skill_loader.ensure_defaults())
     runner.recover_stale_jobs()
+    if not os.environ.get("DECOUPAGE_TEST_MODE"):
+        from . import diag_log
+
+        diag_log.record_startup_snapshot()
     runner.start()
     if not os.environ.get("DECOUPAGE_TEST_MODE"):
         for row in db.q("SELECT id, audio_path FROM episodes WHERE audio_align_status='running'"):
@@ -4056,6 +4060,18 @@ def get_health():
         "debug_screenshots": dbg_count,
         "checked_at": datetime.now().isoformat(timespec="seconds"),
     }
+
+
+@app.get("/api/debug/log")
+def download_debug_log():
+    from . import diag_log
+
+    report = diag_log.build_diagnostic_report(include_log_tail=500)
+    return PlainTextResponse(
+        content=report,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="anim_studio_diag.log"'},
+    )
 
 
 @app.get("/api/debug/screenshots")

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Activity, AlertTriangle, CheckCircle2, ExternalLink, Play, RefreshCw, Trash2, X, ZoomIn } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle2, Download, ExternalLink, Play, RefreshCw, Trash2, X, ZoomIn } from "lucide-react";
 import { Account, api, DebugScreenshot, HealthInfo, QueueStatus } from "../api";
 import { GeminiIcon, OpenAIIcon } from "./ProviderIcons";
 
@@ -62,6 +62,14 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
             <strong>گزارش زنده و سلامت سیستم</strong>
           </div>
           <div className="row" style={{ gap: 6 }}>
+            <a
+              className="btn-link sm"
+              href="/api/debug/log"
+              download="anim_studio_diag.log"
+              title="دانلود گزارش کامل خطاها و لاگ سیستم (بدون کلیدهای محرمانه)"
+            >
+              <Download size={13} /> دانلود لاگ
+            </a>
             <button className="sm" disabled={busy} onClick={load}>
               <RefreshCw size={13} className={busy ? "spin" : ""} /> بروزرسانی
             </button>

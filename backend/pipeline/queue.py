@@ -197,8 +197,18 @@ class QueueRunner:
         return next(iter(self.workers.values()), None)
 
     def _log(self, m: str):
-        self.log.append(f"{datetime.now():%H:%M:%S} {m}")
+        ts_line = f"{datetime.now():%H:%M:%S} {m}"
+        self.log.append(ts_line)
         self.log = self.log[-200:]
+        try:
+            from .. import diag_log
+
+            lvl = "ERROR" if any(k in m for k in ("ناموفق", "خطا", "رد محتوایی")) else (
+                "WARN" if any(k in m for k in ("محدودیت", "CAPTCHA", "متوقف", "ریستارت خودکار", "نشت رنگ", "تشخیص رنگ")) else "INFO"
+            )
+            diag_log.append_log(m, level=lvl, source="queue")
+        except Exception:
+            pass
 
     def is_account_busy(self, account_id: int) -> bool:
         return account_id in self._busy
