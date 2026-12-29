@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -18,6 +18,7 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
   Music,
   Pause,
   Play,
@@ -30,6 +31,7 @@ import {
   ThumbsUp,
   Trash2,
   Upload,
+  UserPlus,
   Video,
   X,
   ZoomIn,
@@ -109,6 +111,9 @@ function ImageCard({
   aspectStyle,
   isPortrait,
   showImageSource,
+  showVariantBadge = true,
+  planHeader,
+  extraFooter,
   continuityOptions = [],
   onZoom,
   onRefresh,
@@ -119,13 +124,16 @@ function ImageCard({
   aspectStyle?: string;
   isPortrait?: boolean;
   showImageSource?: boolean;
+  showVariantBadge?: boolean;
+  planHeader?: ReactNode;
+  extraFooter?: ReactNode;
   continuityOptions?: { imageId: number; label: string }[];
   onZoom: (url: string, caption: string, imageId?: number) => void;
   onRefresh: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }) {
   const [comment, setComment] = useState(img.comment || "");
-  const [noteOpen, setNoteOpen] = useState(Boolean(img.comment));
+  const [noteOpen, setNoteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [openingChat, setOpeningChat] = useState(false);
   const [rejectMode, setRejectMode] = useState(false);
@@ -135,16 +143,16 @@ function ImageCard({
   const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!rejectMode && document.activeElement !== commentInputRef.current) {
+    if (!rejectMode && !noteOpen && document.activeElement !== commentInputRef.current) {
       setComment(img.comment || "");
     }
-  }, [img.comment, rejectMode]);
+  }, [img.comment, rejectMode, noteOpen]);
 
   useEffect(() => {
-    if (rejectMode) {
+    if (rejectMode || noteOpen) {
       setTimeout(() => commentInputRef.current?.focus(), 20);
     }
-  }, [rejectMode]);
+  }, [rejectMode, noteOpen]);
 
   async function submitReview(
     review: "approved" | "rejected",
@@ -194,11 +202,28 @@ function ImageCard({
     }
   }
 
+  async function saveNoteOnly() {
+    setBusy(true);
+    try {
+      await api.reviewImage(img.id, img.review, comment.trim(), {
+        save_as_rule: img.review === "approved" ? undefined : saveAsRule,
+      });
+      setNoteOpen(false);
+      onRefresh();
+      onNotify("یادداشت ذخیره شد.");
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function onDislikeClick() {
-    if (rejectMode && img.review === "rejected" && !comment.trim()) {
+    if (rejectMode) {
       setRejectMode(false);
       return;
     }
+    setNoteOpen(false);
     setRejectMode(true);
   }
 
@@ -239,10 +264,13 @@ function ImageCard({
 
   const qaScore = img.qa_score;
   const qaCls = qaScore == null ? "" : qaScore >= 7.5 ? "ok" : qaScore >= 6 ? "warn" : "bad";
+  const showQaBadge = qaScore != null && qaScore < 7.5;
   const isLocalTechQa = !img.qa_provider || img.qa_provider === "local_tech";
   const qaBadgeText =
-    qaScore == null ? "" : isLocalTechQa ? (qaScore >= 7.5 ? "فنی ✓" : "فنی !") : `QA ${qaScore}/10`;
+    qaScore == null ? "" : isLocalTechQa ? "فنی !" : `QA ${qaScore}/10`;
   const hasQaFix = img.status === "done" && Boolean(img.qa_fix_hint) && qaScore != null && qaScore < 7.5;
+  const hasNote = Boolean(comment.trim());
+  const isShot = Boolean(planHeader);
 
   const hasSourceInfo = Boolean(showImageSource && img.status === "done" && (img.account_name || img.chat_url));
   const sourceTooltip = img.chat_url
@@ -271,9 +299,9 @@ function ImageCard({
   }
 
   return (
-    <div className={`img-card ${img.review}`}>
+    <article className={`${isShot ? "shot-card" : "img-card"} ${img.review}`}>
       <div
-        className={`img-frame${isPortrait ? " portrait" : ""}`}
+        className={`${isShot ? "shot-media " : ""}img-frame${isPortrait ? " portrait" : ""}`}
         style={aspectStyle ? { aspectRatio: aspectStyle } : undefined}
         onClick={() => img.url && onZoom(img.url, `پلان ${planNum} — تصویر ${img.idx}`, img.id)}
         title={img.url ? "بزرگ‌نمایی" : undefined}
@@ -281,10 +309,16 @@ function ImageCard({
         {img.status === "done" && img.url ? (
           <>
             <img src={img.url} alt={`پلان ${planNum} تصویر ${img.idx}`} loading="lazy" />
-            <div className="img-badge-group">
-              <span className="img-badge">
-                <ZoomIn size={13} /> تصویر {img.idx}
-              </span>
+            <div className={`img-badge-group${openingChat ? " is-busy" : ""}`}>
+              {showVariantBadge ? (
+                <span className="img-badge">
+                  <ZoomIn size={12} /> تصویر {img.idx}
+                </span>
+              ) : (
+                <span className="img-badge img-zoom-hint" aria-hidden="true">
+                  <ZoomIn size={13} />
+                </span>
+              )}
               {hasSourceInfo && (
                 <button
                   type="button"
@@ -299,7 +333,7 @@ function ImageCard({
                 </button>
               )}
             </div>
-            {qaScore != null && (
+            {showQaBadge && (
               <span
                 className={`qa-badge ${qaCls}`}
                 dir={isLocalTechQa ? "rtl" : "ltr"}
@@ -340,64 +374,69 @@ function ImageCard({
         )}
       </div>
 
-      <div className="img-controls">
-        <div className="spread">
-          <div className="row" style={{ gap: 6 }}>
+      {planHeader}
+
+      <div className={`${isShot ? "shot-footer" : "img-controls"}`}>
+        <div className="spread" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 4 }}>
             <button
-              className={`sm ok-btn ${img.review === "approved" ? "active" : ""}`}
+              type="button"
+              className={`shot-review-btn ok ${img.review === "approved" ? "active" : ""}`}
               disabled={busy || img.status !== "done"}
               onClick={() => submitReview("approved")}
               title="تایید تصویر"
             >
-              <ThumbsUp size={14} /> تایید
+              <ThumbsUp size={13.5} /> تایید
             </button>
             <button
-              className={`sm bad-btn ${img.review === "rejected" || rejectMode ? "active" : ""}`}
+              type="button"
+              className={`shot-review-btn bad ${img.review === "rejected" || rejectMode ? "active" : ""}`}
               disabled={busy || img.status !== "done"}
               onClick={onDislikeClick}
               title="رد تصویر و اصلاح"
             >
-              <ThumbsDown size={14} /> رد
+              <ThumbsDown size={13.5} /> رد
             </button>
           </div>
-          <div className="row" style={{ gap: 2 }}>
-            <button
-              type="button"
-              className={`img-ctrl-icon${noteOpen || Boolean(comment.trim()) ? " active" : ""}`}
-              disabled={busy || img.status !== "done"}
-              onClick={() => {
-                if (rejectMode) return;
-                setNoteOpen((v) => !v);
-              }}
-              title="افزودن یادداشت"
-              aria-label="افزودن یادداشت"
-            >
-              <MessageSquare size={14} />
-            </button>
-            {img.status === "done" && (
+          <div className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+            {img.status === "done" && !hasQaFix && (
               <button
                 type="button"
-                className="img-ctrl-icon"
+                className="img-ctrl-icon shot-qa-hover"
                 disabled={busy}
                 onClick={runQaCheck}
                 title="بررسی کیفیت تصویری (Visual QA)"
                 aria-label="بررسی کیفیت تصویری"
               >
-                <Sparkles size={14} />
+                <Sparkles size={13.5} />
               </button>
             )}
             {hasQaFix && (
               <button
                 type="button"
-                className="sm"
+                className="shot-qa-fix-btn"
                 disabled={busy || img.status === "running"}
                 onClick={() => regen(img.qa_fix_hint)}
                 title={img.qa_notes || img.qa_fix_hint}
-                style={{ minHeight: 28, padding: "0 8px", fontSize: 11.5, marginRight: 2 }}
               >
-                <Sparkles size={12.5} /> اصلاح QA
+                <Sparkles size={12} /> اصلاح QA
               </button>
             )}
+            <button
+              type="button"
+              className={`img-ctrl-icon${noteOpen ? " active" : ""}`}
+              disabled={busy || img.status !== "done"}
+              onClick={() => {
+                if (rejectMode) return;
+                setNoteOpen((v) => !v);
+              }}
+              title={hasNote ? "نمایش یا ویرایش یادداشت" : "افزودن یادداشت"}
+              aria-label={hasNote ? "نمایش یا ویرایش یادداشت" : "افزودن یادداشت"}
+              aria-expanded={noteOpen}
+            >
+              <MessageSquare size={14} />
+              {hasNote && <span className="note-dot" aria-hidden="true" />}
+            </button>
             <button
               type="button"
               className="img-ctrl-icon"
@@ -406,23 +445,13 @@ function ImageCard({
               title="تولید مجدد این تصویر"
               aria-label="تولید مجدد"
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={13.5} />
             </button>
           </div>
         </div>
 
         {rejectMode ? (
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-              padding: 8,
-              borderRadius: 8,
-              background: "var(--surface-subtle)",
-              border: "1px solid var(--border)",
-            }}
-          >
+          <div className="shot-inline-drawer">
             <input
               ref={commentInputRef}
               type="text"
@@ -446,7 +475,7 @@ function ImageCard({
             />
             {continuityOptions.length > 0 && (
               <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                <span style={{ fontSize: 11.5, color: "var(--muted)", whiteSpace: "nowrap" }}>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
                   مرجع راکورد:
                 </span>
                 <select
@@ -477,7 +506,7 @@ function ImageCard({
                     alignItems: "center",
                     gap: 5,
                     fontSize: 11.5,
-                    color: "var(--muted)",
+                    color: "var(--text-muted)",
                     cursor: "pointer",
                     margin: 0,
                   }}
@@ -495,7 +524,7 @@ function ImageCard({
                     alignItems: "center",
                     gap: 5,
                     fontSize: 11.5,
-                    color: "var(--muted)",
+                    color: "var(--text-muted)",
                     cursor: "pointer",
                     margin: 0,
                   }}
@@ -538,34 +567,43 @@ function ImageCard({
               </div>
             </div>
           </div>
-        ) : noteOpen || Boolean(comment.trim()) ? (
+        ) : noteOpen ? (
           <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
             <input
               ref={commentInputRef}
               type="text"
               value={comment}
               onChange={(e) => setComment(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setNoteOpen(false);
+                } else if (e.key === "Enter" && comment.trim() !== (img.comment || "").trim() && !busy) {
+                  e.preventDefault();
+                  saveNoteOnly();
+                }
+              }}
               placeholder="یادداشت..."
               style={{ padding: "6px 10px", fontSize: 12.5 }}
             />
-            {comment !== (img.comment || "") && img.review !== "pending" && (
+            {comment.trim() !== (img.comment || "").trim() && (
               <button
+                type="button"
                 className="sm primary"
                 disabled={busy}
-                onClick={() =>
-                  submitReview(img.review as "approved" | "rejected", {
-                    save_as_rule: img.review === "approved" ? undefined : saveAsRule,
-                  })
-                }
-                title="ذخیره نظر"
+                onClick={saveNoteOnly}
+                title="ذخیره یادداشت"
+                aria-label="ذخیره یادداشت"
               >
                 <Check size={14} />
               </button>
             )}
           </div>
         ) : null}
+
+        {extraFooter}
       </div>
-    </div>
+    </article>
   );
 }
 
@@ -593,9 +631,38 @@ export function Gallery({
   const [lightboxRejectOpen, setLightboxRejectOpen] = useState(false);
   const [lightboxComment, setLightboxComment] = useState("");
   const [expandedPrompts, setExpandedPrompts] = useState<Record<number, boolean>>({});
+  const [charsOpen, setCharsOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState<"all" | "pending" | "approved">("all");
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const lightboxRejectOpenRef = useRef(false);
   lightboxRejectOpenRef.current = lightboxRejectOpen;
   const [actionBusy, setActionBusy] = useState(false);
+
+  useEffect(() => {
+    setReviewFilter("all");
+    setCharsOpen(false);
+    setMoreMenuOpen(false);
+    setExpandedPrompts({});
+  }, [episode.id]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onOutsideClick = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onOutsideClick);
+    document.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onOutsideClick);
+      document.removeEventListener("keydown", onEsc);
+    };
+  }, [moreMenuOpen]);
 
   const lightboxItems = episode.plans.flatMap((p) =>
     (p.images || [])
@@ -632,6 +699,25 @@ export function Gallery({
       if (nextReview === "approved") {
         onNotify("تصویر تایید شد و به حافظه یادگیری ایجنت (LLM و MCP) اضافه گردید ✓");
       }
+    } catch (e: unknown) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setLightboxBusy(false);
+    }
+  }
+
+  async function runLightboxQa() {
+    if (!activeLightboxItem || lightboxBusy) return;
+    setLightboxBusy(true);
+    try {
+      const r = await api.runImageQa(activeLightboxItem.id);
+      onRefresh();
+      const isLocal = !r.qa.provider || r.qa.provider === "local_tech";
+      onNotify(
+        isLocal
+          ? `بررسی فنی تصویر: ${r.qa.score >= 7.5 ? "سالم ✓" : "هشدار !"} — ${r.qa.notes}`
+          : `ارزیابی کیفیت تصویر: ${r.qa.score}/10 — ${r.qa.notes}`
+      );
     } catch (e: unknown) {
       onNotify((e as Error).message, true);
     } finally {
@@ -840,8 +926,20 @@ export function Gallery({
   const doneCount = allImages.filter((i) => i.status === "done").length;
   const failedCount = allImages.filter((i) => i.status === "failed").length;
   const approvedCount = allImages.filter((i) => i.review === "approved").length;
+  const totalCharsCount = (episode.series_assets?.length || 0) + (episode.characters?.length || 0);
   const totalCount = allImages.length || 1;
   const pct = Math.round((doneCount / totalCount) * 100);
+
+  const planMatchesFilter = (p: Plan, filter: "all" | "pending" | "approved") => {
+    if (filter === "all") return true;
+    const imgs = p.images || [];
+    if (filter === "approved") return imgs.some((im) => im.review === "approved");
+    return imgs.some((im) => im.status === "done" && im.review !== "approved" && im.review !== "rejected");
+  };
+  const pendingPlansCount = episode.plans.filter((p) => planMatchesFilter(p, "pending")).length;
+  const approvedPlansCount = episode.plans.filter((p) => planMatchesFilter(p, "approved")).length;
+  const visibleStage2Plans =
+    reviewFilter === "all" ? episode.plans : episode.plans.filter((p) => planMatchesFilter(p, reviewFilter));
 
   const allVideos = episode.plans.flatMap((p) => p.videos || []);
   const doneVideosCount = allVideos.filter((v) => v.status === "done").length;
@@ -1267,91 +1365,148 @@ export function Gallery({
 
   return (
     <>
-      <div className="card">
-        <div className="spread" style={{ marginBottom: 12 }}>
-          <div>
-            <div className="row" style={{ gap: 8 }}>
-              <span style={{ fontWeight: 700, fontSize: 16 }}>{episode.name}</span>
-              {episode.status === "stopped" && <span className="pill stopped">متوقف شده</span>}
+      <div className="card stage2-toolbar-card">
+        <div className="stage2-toolbar">
+          <div className="stage2-identity">
+            <div className="row" style={{ gap: 8, flexWrap: "nowrap", minWidth: 0 }}>
+              <span className="stage2-title">{episode.name}</span>
+              {episode.status === "stopped" && <span className="pill stopped">متوقف</span>}
             </div>
-            <div className="muted">
-              {episode.date_label} · {episode.plans.length} پلان · {doneCount} از {allImages.length} تصویر ساخته شد
-              {approvedCount > 0 ? ` · ${approvedCount} تایید شده` : ""}
-            </div>
+            <span className="stage2-meta">
+              {episode.plans.length} پلان · {doneCount}/{allImages.length} تصویر
+              {approvedCount > 0 ? ` · ${approvedCount} تایید` : ""}
+            </span>
           </div>
 
-          <div className="row">
+          <div className="stage2-controls">
             {currentStage === 2 && (
               <>
-                <button className="sm" disabled={actionBusy} onClick={handleEditDecoupage}>
-                  <Edit3 size={14} /> ویرایش دکوپاژ
-                </button>
-
                 {episode.status === "running" && (
                   <>
-                    <button className="sm" onClick={togglePause}>
+                    <button type="button" className="sm" onClick={togglePause}>
                       {queue?.state === "paused" ? (
                         <>
-                          <Play size={14} /> ادامه صف
+                          <Play size={13.5} /> ادامه صف
                         </>
                       ) : (
                         <>
-                          <Pause size={14} /> توقف موقت
+                          <Pause size={13.5} /> توقف موقت
                         </>
                       )}
                     </button>
-                    <button className="sm" disabled={actionBusy} onClick={handleStopEpisode}>
-                      <Square size={13} /> توقف تولید
+                    <button type="button" className="sm" disabled={actionBusy} onClick={handleStopEpisode}>
+                      <Square size={12.5} /> توقف تولید
                     </button>
                   </>
                 )}
 
                 {(episode.status === "stopped" || (freeStageTesting && episode.status === "draft")) && (
-                  <button className="sm primary" disabled={actionBusy} onClick={handleResumeEpisode}>
-                    <Play size={14} /> {episode.status === "draft" ? "شروع ساخت تصاویر" : "ادامه تولید"}
+                  <button type="button" className="sm primary" disabled={actionBusy} onClick={handleResumeEpisode}>
+                    <Play size={13.5} /> {episode.status === "draft" ? "شروع ساخت تصاویر" : "ادامه تولید"}
                   </button>
                 )}
 
                 {failedCount > 0 && (
-                  <button className="sm" onClick={handleRetryFailed}>
-                    <RotateCcw size={14} /> تلاش مجدد ناموفق‌ها ({failedCount})
+                  <button type="button" className="sm" onClick={handleRetryFailed}>
+                    <RotateCcw size={13.5} /> تلاش مجدد ناموفق‌ها ({failedCount})
                   </button>
                 )}
 
-                <a className="btn-link sm" href={api.decoupageTxtUrl(episode.id)} download>
-                  <Download size={14} /> دانلود دکوپاژ (.txt)
-                </a>
+                <button
+                  type="button"
+                  className={`stage2-chars-pill${charsOpen ? " active" : ""}`}
+                  onClick={() => setCharsOpen((v) => !v)}
+                  aria-expanded={charsOpen}
+                  title="کاراکترها و آبجکت‌های این قسمت"
+                >
+                  <UserPlus size={13.5} />
+                  <span>کاراکترها{totalCharsCount > 0 ? ` (${totalCharsCount})` : ""}</span>
+                </button>
+
+                <div className="stage2-more-wrap" ref={moreMenuRef}>
+                  <button
+                    type="button"
+                    className={`stage2-more-btn${moreMenuOpen ? " open" : ""}`}
+                    onClick={() => setMoreMenuOpen((v) => !v)}
+                    aria-haspopup="menu"
+                    aria-expanded={moreMenuOpen}
+                    aria-label="گزینه‌های بیشتر"
+                    title="گزینه‌های بیشتر"
+                  >
+                    <MoreHorizontal size={16} />
+                  </button>
+                  {moreMenuOpen && (
+                    <div className="stage2-more-popover" role="menu">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="stage2-more-item"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleEditDecoupage();
+                        }}
+                      >
+                        <Edit3 size={13.5} /> ویرایش دکوپاژ
+                      </button>
+                      <a
+                        role="menuitem"
+                        className="stage2-more-item"
+                        href={api.decoupageTxtUrl(episode.id)}
+                        download
+                        onClick={() => setMoreMenuOpen(false)}
+                      >
+                        <Download size={13.5} /> دانلود دکوپاژ (.txt)
+                      </a>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="stage2-more-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleOpenFolder();
+                        }}
+                      >
+                        <FolderOpen size={13.5} /> پوشه خروجی
+                      </button>
+                    </div>
+                  )}
+                </div>
               </>
             )}
 
-            <button className="sm" onClick={handleOpenFolder}>
-              <FolderOpen size={14} /> پوشه خروجی
-            </button>
+            {currentStage !== 2 && (
+              <button type="button" className="sm" onClick={handleOpenFolder}>
+                <FolderOpen size={14} /> پوشه خروجی
+              </button>
+            )}
 
             {currentStage === 2 && onChangeStage && (
-              <button className="sm primary" onClick={() => onChangeStage(3)}>
+              <button type="button" className="sm primary" onClick={() => onChangeStage(3)}>
                 <Film size={14} /> تایم‌لاین پریمیر ←
               </button>
             )}
             {currentStage === 3 && onChangeStage && (
-              <button className="sm" onClick={() => onChangeStage(4)}>
+              <button type="button" className="sm" onClick={() => onChangeStage(4)}>
                 <Clapperboard size={14} /> مرحله ۴: ویدیو ←
               </button>
             )}
             {currentStage === 4 && onChangeStage && (
-              <button className="sm" onClick={() => onChangeStage(3)}>
+              <button type="button" className="sm" onClick={() => onChangeStage(3)}>
                 <Film size={14} /> بازگشت به پریمیر
               </button>
             )}
           </div>
         </div>
 
-        <div className="progress-track">
-          <div className="progress-fill" style={{ width: `${pct}%` }} />
-        </div>
+        {currentStage === 2 && episode.status !== "done" && (
+          <div className="progress-track stage2-progress">
+            <div className="progress-fill" style={{ width: `${pct}%` }} />
+          </div>
+        )}
 
         {queue?.state === "waiting" && (
-          <div className="banner warn" style={{ marginTop: 12 }}>
+          <div className="banner warn" style={{ marginTop: 10 }}>
             <div className="row" style={{ gap: 8 }}>
               <Clock size={16} />
               <span>
@@ -1359,39 +1514,22 @@ export function Gallery({
                 {countdown ? ` — زمان باقی‌مانده: ${countdown}` : ""}
               </span>
             </div>
-            <button className="sm" onClick={() => api.resumeQueue().then(onRefresh)}>
+            <button type="button" className="sm" onClick={() => api.resumeQueue().then(onRefresh)}>
               بررسی مجدد
-            </button>
-          </div>
-        )}
-
-        {queue?.state === "paused" && queue.message && (
-          <div className="banner error" style={{ marginTop: 12 }}>
-            <span>{queue.message}</span>
-            <button className="sm primary" onClick={() => api.resumeQueue().then(onRefresh)}>
-              ادامه صف
-            </button>
-          </div>
-        )}
-
-        {currentStage === 2 && episode.status === "done" && doneCount > 0 && onChangeStage && (
-          <div className="banner ok" style={{ marginTop: 12 }}>
-            <div className="row" style={{ gap: 8 }}>
-              <Check size={16} />
-              <span>همه تصاویر این قسمت آماده شد ({doneCount} تصویر). پس از بازبینی می‌توانید به مرحله بعد بروید.</span>
-            </div>
-            <button className="sm primary" onClick={() => onChangeStage(3)}>
-              <Film size={14} /> رفتن به مرحله ۳: تایم‌لاین پریمیر ←
             </button>
           </div>
         )}
       </div>
 
-      {/* Stage 2: Special Episode Characters Panel */}
-      {currentStage === 2 && (
+      {/* Stage 2: Special Episode Characters Panel (opened on demand from toolbar) */}
+      {currentStage === 2 && charsOpen && (
         <EpisodeCharactersPanel
           episode={episode}
           projectRefs={projectRefs}
+          defaultOpen={true}
+          autoExpand={false}
+          isOpen={charsOpen}
+          onOpenChange={setCharsOpen}
           onEpisodeChange={onEpisodeChange}
           onNotify={onNotify}
         />
@@ -1771,42 +1909,270 @@ export function Gallery({
       </div>
       )}
 
+      {currentStage === 2 && doneCount > 0 && (
+        <div className="stage2-filter-row" role="tablist" aria-label="فیلتر بازبینی پلان‌ها">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={reviewFilter === "all"}
+            className={`stage2-filter-pill${reviewFilter === "all" ? " active" : ""}`}
+            onClick={() => setReviewFilter("all")}
+          >
+            همه
+            <span className="stage2-filter-count">{episode.plans.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={reviewFilter === "pending"}
+            className={`stage2-filter-pill${reviewFilter === "pending" ? " active" : ""}`}
+            onClick={() => setReviewFilter("pending")}
+          >
+            بررسی نشده
+            <span className="stage2-filter-count">{pendingPlansCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={reviewFilter === "approved"}
+            className={`stage2-filter-pill${reviewFilter === "approved" ? " active" : ""}`}
+            onClick={() => setReviewFilter("approved")}
+          >
+            تایید شده
+            <span className="stage2-filter-count">{approvedPlansCount}</span>
+          </button>
+        </div>
+      )}
+
       {currentStage === 2 && (
+        visibleStage2Plans.length === 0 ? (
+          <div className="stage2-empty-filter">
+            <span className="muted">
+              {reviewFilter === "approved"
+                ? "هنوز پلانی تایید نشده است."
+                : "همه پلان‌های آماده بررسی شده‌اند."}
+            </span>
+            <button type="button" className="sm ghost" onClick={() => setReviewFilter("all")}>
+              نمایش همه پلان‌ها
+            </button>
+          </div>
+        ) : (
         <div className="plans-storyboard-grid">
-          {episode.plans.map((p) => {
+          {visibleStage2Plans.map((p) => {
             const isEditingThis = Boolean(p.id && editingPlanId === p.id);
             const isSavingThis = Boolean(p.id && savingPlanId === p.id);
-            const isWide = (p.images || []).length > 1 || isEditingThis;
+            const planImages = p.images || [];
+            const isSingleUnified = planImages.length <= 1 && !isEditingThis;
             const promptKey = p.id || p.number;
             const isExpanded = Boolean(expandedPrompts[promptKey]);
+            const hasPromptOrMood = Boolean((p.frame_text || "").trim() || (p.mood || "").trim());
+            const toggleLabel = (p.frame_text || "").trim() && (p.mood || "").trim()
+              ? "پرامپت و مود"
+              : (p.frame_text || "").trim()
+              ? "پرامپت"
+              : "مود";
+
+            const otherPlanRefs: { imageId: number; label: string; planNum: number }[] = [];
+            for (const op of episode.plans) {
+              if (op.id === p.id) continue;
+              const doneImgs = (op.images || []).filter((oi) => oi.status === "done");
+              if (!doneImgs.length) continue;
+              const best = doneImgs.find((oi) => oi.review === "approved") || doneImgs[0];
+              otherPlanRefs.push({
+                imageId: best.id,
+                planNum: op.number,
+                label: `پلان ${op.number}${best.review === "approved" ? " (تاییدشده)" : ""}`,
+              });
+            }
+            const prevPlans = otherPlanRefs.filter((r) => r.planNum < p.number).sort((a, b) => b.planNum - a.planNum);
+            const otherAfter = otherPlanRefs.filter((r) => r.planNum > p.number).sort((a, b) => a.planNum - b.planNum);
+            const continuityOptions = [
+              ...(prevPlans.length > 0
+                ? [{ imageId: prevPlans[0].imageId, label: `پلان قبلی (${prevPlans[0].label})` }]
+                : []),
+              ...prevPlans.slice(1).map((r) => ({ imageId: r.imageId, label: r.label })),
+              ...otherAfter.map((r) => ({ imageId: r.imageId, label: r.label })),
+            ];
+
+            const testUploadNode = freeStageTesting && p.id ? (
+              <div className="row" style={{ marginTop: 6 }}>
+                <label
+                  className="btn-link sm"
+                  style={{ cursor: uploadingTestImgPlanId === p.id ? "wait" : "pointer" }}
+                  title="آپلود مستقیم تصویر تست برای این پلان (جهت تست مرحله ۳ پریمیر یا مرحله ۴ ویدیو)"
+                >
+                  {uploadingTestImgPlanId === p.id ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+                  آپلود تصویر مستقیم برای این پلان
+                  <input
+                    type="file"
+                    accept="image/*,.png,.jpg,.jpeg,.webp"
+                    hidden
+                    disabled={uploadingTestImgPlanId === p.id}
+                    onChange={(e) => {
+                      handleUploadTestImage(p, e.target.files?.[0]);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+            ) : null;
+
+            if (isSingleUnified) {
+              const singleImg = planImages[0];
+              const statusDotCls =
+                singleImg?.review === "approved"
+                  ? "approved"
+                  : singleImg?.review === "rejected"
+                  ? "rejected"
+                  : "";
+
+              const planBodyNode = (
+                <div className="shot-body">
+                  <div className="shot-meta-row">
+                    <div className="shot-meta-main">
+                      {statusDotCls && <span className={`shot-status-dot ${statusDotCls}`} aria-hidden="true" />}
+                      <span className="shot-meta-label">پلان {String(p.number).padStart(2, "0")}</span>
+                      {p.start_sec != null && p.end_sec != null && (
+                        <>
+                          <span className="shot-meta-sep" aria-hidden="true">·</span>
+                          <span className="shot-meta-time" dir="ltr">
+                            {formatPlanTime(p.start_sec)} – {formatPlanTime(p.end_sec)}
+                          </span>
+                        </>
+                      )}
+                      {p.id && (
+                        <button
+                          type="button"
+                          className="shot-edit-btn"
+                          onClick={() => startEditPlan(p)}
+                          title="ویرایش پلان"
+                          aria-label="ویرایش پلان"
+                        >
+                          <Edit3 size={12.5} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="shot-meta-actions">
+                      {hasPromptOrMood && (
+                        <button
+                          type="button"
+                          className={`shot-prompt-toggle${isExpanded ? " active" : ""}`}
+                          onClick={() =>
+                            setExpandedPrompts((prev) => ({ ...prev, [promptKey]: !prev[promptKey] }))
+                          }
+                          aria-expanded={isExpanded}
+                        >
+                          <span>{toggleLabel}</span>
+                          {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {p.narration ? (
+                    <div className="shot-narration">{p.narration}</div>
+                  ) : (
+                    !isExpanded && p.frame_text && (
+                      <div className="shot-narration is-fallback">{p.frame_text}</div>
+                    )
+                  )}
+
+                  {isExpanded && hasPromptOrMood && (
+                    <div className="shot-prompt-drawer">
+                      {p.mood && (
+                        <div className="shot-mood-line">
+                          <span className="shot-drawer-label">مود:</span>
+                          <span>{p.mood}</span>
+                        </div>
+                      )}
+                      {p.frame_text && (
+                        <div className="shot-prompt-text">
+                          <span className="shot-drawer-label">پرامپت:</span>
+                          {p.frame_text}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+
+              if (singleImg) {
+                return (
+                  <ImageCard
+                    key={promptKey}
+                    img={singleImg}
+                    planNum={p.number}
+                    aspectStyle={aspectStyle}
+                    isPortrait={isPortrait}
+                    showImageSource={Boolean(settings?.ui_show_image_source)}
+                    showVariantBadge={false}
+                    planHeader={planBodyNode}
+                    extraFooter={testUploadNode}
+                    continuityOptions={continuityOptions}
+                    onZoom={(url, caption, imageId) => setZoom({ url, caption, imageId })}
+                    onRefresh={onRefresh}
+                    onNotify={onNotify}
+                  />
+                );
+              }
+
+              return (
+                <article key={promptKey} className="shot-card">
+                  <div
+                    className={`shot-media img-frame${isPortrait ? " portrait" : ""}`}
+                    style={aspectStyle ? { aspectRatio: aspectStyle } : undefined}
+                  >
+                    <div className="img-placeholder">
+                      <ImageIcon size={20} />
+                      <span>هنوز تصویری برای این پلان ساخته نشده است</span>
+                    </div>
+                  </div>
+                  {planBodyNode}
+                  {testUploadNode && <div className="shot-footer">{testUploadNode}</div>}
+                </article>
+              );
+            }
 
             return (
-              <div key={promptKey} className={`plan-section${isWide ? " wide" : ""}`}>
+              <div key={promptKey} className="plan-section wide">
                 <div className="plan-header">
-                  <div className="row" style={{ gap: 7, minWidth: 0, flexWrap: "nowrap" }}>
-                    <strong style={{ whiteSpace: "nowrap" }}>پلان {String(p.number).padStart(2, "0")}</strong>
+                  <div className="shot-meta-main">
+                    <span className="shot-meta-label">پلان {String(p.number).padStart(2, "0")}</span>
                     {p.start_sec != null && p.end_sec != null && (
-                      <span className="plan-time-chip" dir="ltr">
-                        {formatPlanTime(p.start_sec)} – {formatPlanTime(p.end_sec)}
-                      </span>
-                    )}
-                    {p.mood && (
-                      <span className="plan-mood-chip" title={p.mood}>
-                        {p.mood}
-                      </span>
+                      <>
+                        <span className="shot-meta-sep" aria-hidden="true">·</span>
+                        <span className="shot-meta-time" dir="ltr">
+                          {formatPlanTime(p.start_sec)} – {formatPlanTime(p.end_sec)}
+                        </span>
+                      </>
                     )}
                   </div>
-                  {p.id && (
-                    <button
-                      type="button"
-                      className={`img-ctrl-icon${isEditingThis ? " active" : ""}`}
-                      onClick={() => (isEditingThis ? setEditingPlanId(null) : startEditPlan(p))}
-                      title={isEditingThis ? "انصراف" : "ویرایش پلان"}
-                      aria-label={isEditingThis ? "انصراف" : "ویرایش پلان"}
-                    >
-                      {isEditingThis ? <X size={14} /> : <Edit3 size={14} />}
-                    </button>
-                  )}
+                  <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+                    {hasPromptOrMood && !isEditingThis && (
+                      <button
+                        type="button"
+                        className={`shot-prompt-toggle${isExpanded ? " active" : ""}`}
+                        onClick={() =>
+                          setExpandedPrompts((prev) => ({ ...prev, [promptKey]: !prev[promptKey] }))
+                        }
+                        aria-expanded={isExpanded}
+                      >
+                        <span>{toggleLabel}</span>
+                        {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                      </button>
+                    )}
+                    {p.id && (
+                      <button
+                        type="button"
+                        className={`img-ctrl-icon${isEditingThis ? " active" : ""}`}
+                        onClick={() => (isEditingThis ? setEditingPlanId(null) : startEditPlan(p))}
+                        title={isEditingThis ? "انصراف" : "ویرایش پلان"}
+                        aria-label={isEditingThis ? "انصراف" : "ویرایش پلان"}
+                      >
+                        {isEditingThis ? <X size={14} /> : <Edit3 size={14} />}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {isEditingThis && (
@@ -1865,87 +2231,49 @@ export function Gallery({
                   </div>
                 )}
 
-                {p.narration && <div className="plan-narration-line">{p.narration}</div>}
+                {!isEditingThis && p.narration && <div className="shot-narration">{p.narration}</div>}
 
-                {p.frame_text && (
-                  <div
-                    className={`plan-prompt-snippet${isExpanded ? " expanded" : ""}`}
-                    onClick={() =>
-                      setExpandedPrompts((prev) => ({ ...prev, [promptKey]: !prev[promptKey] }))
-                    }
-                    title={isExpanded ? "جمع کردن پرامپت" : "برای نمایش کامل پرامپت کلیک کنید"}
-                  >
-                    <span style={{ fontWeight: 600 }}>پرامپت: </span>
-                    {p.frame_text}
+                {!isEditingThis && isExpanded && hasPromptOrMood && (
+                  <div className="shot-prompt-drawer" style={{ marginTop: 6 }}>
+                    {p.mood && (
+                      <div className="shot-mood-line">
+                        <span className="shot-drawer-label">مود:</span>
+                        <span>{p.mood}</span>
+                      </div>
+                    )}
+                    {p.frame_text && (
+                      <div className="shot-prompt-text">
+                        <span className="shot-drawer-label">پرامپت:</span>
+                        {p.frame_text}
+                      </div>
+                    )}
                   </div>
                 )}
 
                 <div className="image-grid">
-                  {(p.images || []).map((img) => {
-                    const otherPlanRefs: { imageId: number; label: string; planNum: number }[] = [];
-                    for (const op of episode.plans) {
-                      if (op.id === p.id) continue;
-                      const doneImgs = (op.images || []).filter((oi) => oi.status === "done");
-                      if (!doneImgs.length) continue;
-                      const best = doneImgs.find((oi) => oi.review === "approved") || doneImgs[0];
-                      otherPlanRefs.push({
-                        imageId: best.id,
-                        planNum: op.number,
-                        label: `پلان ${op.number}${best.review === "approved" ? " (تاییدشده)" : ""}`,
-                      });
-                    }
-                    const prevPlans = otherPlanRefs.filter((r) => r.planNum < p.number).sort((a, b) => b.planNum - a.planNum);
-                    const otherAfter = otherPlanRefs.filter((r) => r.planNum > p.number).sort((a, b) => a.planNum - b.planNum);
-                    const continuityOptions = [
-                      ...(prevPlans.length > 0
-                        ? [{ imageId: prevPlans[0].imageId, label: `پلان قبلی (${prevPlans[0].label})` }]
-                        : []),
-                      ...prevPlans.slice(1).map((r) => ({ imageId: r.imageId, label: r.label })),
-                      ...otherAfter.map((r) => ({ imageId: r.imageId, label: r.label })),
-                    ];
-                    return (
-                      <ImageCard
-                        key={img.id}
-                        img={img}
-                        planNum={p.number}
-                        aspectStyle={aspectStyle}
-                        isPortrait={isPortrait}
-                        showImageSource={Boolean(settings?.ui_show_image_source)}
-                        continuityOptions={continuityOptions}
-                        onZoom={(url, caption, imageId) => setZoom({ url, caption, imageId })}
-                        onRefresh={onRefresh}
-                        onNotify={onNotify}
-                      />
-                    );
-                  })}
+                  {planImages.map((img) => (
+                    <ImageCard
+                      key={img.id}
+                      img={img}
+                      planNum={p.number}
+                      aspectStyle={aspectStyle}
+                      isPortrait={isPortrait}
+                      showImageSource={Boolean(settings?.ui_show_image_source)}
+                      showVariantBadge={planImages.length > 1}
+                      continuityOptions={continuityOptions}
+                      onZoom={(url, caption, imageId) => setZoom({ url, caption, imageId })}
+                      onRefresh={onRefresh}
+                      onNotify={onNotify}
+                    />
+                  ))}
                 </div>
 
-                {freeStageTesting && p.id && (
-                  <div className="row" style={{ marginTop: 10 }}>
-                    <label
-                      className="btn-link sm"
-                      style={{ cursor: uploadingTestImgPlanId === p.id ? "wait" : "pointer" }}
-                      title="آپلود مستقیم تصویر تست برای این پلان (جهت تست مرحله ۳ پریمیر یا مرحله ۴ ویدیو)"
-                    >
-                      {uploadingTestImgPlanId === p.id ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
-                      آپلود تصویر مستقیم برای این پلان
-                      <input
-                        type="file"
-                        accept="image/*,.png,.jpg,.jpeg,.webp"
-                        hidden
-                        disabled={uploadingTestImgPlanId === p.id}
-                        onChange={(e) => {
-                          handleUploadTestImage(p, e.target.files?.[0]);
-                          e.currentTarget.value = "";
-                        }}
-                      />
-                    </label>
-                  </div>
-                )}
+                {testUploadNode}
               </div>
             );
           })}
         </div>
+        )
       )}
 
       {/* Stage 4: Dedicated Per-Plan Video Cards */}
@@ -2313,6 +2641,16 @@ export function Gallery({
                     aria-label="رد یا اصلاح تصویر"
                   >
                     <ThumbsDown size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="lightbox-qa-icon"
+                    disabled={lightboxBusy}
+                    onClick={runLightboxQa}
+                    title="بررسی کیفیت تصویری (Visual QA)"
+                    aria-label="بررسی کیفیت تصویری"
+                  >
+                    <Sparkles size={14} />
                   </button>
                 </div>
               </>

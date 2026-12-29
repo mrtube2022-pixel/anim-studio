@@ -6,6 +6,9 @@ interface Props {
   episode: Episode;
   projectRefs?: { slot: number; url: string }[];
   defaultOpen?: boolean;
+  autoExpand?: boolean;
+  isOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onEpisodeChange: (ep: Episode) => void;
   onSeriesRefresh?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -22,6 +25,9 @@ export function EpisodeCharactersPanel({
   episode,
   projectRefs = [],
   defaultOpen = false,
+  autoExpand = true,
+  isOpen,
+  onOpenChange,
   onEpisodeChange,
   onSeriesRefresh,
   onNotify,
@@ -45,7 +51,13 @@ export function EpisodeCharactersPanel({
     })),
   ];
 
-  const [open, setOpen] = useState(defaultOpen || unified.length > 0);
+  const [internalOpen, setInternalOpen] = useState(defaultOpen || (autoExpand && unified.length > 0));
+  const open = isOpen !== undefined ? isOpen : internalOpen;
+  const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(open) : next;
+    if (onOpenChange) onOpenChange(resolved);
+    else setInternalOpen(resolved);
+  };
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
   const [tag, setTag] = useState("");

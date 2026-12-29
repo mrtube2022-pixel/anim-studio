@@ -1,0 +1,262 @@
+"""Tests for stability (stale-job recovery, failover, mention verify), speed, and monochrome style lock."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from PIL import Image, ImageDraw
+
+from backend import config, db
+from backend.pipeline import queue as queue_mod
+from backend.pipeline import visual_qa
+from backend.providers.base import ChatGPTProvider, ProviderError
+from backend.providers.web_provider import WebProvider
+
+
+class _FakeProvider(ChatGPTProvider):
+    name = "web"
+
+    def __init__(self, account, settings, fail_err=None, capture_prompt: list[str] | None = None):
+        super().__init__(account, settings)
+        self._fail_err = fail_err
+        self._capture = capture_prompt
+        self._last_chat_url = ""
+        self.closed = False
+
+    async def generate_text(self, system: str, user: str, image_paths: list[str] | None = None) -> str:
+        return ""
+
+    async def generate_image(self, prompt: str, ref_paths: list[str], out_path: Path) -> Path:
+        if self._capture is not None:
+            self._capture.append(prompt)
+        if self._fail_err is not None:
+            raise self._fail_err
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (640, 360), (255, 255, 255)).save(out_path)
+        return out_path
+
+    async def close(self):
+        self.closed = True
+
+
+def _make_sketch_png(path: Path, colored: bool = False):
+    im = Image.new("RGB", (1024, 576), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    if colored:
+        d.rectangle((0, 0, 1024, 576), fill=(210, 45, 45), outline=(20, 40, 180), width=8)
+        d.ellipse((240, 90, 780, 480), fill=(240, 200, 40), outline=(20, 140, 60), width=6)
+    else:
+        for x in range(0, 1024, 48):
+            d.line((x, 0, x + 24, 576), fill=(15, 15, 15), width=3)
+        for y in range(0, 576, 48):
+            d.line((0, y, 1024, y + 16), fill=(20, 20, 20), width=3)
+        d.ellipse((240, 90, 780, 480), outline=(10, 10, 10), width=6)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(path)
+
+
+class TestStabilitySpeedStyle(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp_path = Path(self._tmp.name)
+        self._orig_db_path = db.DB_PATH
+        self._orig_conn = db._conn
+        db.DB_PATH = self._tmp_path / "test.db"
+        db._conn = None
+        db.conn()
+        db.set_settings({"provider": "web", "output_dir": str(self._tmp_path / "out"), "qa_enabled": False})
+        visual_qa._mono_ref_cache.clear()
+        self.proj_id = db.ex(
+            "INSERT INTO projects(name, output_dir, created_at) VALUES(?,?,?)",
+            ("Proj", str(self._tmp_path / "out"), db.now()),
+        )
+        self.ep_id = db.ex(
+            "INSERT INTO episodes(name, created_at, folder, mode, status, project_id) VALUES(?,?,?,?,?,?)",
+            ("Ep", db.now(), str(self._tmp_path / "out" / "ep"), "decoupage", "running", self.proj_id),
+        )
+        self.acct1 = db.ex(
+            "INSERT INTO accounts(kind, name, profile_dir, enabled, status, logged_in, priority) VALUES('web','A1','p1',1,'ok',1,0)"
+        )
+        self.acct2 = db.ex(
+            "INSERT INTO accounts(kind, name, profile_dir, enabled, status, logged_in, priority) VALUES('web','A2','p2',1,'ok',1,1)"
+        )
+
+    def tearDown(self):
+        if db._conn is not None:
+            try:
+                db._conn.close()
+            except Exception:
+                pass
+        db._conn = self._orig_conn
+        db.DB_PATH = self._orig_db_path
+        self._tmp.cleanup()
+
+    def test_monochrome_ref_detection_and_color_leak_qa(self):
+        bw_ref = self._tmp_path / "bw_ref.png"
+        col_ref = self._tmp_path / "col_ref.png"
+        bw_out = self._tmp_path / "bw_out.png"
+        col_out = self._tmp_path / "col_out.png"
+        _make_sketch_png(bw_ref, colored=False)
+        _make_sketch_png(col_ref, colored=True)
+        _make_sketch_png(bw_out, colored=False)
+        _make_sketch_png(col_out, colored=True)
+
+        self.assertTrue(visual_qa.is_monochrome_ref_set([str(bw_ref)]))
+        self.assertFalse(visual_qa.is_monochrome_ref_set([str(col_ref)]))
+        self.assertFalse(visual_qa.is_monochrome_ref_set([str(bw_ref), str(col_ref)]))
+        self.assertFalse(visual_qa.is_monochrome_ref_set([]))
+
+        # Colored output against monochrome ref must be flagged strongly
+        qa_bad = visual_qa.local_technical_qa(col_out, 1920, 1080, ref_paths=[str(bw_ref)])
+        self.assertIn("color_in_monochrome_project", qa_bad["issues"])
+        self.assertLess(qa_bad["score"], 6.0)
+
+        # B&W output against monochrome ref passes cleanly
+        qa_ok = visual_qa.local_technical_qa(bw_out, 1920, 1080, ref_paths=[str(bw_ref)])
+        self.assertNotIn("color_in_monochrome_project", qa_ok["issues"])
+        self.assertGreaterEqual(qa_ok["score"], 8.0)
+
+        # Real workspace project refs check if present
+        real_refs = sorted((ROOT / "assets" / "refs").glob("ref_*.*"))
+        if real_refs:
+            self.assertTrue(visual_qa.is_monochrome_ref_set([str(p) for p in real_refs]))
+
+    def test_process_injects_color_lock_only_for_monochrome_refs(self):
+        bw_ref = self._tmp_path / "bw_ref.png"
+        col_ref = self._tmp_path / "col_ref.png"
+        _make_sketch_png(bw_ref, colored=False)
+        _make_sketch_png(col_ref, colored=True)
+
+        pid_pl = db.ex(
+            "INSERT INTO plans(episode_id, number, frame_text, status) VALUES(?,1,'Uncle Sam holding a map','pending')",
+            (self.ep_id,),
+        )
+        iid = db.ex(
+            "INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,1,'pending',?)",
+            (pid_pl, db.now()),
+        )
+        jid = db.ex("INSERT INTO jobs(image_id, state, created_at) VALUES(?,'queued',?)", (iid, db.now()))
+        job = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+
+        captured_bw: list[str] = []
+        r1 = queue_mod.QueueRunner()
+        with (
+            patch.object(queue_mod.skill_loader, "get_prompt", return_value=f"Style. {config.PLACEHOLDER}"),
+            patch.object(queue_mod.skill_loader, "get_refs", return_value=[str(bw_ref)]),
+            patch.object(queue_mod.pool, "make_provider", side_effect=lambda pn, a, s: _FakeProvider(a, s, capture_prompt=captured_bw)),
+        ):
+            asyncio.run(r1._process(job, idx=0))
+        self.assertEqual(len(captured_bw), 1)
+        self.assertIn("[COLOR LOCK:", captured_bw[0])
+
+        # Colored project must NOT get [COLOR LOCK:]
+        iid2 = db.ex("INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,2,'pending',?)", (pid_pl, db.now()))
+        jid2 = db.ex("INSERT INTO jobs(image_id, state, created_at) VALUES(?,'queued',?)", (iid2, db.now()))
+        job2 = db.one("SELECT * FROM jobs WHERE id=?", (jid2,))
+        captured_col: list[str] = []
+        r2 = queue_mod.QueueRunner()
+        with (
+            patch.object(queue_mod.skill_loader, "get_prompt", return_value=f"Style. {config.PLACEHOLDER}"),
+            patch.object(queue_mod.skill_loader, "get_refs", return_value=[str(col_ref)]),
+            patch.object(queue_mod.pool, "make_provider", side_effect=lambda pn, a, s: _FakeProvider(a, s, capture_prompt=captured_col)),
+        ):
+            asyncio.run(r2._process(job2, idx=0))
+        self.assertEqual(len(captured_col), 1)
+        self.assertNotIn("[COLOR LOCK:", captured_col[0])
+
+    def test_recover_stale_jobs(self):
+        pid_pl = db.ex(
+            "INSERT INTO plans(episode_id, number, frame_text, status) VALUES(?,1,'Scene','running')",
+            (self.ep_id,),
+        )
+        iid = db.ex(
+            "INSERT INTO images(plan_id, idx, status, updated_at) VALUES(?,1,'running',?)",
+            (pid_pl, db.now()),
+        )
+        jid = db.ex("INSERT INTO jobs(image_id, state, created_at) VALUES(?,'running',?)", (iid, db.now()))
+
+        r = queue_mod.QueueRunner()
+        recovered = r.recover_stale_jobs()
+        self.assertEqual(recovered, 1)
+        self.assertEqual(db.one("SELECT state FROM jobs WHERE id=?", (jid,))["state"], "queued")
+        self.assertEqual(db.one("SELECT status FROM images WHERE id=?", (iid,))["status"], "pending")
+
+    def test_failover_and_browser_restart_on_provider_error(self):
+        r = queue_mod.QueueRunner()
+        tried: list[int] = []
+
+        def fake_make(pn, acct, settings):
+            tried.append(acct["id"])
+            if acct["id"] == self.acct1:
+                return _FakeProvider(acct, settings, fail_err=ProviderError("تصویر در زمان مقرر ساخته نشد"))
+            return _FakeProvider(acct, settings)
+
+        mock_restart = AsyncMock(return_value=True)
+        with (
+            patch.object(queue_mod.pool, "make_provider", side_effect=fake_make),
+            patch("backend.providers.web_provider.restart_browser", mock_restart),
+        ):
+            res, chosen = asyncio.run(
+                r.run_with_failover(
+                    lambda p: p.generate_image("test", [], self._tmp_path / "out.png"),
+                    provider_override="web",
+                )
+            )
+        self.assertEqual(tried, [self.acct1, self.acct2])
+        self.assertEqual(chosen["id"], self.acct2)
+        self.assertTrue(Path(res).is_file())
+        mock_restart.assert_awaited_once()
+        self.assertEqual(mock_restart.call_args.args[0]["id"], self.acct1)
+
+    def test_try_mention_file_verifies_chip_or_text_replacement(self):
+        acct = {"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "prof")}
+        prov = WebProvider(acct, {"web_reuse_refs_in_chat": True})
+
+        fake_item = MagicMock()
+        fake_item.click = AsyncMock()
+        fake_items = MagicMock()
+        fake_items.count = AsyncMock(return_value=1)
+        fake_items.evaluate_all = AsyncMock(return_value=["ref_1_abc123.jpg"])
+        fake_items.nth = MagicMock(return_value=fake_item)
+
+        fake_page = MagicMock()
+        fake_page.locator = MagicMock(return_value=fake_items)
+        # Chip count never increases
+        fake_page.evaluate = AsyncMock(return_value=0)
+        fake_page.wait_for_timeout = AsyncMock()
+        fake_page.keyboard = MagicMock()
+        fake_page.keyboard.type = AsyncMock()
+        fake_page.keyboard.insert_text = AsyncMock()
+        fake_page.keyboard.press = AsyncMock()
+
+        fake_box = MagicMock()
+        # Raw @ref_1_abc123 text remains un-replaced -> must return False!
+        fake_box.inner_text = AsyncMock(return_value="@ref_1_abc123")
+        fake_box.evaluate = AsyncMock(return_value=True)
+
+        ok = asyncio.run(prov._try_mention_file(fake_page, fake_box, "ref_1_abc123.jpg", timeout_sec=0.35))
+        self.assertFalse(ok)
+        self.assertTrue(prov._last_mention_popover_seen)
+
+        # Now chip count increases after click -> must return True!
+        eval_calls = {"n": 0}
+
+        async def _chip_inc(_js):
+            eval_calls["n"] += 1
+            return 0 if eval_calls["n"] == 1 else 1
+
+        fake_page.evaluate = AsyncMock(side_effect=_chip_inc)
+        ok2 = asyncio.run(prov._try_mention_file(fake_page, fake_box, "ref_1_abc123.jpg", timeout_sec=0.35))
+        self.assertTrue(ok2)
+
+
+if __name__ == "__main__":
+    unittest.main()

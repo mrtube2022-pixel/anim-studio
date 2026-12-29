@@ -32,6 +32,65 @@ def _dhash_bits(img) -> int:
     return bits
 
 
+_mono_ref_cache: dict[tuple[tuple[str, int], ...], bool] = {}
+
+
+def measure_color_saturation(rgb_img) -> tuple[float, float]:
+    """Return (mean_saturation_0_255, pct_colored_pixels_0_100) for an RGB PIL image."""
+    hsv = rgb_img.resize((256, 256)).convert("HSV")
+    raw = list(hsv.get_flattened_data()) if hasattr(hsv, "get_flattened_data") else list(hsv.getdata())
+    if not raw:
+        return 0.0, 0.0
+    total = len(raw)
+    s_sum = 0
+    colored = 0
+    for px in raw:
+        s = px[1]
+        v = px[2]
+        s_sum += s
+        if s > 45 and v > 35:
+            colored += 1
+    return (s_sum / total), (100.0 * colored / total)
+
+
+def is_monochrome_ref_set(ref_paths: list[str] | None) -> bool:
+    """True when at least one valid ref exists and all inspected project refs (up to 3) are monochrome B&W."""
+    if not ref_paths:
+        return False
+    valid: list[tuple[str, int]] = []
+    for rp in ref_paths[:3]:
+        p = Path(rp)
+        if not p.is_file():
+            continue
+        try:
+            valid.append((str(p.resolve()), p.stat().st_mtime_ns))
+        except Exception:
+            continue
+    if not valid:
+        return False
+    cache_key = tuple(valid)
+    cached = _mono_ref_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    from PIL import Image
+
+    all_mono = True
+    for rpath, _ in valid:
+        try:
+            with Image.open(rpath) as rim:
+                mean_s, pct_colored = measure_color_saturation(rim.convert("RGB"))
+            if mean_s >= 8.0 or pct_colored >= 2.5:
+                all_mono = False
+                break
+        except Exception:
+            all_mono = False
+            break
+    if len(_mono_ref_cache) > 128:
+        _mono_ref_cache.clear()
+    _mono_ref_cache[cache_key] = all_mono
+    return all_mono
+
+
 def _hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
@@ -120,6 +179,8 @@ def local_technical_qa(
             has_borders = _has_letterbox_borders(gray)
             my_hash = _dhash_bits(gray) if sibling_paths else 0
             drift = _ref_palette_drift(rgb, ref_paths) if ref_paths else 0.0
+            mono_project = is_monochrome_ref_set(ref_paths) if ref_paths else False
+            img_mean_s, img_pct_colored = measure_color_saturation(rgb) if mono_project else (0.0, 0.0)
     except Exception:
         return {
             "score": 0.0,
@@ -190,6 +251,14 @@ def local_technical_qa(
                     break
             except Exception:
                 continue
+
+    if mono_project and (img_pct_colored > 3.5 or img_mean_s > 12.0):
+        score -= 4.5
+        issues.append("color_in_monochrome_project")
+        notes_fa.append("تصویر رنگی شده در حالی که رفرنس‌های پروژه سیاه‌وسفید هستند")
+        fix_hints.append(
+            "Strictly black-and-white monochrome ink line art on a pure white background matching the project reference images; remove all colors completely."
+        )
 
     if ref_paths and drift > 115.0:
         score -= 1.0

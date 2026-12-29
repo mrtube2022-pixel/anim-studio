@@ -748,6 +748,16 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
     rb = rules_block("decoupage", limit, project_id=project_id, query_text=narration)
     if rb:
         system += f"\n\nقوانین آموخته‌شده از بازخورد کاربر:\n{rb}"
+    try:
+        from .. import skill_loader as _sl
+        from . import visual_qa as _vqa
+
+        if _vqa.is_monochrome_ref_set(_sl.get_refs(project_id)):
+            system += (
+                "\n\nتوجه به سبک سیاه‌وسفید پروژه: در «prompt_en» از کلمات رنگی (red, blue, green, yellow, golden, colorful) استفاده نکن و به‌جای رنگ از فرم، الگو و کنتراست سیاه‌وسفید استفاده کن."
+            )
+    except Exception:
+        pass
     user_msg = f"نریشن:\n{narration.strip()}"
     if (feedback or "").strip():
         user_msg += f"\n\nاصلاحیه و نظر کاربر برای دکوپاژ مجدد (حتماً اعمال کن):\n{feedback.strip()}"
@@ -1114,6 +1124,16 @@ def build_prompt_gen_prompt(
     user_msg = "\n\n".join(lines)
     if (feedback or "").strip():
         user_msg += f"\n\nاصلاحیه و نظر کاربر (حتماً در پرامپت‌ها اعمال کن):\n{feedback.strip()}"
+    try:
+        from .. import skill_loader as _sl
+        from . import visual_qa as _vqa
+
+        if _vqa.is_monochrome_ref_set(_sl.get_refs(project_id)):
+            system += (
+                "\n\nتوجه به سبک سیاه‌وسفید پروژه: در «prompt_en» از کلمات رنگی (red, blue, green, yellow, golden, colorful) استفاده نکن و به‌جای رنگ از فرم، الگو و کنتراست سیاه‌وسفید استفاده کن."
+            )
+    except Exception:
+        pass
     return system, user_msg
 
 

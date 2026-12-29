@@ -983,7 +983,7 @@ export default function App() {
                       {!isCollapsed && sEps.length > 0 && (
                         <div className="series-sidebar-items">
                           {sEps.map((ep) => (
-                            <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+                            <div key={ep.id} className="ep-row">
                               <button
                                 className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
                                 onClick={() => selectEpisode(ep.id)}
@@ -1003,10 +1003,11 @@ export default function App() {
                                 </span>
                               </button>
                               <button
-                                className="sm ghost"
-                                style={{ minHeight: 30, padding: "0 6px" }}
+                                type="button"
+                                className="ghost ep-del-btn"
                                 onClick={() => setConfirmDelEp(ep)}
                                 title="حذف از فهرست"
+                                aria-label="حذف از فهرست"
                               >
                                 <Trash2 size={13} />
                               </button>
@@ -1023,7 +1024,7 @@ export default function App() {
                     {episodes
                       .filter((ep) => !ep.series_id)
                       .map((ep) => (
-                        <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+                        <div key={ep.id} className="ep-row">
                           <button
                             className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
                             onClick={() => selectEpisode(ep.id)}
@@ -1043,10 +1044,11 @@ export default function App() {
                             </span>
                           </button>
                           <button
-                            className="sm ghost"
-                            style={{ minHeight: 30, padding: "0 6px" }}
+                            type="button"
+                            className="ghost ep-del-btn"
                             onClick={() => setConfirmDelEp(ep)}
                             title="حذف از فهرست"
+                            aria-label="حذف از فهرست"
                           >
                             <Trash2 size={13} />
                           </button>
@@ -1057,7 +1059,7 @@ export default function App() {
               </>
             ) : (
               episodes.map((ep) => (
-                <div key={ep.id} className="row" style={{ gap: 2, flexWrap: "nowrap" }}>
+                <div key={ep.id} className="ep-row">
                   <button
                     className={`ep-item ${activeEp?.id === ep.id ? "active" : ""}`}
                     onClick={() => selectEpisode(ep.id)}
@@ -1077,10 +1079,11 @@ export default function App() {
                     </span>
                   </button>
                   <button
-                    className="sm ghost"
-                    style={{ minHeight: 30, padding: "0 6px" }}
+                    type="button"
+                    className="ghost ep-del-btn"
                     onClick={() => setConfirmDelEp(ep)}
                     title="حذف از فهرست"
+                    aria-label="حذف از فهرست"
                   >
                     <Trash2 size={13} />
                   </button>

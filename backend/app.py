@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
     db.conn()
     db.backup_db()
     LOAD_REPORT.update(skill_loader.ensure_defaults())
+    runner.recover_stale_jobs()
     runner.start()
     if not os.environ.get("DECOUPAGE_TEST_MODE"):
         for row in db.q("SELECT id, audio_path FROM episodes WHERE audio_align_status='running'"):

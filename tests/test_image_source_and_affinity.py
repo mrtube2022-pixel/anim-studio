@@ -102,10 +102,10 @@ class TestImageSourceAndAffinity(unittest.TestCase):
 
     def test_defaults(self):
         self.assertFalse(config.DEFAULT_SETTINGS["ui_show_image_source"])
-        self.assertTrue(config.DEFAULT_SETTINGS["episode_account_affinity"])
+        self.assertFalse(config.DEFAULT_SETTINGS["episode_account_affinity"])
         s = db.get_settings()
         self.assertFalse(s["ui_show_image_source"])
-        self.assertTrue(s["episode_account_affinity"])
+        self.assertFalse(s["episode_account_affinity"])
 
     def test_episode_full_includes_source_and_regen_clears_chat_url(self):
         url = "https://chatgpt.com/c/abc-123"
@@ -172,6 +172,15 @@ class TestImageSourceAndAffinity(unittest.TestCase):
         # Simulate worker 0 already working on ep1
         runner.workers[0] = {"episode_id": self.ep1, "project_id": self.proj_id}
 
+        # Default (affinity OFF): worker 1 CAN claim a second job from the same episode for full parallelism
+        claimed_parallel = runner._claim(idx=1)
+        self.assertIsNotNone(claimed_parallel)
+        self.assertIn(claimed_parallel["id"], (j1_ep1, j2_ep1))
+
+        # Reset claimed job back to queued and test affinity ON explicitly
+        db.ex("UPDATE jobs SET state='queued' WHERE id=?", (claimed_parallel["id"],))
+        db.set_settings({"episode_account_affinity": True})
+
         # With affinity ON, worker 1 must skip ep1's second job and claim ep2 instead
         claimed = runner._claim(idx=1)
         self.assertIsNotNone(claimed)
@@ -181,14 +190,9 @@ class TestImageSourceAndAffinity(unittest.TestCase):
         runner.workers[1] = {"episode_id": self.ep2, "project_id": self.proj_id}
         self.assertIsNone(runner._claim(idx=0))
 
-        # With affinity OFF, ep1's second job can be claimed concurrently
-        db.set_settings({"episode_account_affinity": False})
-        claimed_no_aff = runner._claim(idx=1)
-        self.assertIsNotNone(claimed_no_aff)
-        self.assertIn(claimed_no_aff["id"], (j1_ep1, j2_ep1))
-
     def test_process_prefers_episode_account_saves_chat_url_and_fails_over(self):
         # Ep1 previously completed plan 1 on AcctTwo (lower priority than AcctOne!)
+        db.set_settings({"episode_account_affinity": True})
         self._add_plan_image_job(self.ep1, 1, status="done", account_id=self.acct2, chat_url="https://chatgpt.com/c/old")
         _, iid2, jid2 = self._add_plan_image_job(self.ep1, 2, status="pending")
         job2 = db.one("SELECT * FROM jobs WHERE id=?", (jid2,))

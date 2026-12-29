@@ -125,7 +125,35 @@ class QueueRunner:
         self._worker_account_last_used: dict[int, float] = {}
         self._idle_reap_sec: float = 300.0
         self._inflight_qa: dict[int, set[asyncio.Task]] = {}
+        self._consec_errors: dict[int, int] = {}
         self.log: list[str] = []
+
+    def recover_stale_jobs(self) -> int:
+        """Reset orphaned 'running' jobs/images left behind by an unclean restart."""
+        affected: list[tuple[int, int]] = []
+        with db._lock:
+            rows = db.q(
+                "SELECT DISTINCT p.id AS plan_id, p.episode_id "
+                "FROM jobs j JOIN images i ON i.id=j.image_id JOIN plans p ON p.id=i.plan_id "
+                "WHERE j.state='running' OR i.status='running'"
+            )
+            if not rows:
+                n_img = db.q(
+                    "SELECT DISTINCT p.id AS plan_id, p.episode_id "
+                    "FROM images i JOIN plans p ON p.id=i.plan_id WHERE i.status='running'"
+                )
+                rows = n_img
+            n_jobs = db.ex("UPDATE jobs SET state='queued', run_after=NULL WHERE state='running'")
+            db.ex("UPDATE images SET status='pending' WHERE status='running'")
+            affected = [(int(r["plan_id"]), int(r["episode_id"])) for r in rows]
+        for pid, eid in affected:
+            try:
+                refresh_status(pid, eid, runner_inst=self)
+            except Exception:
+                pass
+        if affected or n_jobs:
+            self._log(f"بازیابی خودکار کارهای ناتمام پس از ریستارت ({len(affected)} پلان).")
+        return len(affected)
 
     def has_inflight_qa(self, episode_id: int) -> bool:
         tasks = self._inflight_qa.get(int(episode_id))
@@ -259,6 +287,7 @@ class QueueRunner:
                                 prefer_override: int | None = None):
         """Run op on an available account. With lease=True the account is reserved
         for this call so parallel workers never share one ChatGPT/Gemini account."""
+        tried_failed_accounts: set[int] = set()
         while True:
             settings = db.get_settings()
             if settings_override:
@@ -278,8 +307,11 @@ class QueueRunner:
             if prov_name == "mock" and not pool.list_accounts("api"):
                 acct = None
             else:
-                exclude = self._busy if lease else set()
+                base_exclude = self._busy if lease else set()
+                exclude = base_exclude | tried_failed_accounts
                 acct = pool.pick(pname, prefer, exclude=exclude, only=only, allowed=allowed)
+                if acct is None and tried_failed_accounts:
+                    acct = pool.pick(pname, prefer, exclude=base_exclude, only=only, allowed=allowed)
                 if acct is None:
                     if pool.pick(pname, prefer, only=only, allowed=allowed):   # free accounts exist but busy
                         await asyncio.sleep(1)
@@ -302,6 +334,7 @@ class QueueRunner:
                 result = await op(prov)
                 if acct:
                     pool.mark_ok(aid)
+                    self._consec_errors[int(aid)] = 0
                 return result, acct
             except RateLimitError as e:
                 if not acct:
@@ -350,6 +383,7 @@ class QueueRunner:
             except ProviderError as e:
                 if acct:
                     pool.mark_failure(aid, str(e))
+                    self._consec_errors[int(aid)] = self._consec_errors.get(int(aid), 0) + 1
                 if prov_name == "web" and acct:
                     p = self._providers.pop(key, None)
                     if p:
@@ -357,6 +391,26 @@ class QueueRunner:
                             await p.close()
                         except Exception:
                             pass
+                    low_msg = str(e).lower()
+                    should_restart = self._consec_errors.get(int(aid), 0) >= 2 or any(
+                        k in low_msg for k in ("زمان مقرر", "timeout", "پاسخ نداد", "قطع شد", "کادر پرامپت", "بدون قابلیت اتصال", "زمان کل")
+                    )
+                    if should_restart:
+                        try:
+                            from ..providers.web_provider import restart_browser
+
+                            await restart_browser(acct)
+                            self._consec_errors[int(aid)] = 0
+                            self._log(f"ریستارت خودکار مرورگر اکانت «{acct['name']}» پس از خطا/توقف.")
+                        except Exception:
+                            pass
+                if settings.get("auto_switch_account", True) and aid is not None and int(aid) not in tried_failed_accounts:
+                    tried_failed_accounts.add(int(aid))
+                    alt_exclude = (self._busy if lease else set()) | tried_failed_accounts
+                    alt = pool.pick(pname, exclude=alt_exclude, only=only, allowed=allowed)
+                    if alt is not None:
+                        self._log(f"سوییچ خودکار از اکانت «{acct['name']}» به «{alt['name']}» پس از خطای موقت.")
+                        continue
                 raise
             finally:
                 if prov_name == "web" and aid is not None:
@@ -424,7 +478,7 @@ class QueueRunner:
     def _claim(self, idx: int = 0) -> dict | None:
         s = db.get_settings()
         now_ts = db.now()
-        affinity = bool(s.get("episode_account_affinity", True))
+        affinity = bool(s.get("episode_account_affinity", False))
         with db._lock:
             active_eps = (
                 {int(w["episode_id"]) for w in self.workers.values() if w.get("episode_id") is not None}
@@ -628,6 +682,18 @@ class QueueRunner:
                         )
             elif regen_hint:
                 subject = f"{subject}\n[QA Fix required: {regen_hint}]"
+            if base_refs:
+                try:
+                    from . import visual_qa as _vqa
+
+                    if _vqa.is_monochrome_ref_set(base_refs):
+                        subject = (
+                            f"{subject}\n"
+                            "[COLOR LOCK: Strictly black-and-white monochrome ink line art on a pure white background "
+                            "matching the attached style references — ZERO color, no colored fills, no shading tints.]"
+                        )
+                except Exception:
+                    pass
             rule_query = " ".join(
                 part for part in (
                     str(plan.get("narration") or "").strip(),
@@ -661,7 +727,7 @@ class QueueRunner:
             }
             eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
             ep_prefer_acct: int | None = None
-            if settings.get("episode_account_affinity", True):
+            if settings.get("episode_account_affinity", False):
                 prev_im = db.one(
                     "SELECT i.account_id FROM images i "
                     "JOIN plans p ON p.id=i.plan_id "
@@ -787,29 +853,37 @@ class QueueRunner:
                 base_ref_paths=base_ref_paths,
                 extra_ref_paths=extra_ref_paths,
             )
-            if settings.get("qa_auto_regen", False):
-                min_score = float(settings.get("qa_min_score") or 6.0)
-                if float(qa.get("score") or 0.0) < min_score:
-                    row = db.one("SELECT qa_retries, review, status, version FROM images WHERE id=?", (image_id,))
-                    retries = int((row or {}).get("qa_retries") or 0)
-                    version_ok = expected_version is None or (
-                        row is not None and int(row.get("version") or 0) == int(expected_version)
+            is_color_leak = "color_in_monochrome_project" in (qa.get("issues") or [])
+            min_score = float(settings.get("qa_min_score") or 6.0)
+            should_auto_regen = is_color_leak or (
+                bool(settings.get("qa_auto_regen", False)) and float(qa.get("score") or 0.0) < min_score
+            )
+            if should_auto_regen:
+                row = db.one("SELECT qa_retries, review, status, version FROM images WHERE id=?", (image_id,))
+                retries = int((row or {}).get("qa_retries") or 0)
+                version_ok = expected_version is None or (
+                    row is not None and int(row.get("version") or 0) == int(expected_version)
+                )
+                if (
+                    row
+                    and row.get("review") == "pending"
+                    and row.get("status") == "done"
+                    and version_ok
+                    and retries < 1
+                ):
+                    db.ex("UPDATE images SET qa_retries=qa_retries+1 WHERE id=?", (image_id,))
+                    enqueue_regenerate(
+                        image_id,
+                        fix_hint=str(qa.get("fix_hint") or ""),
+                        hint_source="qa",
+                        priority=0,
                     )
-                    if (
-                        row
-                        and row.get("review") == "pending"
-                        and row.get("status") == "done"
-                        and version_ok
-                        and retries < 1
-                    ):
-                        db.ex("UPDATE images SET qa_retries=qa_retries+1 WHERE id=?", (image_id,))
-                        enqueue_regenerate(
-                            image_id,
-                            fix_hint=str(qa.get("fix_hint") or ""),
-                            hint_source="qa",
-                            priority=0,
+                    self.kick()
+                    if is_color_leak:
+                        self._log(
+                            f"ناظر بصری: تشخیص رنگ در پروژه سیاه‌وسفید — بازتولید خودکار تصویر #{image_id}"
                         )
-                        self.kick()
+                    else:
                         self._log(
                             f"ناظر بصری: نمره پایین ({qa['score']}/10) — بازتولید خودکار تصویر #{image_id}"
                         )
