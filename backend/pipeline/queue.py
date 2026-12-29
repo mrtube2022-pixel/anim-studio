@@ -488,7 +488,7 @@ class QueueRunner:
     def _claim(self, idx: int = 0) -> dict | None:
         s = db.get_settings()
         now_ts = db.now()
-        affinity = bool(s.get("episode_account_affinity", False))
+        affinity = bool(s.get("episode_single_account_lock", False))
         with db._lock:
             active_eps = (
                 {int(w["episode_id"]) for w in self.workers.values() if w.get("episode_id") is not None}
@@ -737,7 +737,7 @@ class QueueRunner:
             }
             eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
             ep_prefer_acct: int | None = None
-            if settings.get("episode_account_affinity", False):
+            if settings.get("episode_single_account_lock", False):
                 prev_im = db.one(
                     "SELECT i.account_id FROM images i "
                     "JOIN plans p ON p.id=i.plan_id "

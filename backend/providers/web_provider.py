@@ -676,6 +676,65 @@ class WebProvider(ChatGPTProvider):
                 return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
         return None
 
+    def _match_transient_upload_error(self, text: str) -> str | None:
+        low = (text or "").lower()
+        if not low.strip():
+            return None
+        markers = (
+            "trouble processing uploads",
+            "having trouble processing",
+            "failed to upload",
+            "error uploading",
+            "unable to process upload",
+            "something went wrong while uploading",
+        )
+        for s in markers:
+            idx = low.find(s)
+            if idx != -1:
+                return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+        return None
+
+    def _is_generating_image_status(self, reply_text: str) -> bool:
+        low = (reply_text or "").strip().lower()
+        if not low or len(low) >= 160:
+            return False
+        markers = (
+            "creating image",
+            "generating image",
+            "getting started",
+            "creating your image",
+            "making image",
+            "در حال ساخت تصویر",
+            "در حال تولید تصویر",
+        )
+        return any(m in low for m in markers)
+
+    async def _has_pending_image_preview(self, page) -> bool:
+        try:
+            return bool(
+                await asyncio.wait_for(
+                    page.evaluate(
+                        """() => {
+                            const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]';
+                            const nodes = document.querySelectorAll(asstSel);
+                            if (!nodes.length) return false;
+                            const last = nodes[nodes.length - 1];
+                            if (last.querySelector('[role="progressbar"], .animate-spin, [data-testid*="image-gen"]')) return true;
+                            for (const im of last.querySelectorAll('img')) {
+                                if (!im.complete) return true;
+                                const flt = (getComputedStyle(im).filter || '');
+                                const m = flt.match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
+                                if (m && parseFloat(m[1]) > 1) return true;
+                            }
+                            return false;
+                        }"""
+                    ),
+                    timeout=5.0,
+                )
+            )
+        except Exception:
+            return False
+
     def _match_rate_limit(self, text: str) -> str | None:
         low = (text or "").lower()
         for s in self.sel["rate_limit_markers"]:
@@ -713,6 +772,11 @@ class WebProvider(ChatGPTProvider):
                 raise PolicyRefusalError(f"رد درخواست به دلیل قوانین محتوا: {refusal}")
         # Scan only alerts/toasts and the latest assistant message (never user prompt or old sidebar)
         scoped = await self._alert_and_last_reply_text(page)
+        # Transient upload server hiccups often say "try again later" — classify as ProviderError,
+        # NOT a 30-minute RateLimitError, so healthy accounts aren't falsely locked out.
+        up_err = self._match_transient_upload_error(scoped)
+        if up_err:
+            raise ProviderError(f"خطای موقت آپلود در ChatGPT: {up_err}")
         snippet = self._match_rate_limit(scoped)
         if snippet:
             raise RateLimitError(f"محدودیت ChatGPT: {snippet}")
@@ -744,7 +808,13 @@ class WebProvider(ChatGPTProvider):
             is_multi = bool(await inp.evaluate("el => !!el.multiple"))
         except Exception:
             pass
-        if is_multi or len(valid) <= 1:
+        if is_multi and len(valid) > 2:
+            # Upload in gentle chunks of 2 to avoid ChatGPT transient upload-processing errors
+            for i in range(0, len(valid), 2):
+                await inp.set_input_files(valid[i: i + 2])
+                if i + 2 < len(valid):
+                    await page.wait_for_timeout(350)
+        elif is_multi or len(valid) <= 1:
             await inp.set_input_files(valid)
         else:
             for fpath in valid:
@@ -940,12 +1010,14 @@ class WebProvider(ChatGPTProvider):
                             if (!img.complete || img.naturalWidth < 256 || img.naturalHeight < 256) continue;
                             const rect = img.getBoundingClientRect();
                             const st = getComputedStyle(img);
-                            if (rect.width < 100 || rect.height < 100 || parseFloat(st.opacity || '1') < 0.9 || st.visibility === 'hidden') continue;
+                            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.9) continue;
+                            const smallBoxOk = img.naturalWidth >= 384 && img.naturalHeight >= 256;
+                            if ((rect.width < 100 || rect.height < 100) && !smallBoxOk) continue;
                             const blurMatch = (st.filter || '').match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
                             if (blurMatch && parseFloat(blurMatch[1]) > 1) continue;
                             const inAsst = !!img.closest(asstSel);
                             const altOk = /generated|image|تصویر|dalle/i.test(img.alt || '');
-                            const srcOk = /oaiusercontent|estuary\\/content|^blob:/i.test(curSrc);
+                            const srcOk = /oaiusercontent|files\\.oaiusercontent|estuary\\/content|backend-api\\/estuary|chatgpt\\.com\\/backend-api|^blob:/i.test(curSrc);
                             if (inAsst || altOk || srcOk) {
                                 last = { src: curSrc, width: img.naturalWidth, height: img.naturalHeight };
                             }
@@ -1560,6 +1632,7 @@ class WebProvider(ChatGPTProvider):
             deadline = time.time() + timeout
             last_src, stable_since = None, 0.0
             finished_no_img_since: float | None = None
+            nudged_text_reply = False
             retries_clicked = 0
             while time.time() < deadline:
                 await self._check_blockers(page)
@@ -1593,16 +1666,44 @@ class WebProvider(ChatGPTProvider):
                         finished_no_img_since = None
                         continue
                     reply = await self._extract_last_assistant_text(page)
-                    if not streaming and reply.strip():
-                        # Fail fast on content policy refusal (no 20s wait or blind retries)
+                    if self._is_generating_image_status(reply) or await self._has_pending_image_preview(page):
+                        finished_no_img_since = None
+                    elif not streaming and reply.strip():
+                        # Fail fast on content policy refusal / transient upload error / rate limit
                         refusal = self._match_policy_refusal(reply)
                         if refusal:
                             raise PolicyRefusalError(f"رد درخواست به دلیل قوانین محتوا: {refusal}")
+                        up_err = self._match_transient_upload_error(reply)
+                        if up_err:
+                            raise ProviderError(f"خطای موقت آپلود در ChatGPT: {up_err}")
                         if self._match_rate_limit(reply):
                             raise RateLimitError(f"محدودیت ChatGPT: {reply[:220]}")
                         finished_no_img_since = finished_no_img_since or time.time()
-                        if time.time() - finished_no_img_since > 20:
+                        elapsed_no_img = time.time() - finished_no_img_since
+                        if not nudged_text_reply and elapsed_no_img > 10:
+                            nudged_text_reply = True
+                            finished_no_img_since = None
+                            self._log_project_note("پاسخ متنی بدون تصویر در ChatGPT؛ ارسال دستور مستقیم ساخت تصویر...")
+                            try:
+                                await self._send(
+                                    page,
+                                    "Generate the image now directly based on the prompt and attached references.",
+                                    None,
+                                )
+                            except Exception:
+                                pass
+                        elif nudged_text_reply and elapsed_no_img > 20:
                             dbg = await self._save_debug_screenshot(page, "no_image")
+                            try:
+                                from .. import diag_log
+
+                                diag_log.append_log(
+                                    f"web_no_image acct#{self.account['id']} ({self.account['name']}): {reply[:240]} (shot={dbg})",
+                                    level="ERROR",
+                                    source="web",
+                                )
+                            except Exception:
+                                pass
                             raise ProviderError(
                                 f"پاسخ ChatGPT بدون تصویر تمام شد: {reply[:240]}" + (f" (اسکرین‌شات: {dbg})" if dbg else "")
                             )

@@ -85,28 +85,66 @@ import re
 _FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _to_24h(hr: int, ap: str | None) -> int:
+    if ap == "pm" and hr < 12:
+        return hr + 12
+    if ap == "am" and hr == 12:
+        return 0
+    return hr
+
+
 def parse_retry_after_sec(text: str) -> int | None:
     """Extract wait duration in seconds from API/ChatGPT English or Persian rate-limit messages."""
     if not text:
         return None
     t = text.translate(_FA_DIGITS).lower()
-    # e.g. "2 hours 15 minutes", "1h 30m", "45 minutes", "90 seconds", "30s", "۲ ساعت و ۱۵ دقیقه"
+    now_dt = datetime.now()
+    # 1) Relative duration: e.g. "2 hours 15 minutes", "1h 30m", "45 minutes", "90 seconds", "۲ ساعت و ۱۵ دقیقه"
     h = re.search(r"(\d+)\s*(?:hours?|hrs?|h\b|ساعت)", t)
     m = re.search(r"(\d+)\s*(?:minutes?|mins?|m\b|دقیقه)", t)
     s = re.search(r"(\d+)\s*(?:seconds?|secs?|s\b|ثانیه)", t)
     total = (int(h.group(1)) * 3600 if h else 0) + (int(m.group(1)) * 60 if m else 0) + (int(s.group(1)) if s else 0)
     if total > 0:
         return total
-    # e.g. "after 3:45 PM" or "at 14:30"
-    tm = re.search(r"(?:after|at|until)\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t)
-    if tm:
-        hr, mn, ap = int(tm.group(1)), int(tm.group(2)), tm.group(3)
-        if ap == "pm" and hr < 12:
-            hr += 12
-        elif ap == "am" and hr == 12:
-            hr = 0
+    # 2) Month + day + time: e.g. "try again dec 29, 1:49 pm", "try again dec 30, 9:06 am", "after dec 30 at 9:06 am"
+    md = re.search(
+        r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(?:at\s+)?)(\d{1,2}):(\d{2})(?:\s*(am|pm))?",
+        t,
+    )
+    if md:
+        mon = _MONTHS.get(md.group(1)[:4] if md.group(1).startswith("sept") else md.group(1)[:3])
+        day = int(md.group(2))
+        hr = _to_24h(int(md.group(3)), md.group(5))
+        mn = int(md.group(4))
+        if mon and 1 <= day <= 31 and 0 <= hr <= 23 and 0 <= mn <= 59:
+            try:
+                target = datetime(now_dt.year, mon, day, hr, mn, 0)
+                if (now_dt - target).total_seconds() > 12 * 3600:
+                    target = datetime(now_dt.year + 1, mon, day, hr, mn, 0)
+                if target > now_dt:
+                    return max(60, min(7 * 86400, int((target - now_dt).total_seconds())))
+            except ValueError:
+                pass
+    # 3) Tomorrow at HH:MM am/pm
+    tmr = re.search(r"tomorrow(?:\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t)
+    if tmr:
+        hr = _to_24h(int(tmr.group(1)), tmr.group(3))
+        mn = int(tmr.group(2))
         if 0 <= hr <= 23 and 0 <= mn <= 59:
-            now_dt = datetime.now()
+            target = (now_dt + timedelta(days=1)).replace(hour=hr, minute=mn, second=0, microsecond=0)
+            return max(60, min(7 * 86400, int((target - now_dt).total_seconds())))
+    # 4) Time only: e.g. "after 3:45 PM", "at 14:30", "try again at 1:49 pm"
+    tm = re.search(r"(?:after|at|until|try again(?:\s+at)?)\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?", t)
+    if tm:
+        hr = _to_24h(int(tm.group(1)), tm.group(3))
+        mn = int(tm.group(2))
+        if 0 <= hr <= 23 and 0 <= mn <= 59:
             target = now_dt.replace(hour=hr, minute=mn, second=0, microsecond=0)
             if target <= now_dt:
                 target += timedelta(days=1)

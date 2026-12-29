@@ -36,7 +36,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "cooldown_minutes": 30,       # fallback cooldown if provider doesn't give exact reset time
     "auto_switch_account": True,
     "auto_resume_after_limit": True,
-    "episode_account_affinity": False,  # when True, pins each episode to one account (disables multi-account parallelism within one episode)
+    "episode_single_account_lock": False,  # when True, pins each episode to one account (disables multi-account parallelism within one episode)
     "api_text_model": "gpt-4.1",
     "api_image_model": "gpt-image-1",
     "api_image_quality": "medium",

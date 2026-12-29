@@ -8,6 +8,7 @@ import threading
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 import logging
+import os
 from pathlib import Path
 
 from .config import DATA_DIR
@@ -42,8 +43,10 @@ def _get_logger() -> logging.Logger:
         return lg
 
 
-def append_log(message: str, level: str = "INFO", source: str = "queue") -> None:
+def append_log(message: str, level: str = "INFO", source: str = "queue", *, force: bool = False) -> None:
     """Append one clean line to data/logs/app.log without ever raising."""
+    if not force and (os.environ.get("DECOUPAGE_TEST_MODE") == "1" or "unittest" in sys.modules):
+        return
     try:
         lg = _get_logger()
         clean = " ".join(str(message or "").splitlines()).strip()[:1200]

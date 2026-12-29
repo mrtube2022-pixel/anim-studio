@@ -257,6 +257,77 @@ class TestStabilitySpeedStyle(unittest.TestCase):
         ok2 = asyncio.run(prov._try_mention_file(fake_page, fake_box, "ref_1_abc123.jpg", timeout_sec=0.35))
         self.assertTrue(ok2)
 
+    def test_parse_retry_after_sec_chatgpt_dates(self):
+        from datetime import datetime
+        from backend.providers import account_pool as pool
+
+        now = datetime.now()
+        # Dec 29 / Dec 30 style date parsing (use a future date relative to now)
+        msg_tmr = "try again tomorrow at 9:06 am"
+        sec_tmr = pool.parse_retry_after_sec(msg_tmr)
+        self.assertIsNotNone(sec_tmr)
+        self.assertGreater(sec_tmr, 3600)
+        self.assertLessEqual(sec_tmr, 48 * 3600)
+
+        msg_time = "try again at 11:59 pm"
+        sec_time = pool.parse_retry_after_sec(msg_time)
+        self.assertIsNotNone(sec_time)
+        self.assertGreaterEqual(sec_time, 60)
+
+        # Month + day + time format matching exact ChatGPT attachment limit banner
+        from datetime import timedelta
+        future_dt = now + timedelta(days=2)
+        mon_abbr = future_dt.strftime("%b").lower()
+        msg_md = f"you've reached the limit for file attachments upgrade to add more now, or try again {mon_abbr} {future_dt.day}, 9:06 am"
+        sec_md = pool.parse_retry_after_sec(msg_md)
+        self.assertIsNotNone(sec_md)
+        self.assertGreater(sec_md, 12 * 3600)
+        self.assertLess(sec_md, 5 * 86400)
+
+    def test_transient_upload_error_is_not_rate_limit(self):
+        from backend.providers.base import RateLimitError
+
+        acct = {"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "prof2")}
+        prov = WebProvider(acct, {"web_reuse_refs_in_chat": True})
+
+        msg_transient = "we're having trouble processing uploads right now. please try again later"
+        self.assertIsNotNone(prov._match_transient_upload_error(msg_transient))
+
+        msg_limit = "you've reached the limit for file attachments upgrade to add more now, or try again dec 30, 9:06 am"
+        self.assertIsNone(prov._match_transient_upload_error(msg_limit))
+        self.assertIsNotNone(prov._match_rate_limit(msg_limit))
+
+        # Verify _check_blockers raises ProviderError (NOT RateLimitError) for transient upload errors
+        fake_page = MagicMock()
+        fake_page.is_closed = MagicMock(return_value=False)
+        fake_page.url = "https://chatgpt.com/c/abc"
+        fake_page.title = AsyncMock(return_value="ChatGPT")
+        fake_loc = MagicMock()
+        fake_loc.count = AsyncMock(return_value=0)
+        fake_page.locator = MagicMock(return_value=fake_loc)
+        prov._body_text = AsyncMock(return_value=msg_transient)
+        prov._extract_last_assistant_text = AsyncMock(return_value="")
+        prov._alert_and_last_reply_text = AsyncMock(return_value=msg_transient)
+
+        with self.assertRaises(ProviderError) as ctx:
+            asyncio.run(prov._check_blockers(fake_page))
+        self.assertNotIsInstance(ctx.exception, RateLimitError)
+
+        # Verify real attachment limit still raises RateLimitError
+        prov._body_text = AsyncMock(return_value=msg_limit)
+        prov._alert_and_last_reply_text = AsyncMock(return_value=msg_limit)
+        with self.assertRaises(RateLimitError):
+            asyncio.run(prov._check_blockers(fake_page))
+
+    def test_is_generating_image_status(self):
+        acct = {"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "prof3")}
+        prov = WebProvider(acct, {})
+        self.assertTrue(prov._is_generating_image_status("Creating image..."))
+        self.assertTrue(prov._is_generating_image_status("Getting started"))
+        self.assertTrue(prov._is_generating_image_status("در حال ساخت تصویر..."))
+        self.assertFalse(prov._is_generating_image_status("Here is a long explanation about why I could not do that. " * 5))
+        self.assertFalse(prov._is_generating_image_status("Sure! What style would you prefer?"))
+
 
 if __name__ == "__main__":
     unittest.main()

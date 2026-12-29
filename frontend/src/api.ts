@@ -30,7 +30,7 @@ export interface Settings {
   cooldown_minutes: number;
   auto_switch_account: boolean;
   auto_resume_after_limit: boolean;
-  episode_account_affinity?: boolean;
+  episode_single_account_lock?: boolean;
   api_text_model: string;
   api_image_model: string;
   api_image_quality: "low" | "medium" | "high" | "auto";
