@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import mimetypes
 import os
@@ -12,6 +13,7 @@ import sys
 import time
 import uuid
 import webbrowser
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -27,7 +29,16 @@ from . import db, imaging, mcp_server, skill_loader
 from .config import COVERS_DIR, DATA_DIR, DB_PATH, FONTS_DIR, FRONTEND_DIST, PLACEHOLDER, PROFILES_DIR, PROMPT_FILE, REFS_DIR, ROOT, SAMPLE_IMAGES_DIR, SAMPLES_DIR
 from .pipeline import audio_align, decoupage, excel_io, premiere, storage, video_gen
 from .pipeline.prompt import add_feedback_rule, build_image_prompt
-from .pipeline.queue import NoAccount, QueuePaused, enqueue_episode, enqueue_regenerate, runner
+from .pipeline.queue import (
+    NoAccount,
+    QueuePaused,
+    _norm_asset_key,
+    _normalize_match_text,
+    enqueue_episode,
+    enqueue_regenerate,
+    runner,
+    select_plan_characters,
+)
 from .providers import account_pool as pool
 
 LOAD_REPORT: dict = {}
@@ -371,10 +382,24 @@ def delete_project(pid: int):
         if sdir.exists():
             shutil.rmtree(sdir, ignore_errors=True)
     db.ex("DELETE FROM episode_samples WHERE project_id=?", (pid,))
+    for srow in db.q("SELECT id FROM series WHERE project_id=?", (pid,)):
+        sdir = REFS_DIR / f"series_{srow['id']}"
+        if sdir.exists():
+            shutil.rmtree(sdir, ignore_errors=True)
+        db.ex("DELETE FROM series_assets WHERE series_id=?", (srow["id"],))
+    db.ex("DELETE FROM series WHERE project_id=?", (pid,))
+    for eprow in db.q("SELECT id FROM episodes WHERE project_id=?", (pid,)):
+        edir = REFS_DIR / f"episode_{eprow['id']}"
+        if edir.exists():
+            shutil.rmtree(edir, ignore_errors=True)
     db.ex("DELETE FROM episodes WHERE project_id=?", (pid,))
+    db.ex("DELETE FROM project_assets WHERE project_id=?", (pid,))
     db.ex("DELETE FROM assets WHERE project_id=?", (pid,))
     db.ex("DELETE FROM rules WHERE project_id=?", (pid,))
     db.ex("DELETE FROM projects WHERE id=?", (pid,))
+    pcdir = REFS_DIR / f"project_{pid}_chars"
+    if pcdir.exists():
+        shutil.rmtree(pcdir, ignore_errors=True)
     if pid != 1:
         rdir = REFS_DIR / f"project_{pid}"
         if rdir.exists():
@@ -1546,12 +1571,95 @@ def episode_full(eid: int) -> dict:
         ep["series_name"] = ""
         ep["series_assets"] = []
     ep["characters"] = _load_episode_characters(eid)
+    ep["project_assets"] = _load_project_assets(int(ep.get("project_id") or 1), include_path=False)
+    try:
+        eff_chars = _load_effective_episode_characters(eid)
+        if eff_chars:
+            for p in plans:
+                matched = select_plan_characters(eff_chars, p, plans)
+                p["matched_characters"] = [
+                    {
+                        "name": c.get("name") or "",
+                        "tag": (c.get("tag") or c.get("english_tag") or "").strip().lstrip("@#"),
+                        "scope": c.get("scope") or "episode",
+                        "kind": c.get("kind") or "character",
+                    }
+                    for c in matched
+                ]
+        else:
+            for p in plans:
+                p["matched_characters"] = []
+    except Exception:
+        for p in plans:
+            p.setdefault("matched_characters", [])
     return ep
+
+
+_GENERIC_MANUAL_ONLY_NAMES = {
+    "مرد",
+    "مردم",
+    "زن",
+    "سرباز",
+    "پلیس",
+    "پلیس امریکایی",
+    "پلیس هیکلی",
+    "سرباز هیکلی",
+    "مردم سیاهپوست",
+}
+
+
+def _clean_upload_stem(filename: str) -> str:
+    raw = Path(filename or "character.png").name
+    stem = re.sub(r"(?:\.(?:png|jpe?g|webp))+$", "", raw, flags=re.I)
+    stem = re.sub(r"[\s_]+", " ", stem).strip()
+    return stem or "کاراکتر"
+
+
+def _parse_bool_form(val: Any, default: bool = True) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    if s in ("0", "false", "no", "off"):
+        return False
+    if s in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
+def _load_project_assets(pid: int, include_path: bool = False) -> list[dict]:
+    rows = db.q(
+        "SELECT id, project_id, kind, name, tag, english_tag, aliases, description, auto_match, path, created_at "
+        "FROM project_assets WHERE project_id=? ORDER BY kind, id",
+        (pid,),
+    )
+    out = []
+    for r in rows:
+        p = Path(r.get("path") or "")
+        item = {
+            "id": r["id"],
+            "project_id": r["project_id"],
+            "kind": r.get("kind") or "character",
+            "scope": "project",
+            "name": r["name"],
+            "tag": r.get("tag") or "",
+            "english_tag": r.get("english_tag") or "",
+            "aliases": r.get("aliases") or "",
+            "description": r.get("description") or "",
+            "auto_match": bool(int(r.get("auto_match", 1) if r.get("auto_match") is not None else 1)),
+            "url": f"/api/project_assets/{r['id']}/file" if p.is_file() else "",
+            "created_at": r.get("created_at") or "",
+        }
+        if include_path:
+            item["path"] = r.get("path") or ""
+        out.append(item)
+    return out
 
 
 def _load_series_assets(sid: int) -> list[dict]:
     rows = db.q(
-        "SELECT id, series_id, kind, name, tag, english_tag, description, path, created_at "
+        "SELECT id, series_id, kind, name, tag, english_tag, aliases, description, auto_match, path, created_at "
         "FROM series_assets WHERE series_id=? ORDER BY kind, id",
         (sid,),
     )
@@ -1566,7 +1674,9 @@ def _load_series_assets(sid: int) -> list[dict]:
             "name": r["name"],
             "tag": r.get("tag") or "",
             "english_tag": r.get("english_tag") or "",
+            "aliases": r.get("aliases") or "",
             "description": r.get("description") or "",
+            "auto_match": bool(int(r.get("auto_match", 1) if r.get("auto_match") is not None else 1)),
             "path": r.get("path") or "",
             "url": f"/api/series_assets/{r['id']}/file" if p.is_file() else "",
             "created_at": r.get("created_at") or "",
@@ -1615,7 +1725,7 @@ def _series_full(sid: int) -> dict:
 
 def _load_episode_characters(eid: int) -> list[dict]:
     rows = db.q(
-        "SELECT id, episode_id, name, tag, english_tag, description, path, created_at "
+        "SELECT id, episode_id, name, tag, english_tag, aliases, description, auto_match, path, created_at "
         "FROM episode_characters WHERE episode_id=? ORDER BY id",
         (eid,),
     )
@@ -1630,7 +1740,9 @@ def _load_episode_characters(eid: int) -> list[dict]:
             "name": r["name"],
             "tag": r.get("tag") or "",
             "english_tag": r.get("english_tag") or "",
+            "aliases": r.get("aliases") or "",
             "description": r.get("description") or "",
+            "auto_match": bool(int(r.get("auto_match", 1) if r.get("auto_match") is not None else 1)),
             "url": f"/api/episode_characters/{r['id']}/file" if p.is_file() else "",
             "created_at": r.get("created_at") or "",
         })
@@ -1638,23 +1750,31 @@ def _load_episode_characters(eid: int) -> list[dict]:
 
 
 def _load_effective_episode_characters(eid: int) -> list[dict]:
-    """Return episode-specific characters plus inherited series characters/objects (deduped by tag)."""
-    ep = db.one("SELECT series_id FROM episodes WHERE id=?", (eid,))
+    """Return episode > series > project characters/objects (deduped via normalized key)."""
+    ep = db.one("SELECT project_id, series_id FROM episodes WHERE id=?", (eid,))
+    pid = int(ep.get("project_id") or 1) if ep else 1
     combined: list[dict] = []
     seen_tags: set[str] = set()
     for r in db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (eid,)):
-        tk = (r.get("english_tag") or r.get("tag") or r.get("name") or "").strip().lstrip("@#").lower()
+        tk = _norm_asset_key(r)
         if tk:
             seen_tags.add(tk)
         combined.append({**r, "kind": "character", "scope": "episode"})
     if ep and ep.get("series_id"):
         for sa in db.q("SELECT * FROM series_assets WHERE series_id=? ORDER BY kind, id", (int(ep["series_id"]),)):
-            tk = (sa.get("english_tag") or sa.get("tag") or sa.get("name") or "").strip().lstrip("@#").lower()
+            tk = _norm_asset_key(sa)
             if tk and tk in seen_tags:
                 continue
             if tk:
                 seen_tags.add(tk)
             combined.append({**sa, "scope": "series"})
+    for pa in db.q("SELECT * FROM project_assets WHERE project_id=? ORDER BY kind, id", (pid,)):
+        tk = _norm_asset_key(pa)
+        if tk and tk in seen_tags:
+            continue
+        if tk:
+            seen_tags.add(tk)
+        combined.append({**pa, "scope": "project"})
     return combined
 
 
@@ -1880,10 +2000,12 @@ async def create_episode(body: EpisodeIn):
         if runner.paused and (eff_text_prov == "mock" or pool.pick(pname, allowed=allowed)):
             runner.resume()
         async def _run_decoupage():
+            eff_chars = _load_effective_episode_characters(eid)
             return await runner.run_with_failover(
                 lambda p: decoupage.auto_decoupage(
                     p, body.text, limit, wps=wps, total_sec=audio_sec, project_id=pid,
                     directing_style=style, exclude_episode_id=eid, return_analysis=True,
+                    characters=eff_chars,
                 ),
                 allowed=allowed,
                 provider_override=eff_text_prov,
@@ -2064,11 +2186,13 @@ async def redecoupage_episode(eid: int, body: RedecoupageIn):
         if runner.paused and (eff_text_prov == "mock" or pool.pick(pname, allowed=allowed)):
             runner.resume()
         async def _run_redo():
+            eff_chars = _load_effective_episode_characters(eid)
             return await runner.run_with_failover(
                 lambda p: decoupage.auto_decoupage(
                     p, source, limit, wps=wps, total_sec=audio_sec, project_id=pid,
                     directing_style=style, feedback=body.feedback or "",
                     exclude_episode_id=eid, return_analysis=True,
+                    characters=eff_chars,
                 ),
                 allowed=allowed,
                 provider_override=eff_text_prov,
@@ -2656,6 +2780,9 @@ def delete_episode(eid: int, files: int = 0):
         err("هنگام ساخت تصویر امکان حذف قسمت نیست؛ ابتدا متوقف کنید.")
     folder = ep.get("folder")
     db.ex("DELETE FROM episodes WHERE id=?", (eid,))
+    ep_char_dir = REFS_DIR / f"episode_{eid}"
+    if ep_char_dir.exists():
+        shutil.rmtree(ep_char_dir, ignore_errors=True)
     if files and folder:
         fp = Path(folder).resolve()
         proj = db.get_project(int(ep.get("project_id") or 1))
@@ -3575,7 +3702,9 @@ async def upload_series_asset(
     name: str = Form(...),
     tag: str = Form(""),
     kind: str = Form("character"),
+    aliases: str = Form(""),
     description: str = Form(""),
+    auto_match: str = Form("true"),
 ):
     if not db.one("SELECT id FROM series WHERE id=?", (sid,)):
         err("مجموعه یافت نشد", 404)
@@ -3595,9 +3724,10 @@ async def upload_series_asset(
     if not data:
         err("فایل تصویر خالی است")
     out.write_bytes(data)
+    am_int = 1 if _parse_bool_form(auto_match, True) else 0
     db.ex(
-        "INSERT INTO series_assets(series_id,kind,name,tag,english_tag,description,path,created_at) VALUES(?,?,?,?,?,?,?,?)",
-        (sid, clean_kind, clean_name, clean_tag, eng_tag, (description or "").strip(), str(out), db.now()),
+        "INSERT INTO series_assets(series_id,kind,name,tag,english_tag,aliases,description,auto_match,path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (sid, clean_kind, clean_name, clean_tag, eng_tag, (aliases or "").strip(), (description or "").strip(), am_int, str(out), db.now()),
     )
     return _series_full(sid)
 
@@ -3606,7 +3736,9 @@ class SeriesAssetUpdateIn(BaseModel):
     name: Optional[str] = None
     tag: Optional[str] = None
     kind: Optional[str] = None
+    aliases: Optional[str] = None
     description: Optional[str] = None
+    auto_match: Optional[bool] = None
 
 
 @app.put("/api/series_assets/{aid}")
@@ -3622,10 +3754,14 @@ def update_series_asset(aid: int, body: SeriesAssetUpdateIn):
         else (row.get("kind") or "character")
     )
     eng_tag = storage.slugify_english(new_tag, fallback=f"{new_kind}_{row['series_id']}")
+    new_aliases = (body.aliases if body.aliases is not None else (row.get("aliases") or "")).strip()
     new_desc = (body.description if body.description is not None else (row.get("description") or "")).strip()
+    new_am = int(row.get("auto_match", 1) if row.get("auto_match") is not None else 1)
+    if body.auto_match is not None:
+        new_am = 1 if body.auto_match else 0
     db.ex(
-        "UPDATE series_assets SET kind=?, name=?, tag=?, english_tag=?, description=? WHERE id=?",
-        (new_kind, new_name, new_tag, eng_tag, new_desc, aid),
+        "UPDATE series_assets SET kind=?, name=?, tag=?, english_tag=?, aliases=?, description=?, auto_match=? WHERE id=?",
+        (new_kind, new_name, new_tag, eng_tag, new_aliases, new_desc, new_am, aid),
     )
     return _series_full(int(row["series_id"]))
 
@@ -3665,7 +3801,9 @@ async def upload_episode_character(
     file: UploadFile = File(...),
     name: str = Form(...),
     tag: str = Form(""),
+    aliases: str = Form(""),
     description: str = Form(""),
+    auto_match: str = Form("true"),
 ):
     if not db.one("SELECT id FROM episodes WHERE id=?", (eid,)):
         err("قسمت یافت نشد", 404)
@@ -3684,9 +3822,10 @@ async def upload_episode_character(
     if not data:
         err("فایل تصویر خالی است")
     out.write_bytes(data)
+    am_int = 1 if _parse_bool_form(auto_match, True) else 0
     db.ex(
-        "INSERT INTO episode_characters(episode_id,name,tag,english_tag,description,path,created_at) VALUES(?,?,?,?,?,?,?)",
-        (eid, clean_name, clean_tag, eng_tag, (description or "").strip(), str(out), db.now()),
+        "INSERT INTO episode_characters(episode_id,name,tag,english_tag,aliases,description,auto_match,path,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (eid, clean_name, clean_tag, eng_tag, (aliases or "").strip(), (description or "").strip(), am_int, str(out), db.now()),
     )
     return episode_full(eid)
 
@@ -3694,7 +3833,9 @@ async def upload_episode_character(
 class EpisodeCharacterUpdateIn(BaseModel):
     name: Optional[str] = None
     tag: Optional[str] = None
+    aliases: Optional[str] = None
     description: Optional[str] = None
+    auto_match: Optional[bool] = None
 
 
 @app.put("/api/episode_characters/{cid}")
@@ -3705,10 +3846,14 @@ def update_episode_character(cid: int, body: EpisodeCharacterUpdateIn):
     new_name = (body.name if body.name is not None else row["name"]).strip() or row["name"]
     new_tag = (body.tag if body.tag is not None else row["tag"]).strip().lstrip("@#") or new_name
     eng_tag = storage.slugify_english(new_tag, fallback=f"char_{row['episode_id']}")
+    new_aliases = (body.aliases if body.aliases is not None else (row.get("aliases") or "")).strip()
     new_desc = (body.description if body.description is not None else (row.get("description") or "")).strip()
+    new_am = int(row.get("auto_match", 1) if row.get("auto_match") is not None else 1)
+    if body.auto_match is not None:
+        new_am = 1 if body.auto_match else 0
     db.ex(
-        "UPDATE episode_characters SET name=?, tag=?, english_tag=?, description=? WHERE id=?",
-        (new_name, new_tag, eng_tag, new_desc, cid),
+        "UPDATE episode_characters SET name=?, tag=?, english_tag=?, aliases=?, description=?, auto_match=? WHERE id=?",
+        (new_name, new_tag, eng_tag, new_aliases, new_desc, new_am, cid),
     )
     return episode_full(int(row["episode_id"]))
 
@@ -3732,6 +3877,303 @@ def get_episode_character_file(cid: int):
     if not row or not row.get("path") or not Path(row["path"]).is_file():
         err("فایل کاراکتر یافت نشد", 404)
     return FileResponse(row["path"], headers={"Cache-Control": "no-cache"})
+
+
+# ---- project-level permanent character / object library --------------------
+@app.get("/api/projects/{pid}/assets")
+def list_project_assets(pid: int):
+    _require_project(pid)
+    return _load_project_assets(pid, include_path=False)
+
+
+@app.post("/api/projects/{pid}/assets")
+async def upload_project_asset(
+    pid: int,
+    file: UploadFile = File(...),
+    name: str = Form(...),
+    tag: str = Form(""),
+    kind: str = Form("character"),
+    aliases: str = Form(""),
+    description: str = Form(""),
+    auto_match: str = Form("true"),
+):
+    _require_project(pid)
+    clean_name = (name or "").strip()
+    if not clean_name:
+        err("نام کاراکتر یا آبجکت الزامی است")
+    clean_kind = "object" if str(kind or "").strip().lower() == "object" else "character"
+    clean_tag = (tag or clean_name).strip().lstrip("@#")
+    eng_tag = storage.slugify_english(clean_tag, fallback=f"{clean_kind}_p{pid}")
+    ext = Path(file.filename or "asset.png").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    pdir = REFS_DIR / f"project_{pid}_chars"
+    pdir.mkdir(parents=True, exist_ok=True)
+    out = pdir / f"{clean_kind}_{uuid.uuid4().hex[:8]}{ext}"
+    data = await file.read()
+    if not data:
+        err("فایل تصویر خالی است")
+    out.write_bytes(data)
+    am_int = 1 if _parse_bool_form(auto_match, True) else 0
+    db.ex(
+        "INSERT INTO project_assets(project_id,kind,name,tag,english_tag,aliases,description,auto_match,path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (pid, clean_kind, clean_name, clean_tag, eng_tag, (aliases or "").strip(), (description or "").strip(), am_int, str(out), db.now()),
+    )
+    return _load_project_assets(pid, include_path=False)
+
+
+class ProjectAssetUpdateIn(BaseModel):
+    name: Optional[str] = None
+    tag: Optional[str] = None
+    kind: Optional[str] = None
+    aliases: Optional[str] = None
+    description: Optional[str] = None
+    auto_match: Optional[bool] = None
+
+
+@app.put("/api/project_assets/{aid}")
+def update_project_asset(aid: int, body: ProjectAssetUpdateIn):
+    row = db.one("SELECT * FROM project_assets WHERE id=?", (aid,))
+    if not row:
+        err("فایل کاراکتر/آبجکت پروژه یافت نشد", 404)
+    new_name = (body.name if body.name is not None else row["name"]).strip() or row["name"]
+    new_tag = (body.tag if body.tag is not None else row["tag"]).strip().lstrip("@#") or new_name
+    new_kind = (
+        "object" if (body.kind is not None and body.kind.strip().lower() == "object")
+        else "character" if (body.kind is not None)
+        else (row.get("kind") or "character")
+    )
+    eng_tag = storage.slugify_english(new_tag, fallback=f"{new_kind}_p{row['project_id']}")
+    new_aliases = (body.aliases if body.aliases is not None else (row.get("aliases") or "")).strip()
+    new_desc = (body.description if body.description is not None else (row.get("description") or "")).strip()
+    new_am = int(row.get("auto_match", 1) if row.get("auto_match") is not None else 1)
+    if body.auto_match is not None:
+        new_am = 1 if body.auto_match else 0
+    db.ex(
+        "UPDATE project_assets SET kind=?, name=?, tag=?, english_tag=?, aliases=?, description=?, auto_match=? WHERE id=?",
+        (new_kind, new_name, new_tag, eng_tag, new_aliases, new_desc, new_am, aid),
+    )
+    return _load_project_assets(int(row["project_id"]), include_path=False)
+
+
+@app.delete("/api/project_assets/{aid}")
+def delete_project_asset(aid: int):
+    row = db.one("SELECT * FROM project_assets WHERE id=?", (aid,))
+    if not row:
+        err("فایل کاراکتر/آبجکت پروژه یافت نشد", 404)
+    p = Path(row.get("path") or "")
+    if p.is_file():
+        p.unlink(missing_ok=True)
+    pid = int(row["project_id"])
+    db.ex("DELETE FROM project_assets WHERE id=?", (aid,))
+    return _load_project_assets(pid, include_path=False)
+
+
+@app.get("/api/project_assets/{aid}/file")
+def get_project_asset_file(aid: int):
+    row = db.one("SELECT path FROM project_assets WHERE id=?", (aid,))
+    if not row or not row.get("path") or not Path(row["path"]).is_file():
+        err("فایل کاراکتر/آبجکت پروژه یافت نشد", 404)
+    return FileResponse(row["path"], headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/projects/{pid}/assets/bulk")
+async def bulk_upload_project_assets(pid: int, files: list[UploadFile] = File(...)):
+    _require_project(pid)
+    pdir = REFS_DIR / f"project_{pid}_chars"
+    pdir.mkdir(parents=True, exist_ok=True)
+    existing_norm = {
+        _normalize_match_text(r.get("name") or "")
+        for r in db.q("SELECT name FROM project_assets WHERE project_id=?", (pid,))
+    }
+    manual_norm = {_normalize_match_text(x) for x in _GENERIC_MANUAL_ONLY_NAMES}
+    added = 0
+    skipped = 0
+    for f in files:
+        fname = Path(f.filename or "").name
+        ext = Path(fname).suffix.lower()
+        if not fname or fname.lower() == "thumbs.db" or ext not in (".png", ".jpg", ".jpeg", ".webp"):
+            skipped += 1
+            continue
+        clean_name = _clean_upload_stem(fname)
+        norm_name = _normalize_match_text(clean_name)
+        if not norm_name or norm_name in existing_norm:
+            skipped += 1
+            continue
+        data = await f.read()
+        if not data:
+            skipped += 1
+            continue
+        out = pdir / f"character_{uuid.uuid4().hex[:8]}{ext}"
+        out.write_bytes(data)
+        eng_tag = storage.slugify_english(clean_name, fallback=f"char_p{pid}")
+        am_int = 0 if norm_name in manual_norm else 1
+        db.ex(
+            "INSERT INTO project_assets(project_id,kind,name,tag,english_tag,aliases,description,auto_match,path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (pid, "character", clean_name, clean_name, eng_tag, "", "", am_int, str(out), db.now()),
+        )
+        existing_norm.add(norm_name)
+        added += 1
+    return {
+        "assets": _load_project_assets(pid, include_path=False),
+        "added": added,
+        "skipped": skipped,
+    }
+
+
+@app.get("/api/projects/{pid}/assets/export_pack")
+def export_project_assets_pack(pid: int):
+    _require_project(pid)
+    rows = _load_project_assets(pid, include_path=True)
+    buf = io.BytesIO()
+    manifest_items = []
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, r in enumerate(rows, 1):
+            src = Path(r.get("path") or "")
+            if not src.is_file():
+                continue
+            ext = src.suffix.lower() or ".png"
+            arc_name = f"images/{idx:03d}_{storage.slugify_english(r.get('tag') or r['name'], fallback='char')}{ext}"
+            zf.write(src, arc_name)
+            manifest_items.append({
+                "file": arc_name,
+                "kind": r.get("kind") or "character",
+                "name": r["name"],
+                "tag": r.get("tag") or r["name"],
+                "english_tag": r.get("english_tag") or "",
+                "aliases": r.get("aliases") or "",
+                "description": r.get("description") or "",
+                "auto_match": bool(r.get("auto_match", True)),
+            })
+        zf.writestr(
+            "manifest.json",
+            json.dumps({"version": 1, "project_id": pid, "assets": manifest_items}, ensure_ascii=False, indent=2),
+        )
+    filename = f"project_{pid}_characters.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/projects/{pid}/assets/import_pack")
+async def import_project_assets_pack(pid: int, file: UploadFile = File(...)):
+    _require_project(pid)
+    raw = await file.read()
+    if not raw:
+        err("فایل پک خالی است")
+    pdir = REFS_DIR / f"project_{pid}_chars"
+    pdir.mkdir(parents=True, exist_ok=True)
+    existing_rows = db.q("SELECT * FROM project_assets WHERE project_id=?", (pid,))
+    by_norm_name = {_normalize_match_text(r.get("name") or ""): r for r in existing_rows}
+    manual_norm = {_normalize_match_text(x) for x in _GENERIC_MANUAL_ONLY_NAMES}
+
+    added = 0
+    updated = 0
+    skipped = 0
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile:
+        err("فایل ZIP معتبر نیست")
+
+    with zf:
+        def _safe_member_bytes(member_name: str) -> bytes | None:
+            if not member_name or member_name.startswith("/") or member_name.startswith("\\"):
+                return None
+            if ".." in Path(member_name).parts:
+                return None
+            try:
+                return zf.read(member_name)
+            except KeyError:
+                return None
+
+        manifest = None
+        if "manifest.json" in zf.namelist():
+            try:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            except Exception:
+                manifest = None
+
+        if isinstance(manifest, dict) and isinstance(manifest.get("assets"), list):
+            for entry in manifest["assets"]:
+                if not isinstance(entry, dict):
+                    skipped += 1
+                    continue
+                arc = str(entry.get("file") or "")
+                ext = Path(arc).suffix.lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                    skipped += 1
+                    continue
+                img_bytes = _safe_member_bytes(arc)
+                if not img_bytes:
+                    skipped += 1
+                    continue
+                clean_name = str(entry.get("name") or "").strip() or _clean_upload_stem(arc)
+                norm_name = _normalize_match_text(clean_name)
+                clean_kind = "object" if str(entry.get("kind") or "").strip().lower() == "object" else "character"
+                clean_tag = str(entry.get("tag") or clean_name).strip().lstrip("@#") or clean_name
+                eng_tag = str(entry.get("english_tag") or "").strip() or storage.slugify_english(clean_tag, fallback=f"{clean_kind}_p{pid}")
+                aliases = str(entry.get("aliases") or "").strip()
+                desc = str(entry.get("description") or "").strip()
+                am_int = 1 if bool(entry.get("auto_match", True)) else 0
+                prev = by_norm_name.get(norm_name)
+                if prev:
+                    old_p = Path(prev.get("path") or "")
+                    out = pdir / (old_p.name if old_p.name else f"{clean_kind}_{uuid.uuid4().hex[:8]}{ext}")
+                    if out.suffix.lower() != ext:
+                        if old_p.is_file():
+                            old_p.unlink(missing_ok=True)
+                        out = pdir / f"{clean_kind}_{uuid.uuid4().hex[:8]}{ext}"
+                    out.write_bytes(img_bytes)
+                    db.ex(
+                        "UPDATE project_assets SET kind=?, tag=?, english_tag=?, aliases=?, description=?, auto_match=?, path=? WHERE id=?",
+                        (clean_kind, clean_tag, eng_tag, aliases, desc, am_int, str(out), prev["id"]),
+                    )
+                    updated += 1
+                else:
+                    out = pdir / f"{clean_kind}_{uuid.uuid4().hex[:8]}{ext}"
+                    out.write_bytes(img_bytes)
+                    db.ex(
+                        "INSERT INTO project_assets(project_id,kind,name,tag,english_tag,aliases,description,auto_match,path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (pid, clean_kind, clean_name, clean_tag, eng_tag, aliases, desc, am_int, str(out), db.now()),
+                    )
+                    by_norm_name[norm_name] = {"id": -1, "path": str(out)}
+                    added += 1
+        else:
+            for member in zf.namelist():
+                if member.endswith("/") or member.startswith("__MACOSX"):
+                    continue
+                fname = Path(member).name
+                ext = Path(fname).suffix.lower()
+                if fname.lower() == "thumbs.db" or ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                    continue
+                img_bytes = _safe_member_bytes(member)
+                if not img_bytes:
+                    skipped += 1
+                    continue
+                clean_name = _clean_upload_stem(fname)
+                norm_name = _normalize_match_text(clean_name)
+                if not norm_name or norm_name in by_norm_name:
+                    skipped += 1
+                    continue
+                out = pdir / f"character_{uuid.uuid4().hex[:8]}{ext}"
+                out.write_bytes(img_bytes)
+                eng_tag = storage.slugify_english(clean_name, fallback=f"char_p{pid}")
+                am_int = 0 if norm_name in manual_norm else 1
+                db.ex(
+                    "INSERT INTO project_assets(project_id,kind,name,tag,english_tag,aliases,description,auto_match,path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (pid, "character", clean_name, clean_name, eng_tag, "", "", am_int, str(out), db.now()),
+                )
+                by_norm_name[norm_name] = {"id": -1, "path": str(out)}
+                added += 1
+
+    return {
+        "assets": _load_project_assets(pid, include_path=False),
+        "added": added,
+        "updated": updated,
+        "skipped": skipped,
+    }
 
 
 # ---- single-plan in-place edit (safe for completed episodes) --------------

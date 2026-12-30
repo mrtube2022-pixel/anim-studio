@@ -215,7 +215,7 @@ _TOOLS = [
             "type": "object",
             "properties": {
                 "episode_id": {"type": "integer"},
-                "fps": {"type": "integer", "default": 25},
+                "fps": {"type": "number", "default": 25},
                 "default_sec": {"type": "number", "default": 4.0},
                 "timing_mode": {"type": "string", "enum": ["fixed", "decoupage"], "default": "fixed"},
             },
@@ -393,7 +393,7 @@ def _handle_mcp_request(req: dict[str, Any]) -> dict[str, Any] | None:
                 xml_path, summary = premiere.build_premiere_xml(
                     ep,
                     plans,
-                    fps=int(args.get("fps") or 25),
+                    fps=float(args.get("fps") or 25),
                     default_sec=float(args.get("default_sec") or 4.0),
                     width=int((proj or {}).get("width") or 1920),
                     height=int((proj or {}).get("height") or 1080),

@@ -7,5 +7,9 @@ data/
 profiles/
 output/
 assets/refs/named/
+assets/refs/series_*/
+assets/refs/episode_*/
+assets/refs/project_*/
+assets/samples/
 .DS_Store
 Thumbs.db

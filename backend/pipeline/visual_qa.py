@@ -224,6 +224,97 @@ def clean_monochrome_tint(image_path: Path, white_bg: bool = False) -> bool:
         return False
 
 
+def _load_pil_for_guard(img_input: bytes | str | Path):
+    """Safely open bytes or a file path as an RGB PIL Image (RGBA/LA composited on white)."""
+    from PIL import Image
+
+    try:
+        if isinstance(img_input, (bytes, bytearray)):
+            if not img_input:
+                return None
+            with Image.open(io.BytesIO(img_input)) as im:
+                im.load()
+                return _to_white_rgb(im)
+        p = Path(img_input)
+        if not p.is_file():
+            return None
+        with Image.open(p) as im:
+            im.load()
+            return _to_white_rgb(im)
+    except Exception:
+        return None
+
+
+def is_blank_or_corrupt_image(img_input: bytes | str | Path) -> bool:
+    """Return True if image bytes/path are unreadable/corrupt or a flat blank frame (min side >= 256)."""
+    from PIL import ImageStat
+
+    im = _load_pil_for_guard(img_input)
+    if im is None:
+        return True
+    if min(im.size) < 256:
+        return False
+    std = float(ImageStat.Stat(im.convert("L")).stddev[0])
+    return std < 1.5
+
+
+def detect_reference_clone(
+    img_input: bytes | str | Path,
+    ref_paths: list[str] | tuple[str, ...],
+    *,
+    exact_only: bool = False,
+) -> str | None:
+    """Return matching ref path if candidate is an exact or near-clone of any reference image."""
+    import hashlib
+    from PIL import Image, ImageChops, ImageStat
+
+    if not ref_paths:
+        return None
+    cand = _load_pil_for_guard(img_input)
+    if cand is None or min(cand.size) < 64:
+        return None
+    cand_sha = ""
+    try:
+        if isinstance(img_input, (bytes, bytearray)):
+            cand_sha = hashlib.sha256(img_input).hexdigest()
+        else:
+            cp = Path(img_input)
+            if cp.is_file():
+                cand_sha = hashlib.sha256(cp.read_bytes()).hexdigest()
+    except Exception:
+        cand_sha = ""
+
+    cand_rgb = cand.resize((96, 54), Image.Resampling.BILINEAR)
+    cand_gray = cand_rgb.convert("L")
+    mad_limit = 1.2 if exact_only else 6.0
+
+    for rp in ref_paths:
+        if not rp:
+            continue
+        p = Path(rp)
+        if not p.is_file():
+            continue
+        if cand_sha:
+            try:
+                if hashlib.sha256(p.read_bytes()).hexdigest() == cand_sha:
+                    return str(rp)
+            except Exception:
+                pass
+        rim = _load_pil_for_guard(p)
+        if rim is None or min(rim.size) < 64:
+            continue
+        # Skip solid-color dummy reference images (e.g. unit-test fixtures) to prevent false clone hits
+        if float(ImageStat.Stat(rim.convert("L")).stddev[0]) < 1.5:
+            continue
+        ref_rgb = rim.resize((96, 54), Image.Resampling.BILINEAR)
+        ref_gray = ref_rgb.convert("L")
+        rgb_mad = sum(ImageStat.Stat(ImageChops.difference(cand_rgb, ref_rgb)).mean) / 3.0
+        gray_mad = float(ImageStat.Stat(ImageChops.difference(cand_gray, ref_gray)).mean[0])
+        if rgb_mad < mad_limit or (not exact_only and gray_mad < 5.0):
+            return str(rp)
+    return None
+
+
 def _hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 

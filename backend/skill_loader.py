@@ -93,6 +93,26 @@ def ensure_defaults() -> dict:
             if local.exists():
                 db.ex("UPDATE assets SET path_or_text=? WHERE id=?", (str(local), r["id"]))
 
+    # Self-heal character/object asset paths (project_assets, series_assets, episode_characters)
+    for r in db.q("SELECT id, project_id, path FROM project_assets"):
+        p = Path(r.get("path") or "")
+        if r.get("path") and not p.exists():
+            local = REFS_DIR / f"project_{int(r.get('project_id') or 1)}_chars" / p.name
+            if local.is_file():
+                db.ex("UPDATE project_assets SET path=? WHERE id=?", (str(local), r["id"]))
+    for r in db.q("SELECT id, series_id, path FROM series_assets"):
+        p = Path(r.get("path") or "")
+        if r.get("path") and not p.exists():
+            local = REFS_DIR / f"series_{int(r['series_id'])}" / p.name
+            if local.is_file():
+                db.ex("UPDATE series_assets SET path=? WHERE id=?", (str(local), r["id"]))
+    for r in db.q("SELECT id, episode_id, path FROM episode_characters"):
+        p = Path(r.get("path") or "")
+        if r.get("path") and not p.exists():
+            local = REFS_DIR / f"episode_{int(r['episode_id'])}" / p.name
+            if local.is_file():
+                db.ex("UPDATE episode_characters SET path=? WHERE id=?", (str(local), r["id"]))
+
     # Self-heal output_dir if it still points to a non-existent Linux path on Windows
     out_dir = str(db.get_setting("output_dir") or "")
     if out_dir.startswith("/home/antigravity") and not Path(out_dir).parent.exists():
@@ -227,26 +247,44 @@ def prepare_named_extra_refs(
 
         bw_suffix = ""
         write_bytes = data
-        if monochrome_guard:
-            try:
-                from PIL import Image
-                from .pipeline import visual_qa
+        try:
+            from PIL import Image
+            from .pipeline import visual_qa
 
-                with Image.open(io.BytesIO(data)) as im:
-                    rgb = im.convert("RGB")
-                    mean_s, pct_colored = visual_qa.measure_color_saturation(rgb)
-                    if mean_s >= 12.0 or pct_colored >= 4.0:
-                        fmt = (im.format or "").upper()
-                        if not fmt:
-                            fmt = "JPEG" if ext in (".jpg", ".jpeg") else "WEBP" if ext == ".webp" else "PNG"
-                        buf = io.BytesIO()
-                        save_kwargs = {"quality": 95} if fmt == "JPEG" else {}
-                        im.convert("L").convert("RGB").save(buf, format=fmt, **save_kwargs)
-                        write_bytes = buf.getvalue()
+            with Image.open(io.BytesIO(data)) as im:
+                w, h = im.size
+                needs_resize = max(w, h) > 1024
+                needs_bw = False
+                if monochrome_guard:
+                    rgb_chk = im.convert("RGB")
+                    mean_s, pct_colored = visual_qa.measure_color_saturation(rgb_chk)
+                    needs_bw = (mean_s >= 12.0 or pct_colored >= 4.0)
+                if needs_resize or needs_bw:
+                    work = im
+                    if work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info):
+                        rgba = work.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[3])
+                        work = bg
+                    elif work.mode not in ("RGB", "L"):
+                        work = work.convert("RGB")
+                    if needs_resize:
+                        scale = 1024.0 / float(max(w, h))
+                        new_sz = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+                        work = work.resize(new_sz, Image.LANCZOS)
+                    if needs_bw:
+                        work = work.convert("L").convert("RGB")
                         bw_suffix = "_bw"
-            except Exception:
-                write_bytes = data
-                bw_suffix = ""
+                    fmt = (im.format or "").upper()
+                    if not fmt:
+                        fmt = "JPEG" if ext in (".jpg", ".jpeg") else "WEBP" if ext == ".webp" else "PNG"
+                    buf = io.BytesIO()
+                    save_kwargs = {"quality": 92} if fmt == "JPEG" else {"optimize": True} if fmt == "PNG" else {}
+                    work.save(buf, format=fmt, **save_kwargs)
+                    write_bytes = buf.getvalue()
+        except Exception:
+            write_bytes = data
+            bw_suffix = ""
 
         fname = f"{slug}_char_{tag_slug}_{short_hash}{bw_suffix}{ext}"
         dst = extras_dir / fname

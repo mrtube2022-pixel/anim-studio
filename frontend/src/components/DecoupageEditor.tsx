@@ -735,6 +735,18 @@ export function DecoupageEditor({
         isObject: sa.kind === "object",
       });
     }
+    for (const pa of episode.project_assets || []) {
+      const k = (pa.english_tag || pa.tag || pa.name || "").trim().replace(/^[@#]+/, "").toLowerCase();
+      if (k && seen.has(k)) continue;
+      if (k) seen.add(k);
+      out.push({
+        key: `p-${pa.id}`,
+        name: pa.name,
+        tag: pa.tag,
+        english_tag: pa.english_tag,
+        isObject: pa.kind === "object",
+      });
+    }
     return out;
   })();
 
@@ -1555,6 +1567,26 @@ export function DecoupageEditor({
                       }}
                     >
                       <strong>ویدیو (مرحله ۴):</strong> {p.video_note}
+                    </div>
+                  )}
+                  {p.matched_characters && p.matched_characters.length > 0 && (
+                    <div className="plan-matched-chars">
+                      <span className="muted" style={{ fontSize: 11 }}>کاراکترها:</span>
+                      {p.matched_characters.map((mc, mi) => (
+                        <span
+                          key={`${mc.tag}-${mi}`}
+                          className={`plan-matched-chip${mc.scope === "project" ? " is-project" : ""}`}
+                          title={
+                            mc.scope === "project"
+                              ? `${mc.name} (سراسری پروژه)`
+                              : mc.scope === "series"
+                              ? `${mc.name} (مشترک مجموعه)`
+                              : `${mc.name} (اختصاصی قسمت)`
+                          }
+                        >
+                          @{mc.tag || mc.name}
+                        </span>
+                      ))}
                     </div>
                   )}
                 </div>

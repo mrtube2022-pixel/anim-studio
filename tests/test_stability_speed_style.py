@@ -696,6 +696,58 @@ class TestStabilitySpeedStyle(unittest.TestCase):
         report = diag_log.build_diagnostic_report(include_log_tail=5)
         self.assertIn("--- PROJECTS (", report)
 
+    def test_upload_idle_raises_when_spinner_stuck(self):
+        from backend.providers.base import ProviderError
+
+        prov = WebProvider({"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "p_up1")}, {})
+        fake_page = MagicMock()
+        fake_page.wait_for_timeout = AsyncMock()
+        fake_page.evaluate = AsyncMock(return_value=True)
+        prov._check_blockers = AsyncMock()
+        prov._save_debug_screenshot = AsyncMock(return_value="upload_stalled.png")
+
+        with self.assertRaises(ProviderError):
+            asyncio.run(prov._wait_upload_idle(fake_page, timeout_sec=0.05))
+        prov._save_debug_screenshot.assert_awaited_once()
+        self.assertEqual(prov._save_debug_screenshot.call_args.args[1], "upload_stalled")
+
+    def test_upload_files_no_double_upload_and_hard_bound(self):
+        from backend.providers.base import ProviderError
+
+        ref_file = self._tmp_path / "ref_up.png"
+        _make_sketch_png(ref_file, colored=False)
+        prov = WebProvider({"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "p_up2")}, {})
+        fake_page = MagicMock()
+        fake_page.wait_for_timeout = AsyncMock()
+
+        # When attachment count increases (0 -> 1), _attach_files_once is called only once
+        prov._count_composer_attachments = AsyncMock(side_effect=[0, 1])
+        prov._attach_files_once = AsyncMock()
+        prov._wait_upload_idle = AsyncMock()
+        asyncio.run(prov._upload_files(fake_page, [str(ref_file)]))
+        self.assertEqual(prov._attach_files_once.await_count, 1)
+
+        # Hard bound triggers ProviderError if _upload_files_inner stalls
+        async def _stall(*_args, **_kwargs):
+            await asyncio.sleep(5)
+
+        async def _fake_bound(coro, *_args, **_kwargs):
+            coro.close()
+            raise ProviderError("locked")
+
+        with patch.object(prov, "_upload_files_inner", side_effect=_stall), \
+             patch("backend.providers.web_provider._wait_bound", side_effect=_fake_bound):
+            with self.assertRaises(ProviderError):
+                asyncio.run(prov._upload_files(fake_page, [str(ref_file)]))
+
+    def test_upload_limit_and_transient_markers_expanded(self):
+        prov = WebProvider({"id": self.acct1, "name": "A1", "profile_dir": str(self._tmp_path / "p_up3")}, {})
+        self.assertIsNotNone(prov._match_rate_limit("You have reached the limit for file attachments today."))
+        self.assertIsNotNone(prov._match_rate_limit("File attachment limit exceeded."))
+        self.assertIsNotNone(prov._match_transient_upload_error("Upload failed, please retry."))
+        self.assertIsNotNone(prov._match_transient_upload_error("Could not upload your image."))
+        self.assertIsNotNone(prov._match_transient_upload_error("Couldn't upload file."))
+
 
 if __name__ == "__main__":
     unittest.main()

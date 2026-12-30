@@ -856,6 +856,7 @@ button.stage2-filter-pill.active .stage2-filter-count {
 .plans-storyboard-grid > .plan-section,
 .plans-storyboard-grid > .shot-card {
   margin-bottom: 0;
+  min-width: 0;
 }
 .plans-storyboard-grid > .plan-section.wide {
   grid-column: 1 / -1;
@@ -874,6 +875,7 @@ button.stage2-filter-pill.active .stage2-filter-count {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
   box-shadow: var(--shadow-card);
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
@@ -1035,6 +1037,7 @@ button.shot-edit-btn:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 button.shot-review-btn {
   min-height: 30px;
@@ -1089,11 +1092,88 @@ button.shot-qa-fix-btn:hover:not(:disabled) {
 .shot-inline-drawer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px;
+  gap: 8px;
+  padding: 10px;
   border-radius: 10px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
+  min-width: 0;
+}
+.shot-edit-textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+  min-height: 58px;
+  border-radius: 8px;
+}
+.shot-edit-continuity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.shot-edit-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.shot-edit-select {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 30px;
+  min-height: 30px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  border-radius: 8px;
+  text-overflow: ellipsis;
+}
+.shot-edit-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  min-width: 0;
+}
+.shot-edit-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  margin: 0;
+  user-select: none;
+  line-height: 1.4;
+}
+.shot-edit-check input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex-shrink: 0;
+}
+.shot-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.shot-edit-actions button.sm {
+  min-height: 29px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.shot-edit-actions .row {
+  flex: 0 0 auto;
 }
 @media (hover: none) {
   button.shot-edit-btn,
@@ -1203,6 +1283,7 @@ button.shot-qa-fix-btn:hover:not(:disabled) {
   background: var(--surface-subtle);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .img-card.approved {
@@ -1342,6 +1423,7 @@ button.shot-qa-fix-btn:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 9px;
+  min-width: 0;
 }
 
 /* Toggle switch */
@@ -1457,13 +1539,19 @@ button.shot-qa-fix-btn:hover:not(:disabled) {
 }
 .lightbox img {
   max-width: 90vw;
-  max-height: 78vh;
+  max-height: calc(100vh - 150px);
+  min-height: 0;
+  flex: 0 1 auto;
   background: var(--frame-bg);
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
   object-fit: contain;
+  transition: max-height 0.16s ease;
   animation: lbScaleIn 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lightbox.has-reject-bar img {
+  max-height: calc(100vh - 216px);
 }
 .lightbox-close,
 .lightbox-nav {
@@ -1698,6 +1786,17 @@ button.shot-qa-fix-btn:hover:not(:disabled) {
   .lightbox-dock {
     gap: 8px;
     padding: 5px 12px 5px 5px;
+  }
+  .lightbox-reject-bar {
+    flex-wrap: wrap;
+  }
+  .lightbox-reject-bar input {
+    flex: 1 1 100%;
+  }
+  .lightbox-fix-btn,
+  .lightbox-reject-only {
+    flex: 1 1 auto;
+    justify-content: center;
   }
 }
 
@@ -4001,13 +4100,65 @@ button.pending-char-del:hover {
   cursor: pointer;
 }
 
-/* Inline Plan Editor (Stage 3 Completed Episode Edit) */
+/* Inline Plan Editor (legacy fallback) & Plan Edit Modal */
 .inline-plan-editor {
   padding: 12px 14px;
   margin: 8px 0 12px;
   border-radius: 12px;
   border: 1px solid var(--accent-border);
   background: var(--surface-subtle);
+}
+.plan-edit-modal {
+  width: min(740px, calc(100vw - 32px));
+}
+.plan-edit-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.plan-edit-preview img {
+  width: 112px;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: var(--frame-bg);
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.plan-edit-preview-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.plan-edit-preview-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.plan-edit-preview-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.5;
+}
+.plan-edit-modal-foot {
+  padding: 12px 22px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 /* Stage 4 Premiere Preview Strip */
@@ -4470,4 +4621,70 @@ button.acct-menu-item.danger:hover {
     flex-direction: column;
     align-items: stretch;
   }
+}
+
+
+/* Project-level Permanent Character Library */
+.char-pack-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.project-asset-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+button.char-auto-pill {
+  min-height: 20px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ok);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  cursor: pointer;
+}
+button.char-auto-pill.is-manual {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+.plan-matched-chars {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.plan-matched-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.plan-matched-chip.is-project {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }

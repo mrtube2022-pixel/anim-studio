@@ -140,16 +140,24 @@ class GeminiAPIProvider(ChatGPTProvider):
         valid_refs = [Path(p) for p in (ref_paths or []) if p and Path(p).is_file()]
         edit_src_raw = str(self.settings.get("edit_source_path") or "").strip()
         cont_ref_raw = str(self.settings.get("continuity_ref_path") or "").strip()
+        ex_ref_raw = str(self.settings.get("exemplar_ref_path") or "").strip()
         edit_src_path = Path(edit_src_raw) if (edit_src_raw and Path(edit_src_raw).is_file()) else None
         cont_ref_path = (
             Path(cont_ref_raw)
             if (cont_ref_raw and Path(cont_ref_raw).is_file() and cont_ref_raw != edit_src_raw)
             else None
         )
+        ex_ref_path = (
+            Path(ex_ref_raw)
+            if (ex_ref_raw and not edit_src_path and not cont_ref_path and Path(ex_ref_raw).is_file())
+            else None
+        )
         eff_prompt = prompt
         lead_paths = [p for p in (edit_src_path, cont_ref_path) if p is not None]
         lead_strs = {str(p) for p in lead_paths}
         ordered_refs = lead_paths + [p for p in valid_refs if str(p) not in lead_strs]
+        if ex_ref_path is not None and str(ex_ref_path) not in {str(p) for p in ordered_refs}:
+            ordered_refs.append(ex_ref_path)
         if edit_src_path and cont_ref_path:
             eff_prompt = (
                 "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout and apply ONLY the requested corrections. "
@@ -166,6 +174,13 @@ class GeminiAPIProvider(ChatGPTProvider):
             eff_prompt = (
                 "[CONTINUITY REF: Image 1 is the reference shot to match for continuity (raccord: character look, outfits, props, lighting, palette) "
                 "while applying the scene and requested corrections.]\n"
+                + prompt
+            )
+        elif ex_ref_path:
+            eff_prompt = (
+                f"[STYLE EXEMPLAR: Image {len(ordered_refs)} is ONLY a secondary style exemplar for ink line weight, "
+                "sparse irregular hatching, and framing energy — NEVER copy its characters, poses, props, or layout. "
+                "Keep earlier base style refs and character refs as primary.]\n"
                 + prompt
             )
         parts: list[dict] = [self._encode_image_part(p) for p in ordered_refs]

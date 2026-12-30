@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend import app as app_mod
-from backend import config, db, skill_loader
+from backend import config, db, mcp_server, skill_loader
 from backend.pipeline.queue import QueueRunner
 
 
@@ -26,10 +26,12 @@ class FeedbackRegenTests(unittest.TestCase):
         self._orig_db = db.DB_PATH
         self._orig_refs = skill_loader.REFS_DIR
         self._orig_cfg_refs = config.REFS_DIR
+        self._orig_mcp_dir = mcp_server.MCP_MEMORY_DIR
         if db._conn is not None:
             db._conn.close()
             db._conn = None
         db.DB_PATH = self._root / "test_fb.db"
+        mcp_server.MCP_MEMORY_DIR = self._root / "mcp_memory"
         refs = self._root / "refs"
         refs.mkdir(parents=True, exist_ok=True)
         skill_loader.REFS_DIR = refs
@@ -49,6 +51,7 @@ class FeedbackRegenTests(unittest.TestCase):
         db.DB_PATH = self._orig_db
         skill_loader.REFS_DIR = self._orig_refs
         config.REFS_DIR = self._orig_cfg_refs
+        mcp_server.MCP_MEMORY_DIR = self._orig_mcp_dir
         self._tmp.cleanup()
 
     def _seed_done_image(self):

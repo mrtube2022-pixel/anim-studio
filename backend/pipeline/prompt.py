@@ -18,6 +18,10 @@ def active_rules(scope: str, limit: int, project_id: int = 1, query_text: str = 
 
 def rules_block(scope: str, limit: int, project_id: int = 1, query_text: str = "") -> str:
     rules = active_rules(scope, limit, project_id=project_id, query_text=query_text)
+    return _format_rules_list(rules)
+
+
+def _format_rules_list(rules: list[dict]) -> str:
     if not rules:
         return ""
     dos = [r["text"] for r in rules if r["type"] == "do"]
@@ -28,6 +32,43 @@ def rules_block(scope: str, limit: int, project_id: int = 1, query_text: str = "
     if donts:
         parts.append("نبایدها (تکرار نکن): " + "؛ ".join(donts))
     return "\n".join(parts)
+
+
+def rules_block_combined(
+    scopes: tuple[str, ...] = ("decoupage", "image"),
+    limit: int = 15,
+    project_id: int = 1,
+    query_text: str = "",
+) -> str:
+    """Merge rules across multiple scopes without duplicating `scope='both'` or starving later scopes."""
+    cap = max(1, int(limit or 15))
+    per_scope: list[list[dict]] = [
+        list(active_rules(sc, cap, project_id=project_id, query_text=query_text))
+        for sc in scopes
+    ]
+    seen_ids: set[int] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    merged: list[dict] = []
+    # Round-robin across scopes so high-priority rules from every scope survive tight limits
+    max_len = max((len(lst) for lst in per_scope), default=0)
+    for idx in range(max_len):
+        for lst in per_scope:
+            if idx >= len(lst):
+                continue
+            r = lst[idx]
+            rid = r.get("id")
+            if rid is not None and int(rid) in seen_ids:
+                continue
+            txt_key = (str(r.get("type") or ""), str(r.get("text") or "").strip())
+            if not txt_key[1] or txt_key in seen_keys:
+                continue
+            if rid is not None:
+                seen_ids.add(int(rid))
+            seen_keys.add(txt_key)
+            merged.append(r)
+            if len(merged) >= cap:
+                return _format_rules_list(merged)
+    return _format_rules_list(merged)
 
 
 def build_image_prompt(template: str, frame_text: str, limit: int, project_id: int = 1, query_text: str = "") -> str:

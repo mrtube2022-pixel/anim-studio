@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from backend import app as app_mod
-from backend import config, db, skill_loader
+from backend import config, db, mcp_server, skill_loader
 from backend.pipeline import decoupage, prompt as prompt_mod, queue as queue_mod, visual_qa
 from backend.pipeline.queue import QueueRunner, enqueue_regenerate, select_plan_characters
 from backend.providers.api_provider import OpenAIAPIProvider
@@ -45,12 +45,14 @@ class HardeningImprovementsTests(unittest.TestCase):
         self._orig_db = db.DB_PATH
         self._orig_refs = skill_loader.REFS_DIR
         self._orig_cfg_refs = config.REFS_DIR
+        self._orig_mcp_dir = mcp_server.MCP_MEMORY_DIR
         self._orig_test_mode = os.environ.get("DECOUPAGE_TEST_MODE")
         os.environ["DECOUPAGE_TEST_MODE"] = "1"
         if db._conn is not None:
             db._conn.close()
             db._conn = None
         db.DB_PATH = self._root / "test_hardening.db"
+        mcp_server.MCP_MEMORY_DIR = self._root / "mcp_memory"
         refs = self._root / "refs"
         refs.mkdir(parents=True, exist_ok=True)
         skill_loader.REFS_DIR = refs
@@ -71,6 +73,7 @@ class HardeningImprovementsTests(unittest.TestCase):
         db.DB_PATH = self._orig_db
         skill_loader.REFS_DIR = self._orig_refs
         config.REFS_DIR = self._orig_cfg_refs
+        mcp_server.MCP_MEMORY_DIR = self._orig_mcp_dir
         if self._orig_test_mode is None:
             os.environ.pop("DECOUPAGE_TEST_MODE", None)
         else:

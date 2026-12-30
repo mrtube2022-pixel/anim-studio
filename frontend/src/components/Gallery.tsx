@@ -141,15 +141,24 @@ function ImageCard({
   const [editCurrentImage, setEditCurrentImage] = useState(true);
   const [continuityImageId, setContinuityImageId] = useState<string>("");
   const commentInputRef = useRef<HTMLInputElement | null>(null);
+  const rejectTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    if (!rejectMode && !noteOpen && document.activeElement !== commentInputRef.current) {
+    const active = document.activeElement;
+    if (
+      !rejectMode &&
+      !noteOpen &&
+      active !== commentInputRef.current &&
+      active !== rejectTextareaRef.current
+    ) {
       setComment(img.comment || "");
     }
   }, [img.comment, rejectMode, noteOpen]);
 
   useEffect(() => {
-    if (rejectMode || noteOpen) {
+    if (rejectMode) {
+      setTimeout(() => rejectTextareaRef.current?.focus(), 20);
+    } else if (noteOpen) {
       setTimeout(() => commentInputRef.current?.focus(), 20);
     }
   }, [rejectMode, noteOpen]);
@@ -452,13 +461,14 @@ function ImageCard({
 
         {rejectMode ? (
           <div className="shot-inline-drawer">
-            <input
-              ref={commentInputRef}
-              type="text"
+            <textarea
+              ref={rejectTextareaRef}
+              className="shot-edit-textarea"
+              rows={2}
               value={comment}
               onChange={(e) => setComment(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && (comment.trim() || continuityImageId) && !busy) {
+                if (e.key === "Enter" && !e.shiftKey && (comment.trim() || continuityImageId) && !busy) {
                   e.preventDefault();
                   submitReview("rejected", {
                     regenerate: true,
@@ -467,26 +477,19 @@ function ImageCard({
                     continuity_image_id: continuityImageId ? Number(continuityImageId) : null,
                   });
                 } else if (e.key === "Escape") {
+                  e.preventDefault();
                   setRejectMode(false);
                 }
               }}
               placeholder="توضیح اصلاح را بنویسید (مثلاً: کلاه قرمز شود، یا راکورد لباس با پلان قبل حفظ شود)..."
-              style={{ padding: "6px 10px", fontSize: 12.5 }}
             />
             {continuityOptions.length > 0 && (
-              <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                  مرجع راکورد:
-                </span>
+              <div className="shot-edit-continuity">
+                <span className="shot-edit-label">مرجع راکورد:</span>
                 <select
+                  className="shot-edit-select"
                   value={continuityImageId}
                   onChange={(e) => setContinuityImageId(e.target.value)}
-                  style={{
-                    flex: 1,
-                    minHeight: 28,
-                    padding: "2px 8px",
-                    fontSize: 11.5,
-                  }}
                   title="انتخاب تصویر مرجع برای حفظ راکورد (تداوم لباس، چهره، نور و صحنه)"
                 >
                   <option value="">خودکار (در صورت ذکر راکورد در متن)</option>
@@ -498,52 +501,39 @@ function ImageCard({
                 </select>
               </div>
             )}
-            <div className="spread" style={{ gap: 6, flexWrap: "wrap" }}>
-              <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontSize: 11.5,
-                    color: "var(--text-muted)",
-                    cursor: "pointer",
-                    margin: 0,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={editCurrentImage}
-                    onChange={(e) => setEditCurrentImage(e.target.checked)}
-                  />
-                  ویرایش همین تصویر
-                </label>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontSize: 11.5,
-                    color: "var(--text-muted)",
-                    cursor: "pointer",
-                    margin: 0,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={saveAsRule}
-                    onChange={(e) => setSaveAsRule(e.target.checked)}
-                  />
-                  ذخیره در قوانین همیشگی پروژه
-                </label>
-              </div>
-              <div className="row" style={{ gap: 4 }}>
+            <div className="shot-edit-options">
+              <label className="shot-edit-check">
+                <input
+                  type="checkbox"
+                  checked={editCurrentImage}
+                  onChange={(e) => setEditCurrentImage(e.target.checked)}
+                />
+                <span>ویرایش همین تصویر</span>
+              </label>
+              <label className="shot-edit-check">
+                <input
+                  type="checkbox"
+                  checked={saveAsRule}
+                  onChange={(e) => setSaveAsRule(e.target.checked)}
+                />
+                <span>ذخیره در قوانین همیشگی پروژه</span>
+              </label>
+            </div>
+            <div className="shot-edit-actions">
+              <button
+                type="button"
+                className="sm ghost"
+                disabled={busy}
+                onClick={() => setRejectMode(false)}
+              >
+                انصراف
+              </button>
+              <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
                 <button
                   type="button"
-                  className="sm ghost"
+                  className="sm bad-btn"
                   disabled={busy}
                   onClick={() => submitReview("rejected", { regenerate: false, save_as_rule: saveAsRule })}
-                  style={{ minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
                 >
                   فقط رد
                 </button>
@@ -559,7 +549,6 @@ function ImageCard({
                       continuity_image_id: continuityImageId ? Number(continuityImageId) : null,
                     })
                   }
-                  style={{ minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
                 >
                   {busy ? <Loader2 size={12.5} className="spin" /> : <RefreshCw size={12.5} />}
                   اصلاح و ساخت مجدد
@@ -785,13 +774,29 @@ export function Gallery({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [Boolean(zoom)]);
 
-  // Per-plan inline edit state (works safely on completed episodes without deleting images)
+  // Per-plan modal edit state (never mutates/reflows the storyboard grid)
   const [editingPlanId, setEditingPlanId] = useState<number | null>(null);
   const [editPlanNarration, setEditPlanNarration] = useState("");
   const [editPlanFrame, setEditPlanFrame] = useState("");
   const [editPlanPromptEn, setEditPlanPromptEn] = useState("");
   const [editPlanMood, setEditPlanMood] = useState("");
   const [savingPlanId, setSavingPlanId] = useState<number | null>(null);
+
+  const editingPlan = editingPlanId
+    ? episode.plans.find((pl) => pl.id === editingPlanId) || null
+    : null;
+
+  useEffect(() => {
+    if (editingPlanId === null) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !savingPlanId) {
+        e.preventDefault();
+        setEditingPlanId(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingPlanId, savingPlanId]);
 
   function startEditPlan(p: Plan) {
     if (!p.id) return;
@@ -927,7 +932,10 @@ export function Gallery({
   const doneCount = allImages.filter((i) => i.status === "done").length;
   const failedCount = allImages.filter((i) => i.status === "failed").length;
   const approvedCount = allImages.filter((i) => i.review === "approved").length;
-  const totalCharsCount = (episode.series_assets?.length || 0) + (episode.characters?.length || 0);
+  const totalCharsCount =
+    (episode.project_assets?.length || 0) +
+    (episode.series_assets?.length || 0) +
+    (episode.characters?.length || 0);
   const totalCount = allImages.length || 1;
   const pct = Math.round((doneCount / totalCount) * 100);
 
@@ -1986,9 +1994,8 @@ export function Gallery({
         <div className="plans-storyboard-grid">
           {visibleStage2Plans.map((p) => {
             const isEditingThis = Boolean(p.id && editingPlanId === p.id);
-            const isSavingThis = Boolean(p.id && savingPlanId === p.id);
             const planImages = p.images || [];
-            const isSingleUnified = planImages.length <= 1 && !isEditingThis;
+            const isSingleUnified = planImages.length <= 1;
             const promptKey = p.id || p.number;
             const isExpanded = Boolean(expandedPrompts[promptKey]);
             const hasPromptOrMood = Boolean((p.frame_text || "").trim() || (p.mood || "").trim());
@@ -2174,7 +2181,7 @@ export function Gallery({
                     )}
                   </div>
                   <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                    {hasPromptOrMood && !isEditingThis && (
+                    {hasPromptOrMood && (
                       <button
                         type="button"
                         className={`shot-prompt-toggle${isExpanded ? " active" : ""}`}
@@ -2191,75 +2198,19 @@ export function Gallery({
                       <button
                         type="button"
                         className={`img-ctrl-icon${isEditingThis ? " active" : ""}`}
-                        onClick={() => (isEditingThis ? setEditingPlanId(null) : startEditPlan(p))}
-                        title={isEditingThis ? "انصراف" : "ویرایش پلان"}
-                        aria-label={isEditingThis ? "انصراف" : "ویرایش پلان"}
+                        onClick={() => startEditPlan(p)}
+                        title="ویرایش پلان"
+                        aria-label="ویرایش پلان"
                       >
-                        {isEditingThis ? <X size={14} /> : <Edit3 size={14} />}
+                        <Edit3 size={14} />
                       </button>
                     )}
                   </div>
                 </div>
 
-                {isEditingThis && (
-                  <div className="inline-plan-editor">
-                    <div className="grid-2" style={{ gap: 10 }}>
-                      <div className="field">
-                        <label>دکوپاژ / نریشن</label>
-                        <textarea
-                          rows={2}
-                          value={editPlanNarration}
-                          onChange={(e) => setEditPlanNarration(e.target.value)}
-                        />
-                      </div>
-                      <div className="field">
-                        <label>پرامپت فارسی</label>
-                        <textarea
-                          rows={2}
-                          value={editPlanFrame}
-                          onChange={(e) => setEditPlanFrame(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                    <div className="grid-2" style={{ gap: 10, marginTop: 8 }}>
-                      <div className="field">
-                        <label>پرامپت انگلیسی</label>
-                        <textarea
-                          dir="ltr"
-                          className="en-prompt-box"
-                          rows={2}
-                          value={editPlanPromptEn}
-                          onChange={(e) => setEditPlanPromptEn(e.target.value)}
-                        />
-                      </div>
-                      <div className="field">
-                        <label>مود / حس (اختیاری)</label>
-                        <input
-                          type="text"
-                          value={editPlanMood}
-                          onChange={(e) => setEditPlanMood(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                    <div className="row" style={{ gap: 8, marginTop: 10, justifyContent: "flex-end" }}>
-                      <button type="button" className="sm" disabled={isSavingThis} onClick={() => setEditingPlanId(null)}>
-                        انصراف
-                      </button>
-                      <button type="button" className="sm" disabled={isSavingThis} onClick={() => saveEditPlan(p, false)}>
-                        {isSavingThis ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-                        ذخیره متن
-                      </button>
-                      <button type="button" className="sm primary" disabled={isSavingThis} onClick={() => saveEditPlan(p, true)}>
-                        {isSavingThis ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-                        ذخیره و تولید مجدد تصاویر
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {p.narration && <div className="shot-narration">{p.narration}</div>}
 
-                {!isEditingThis && p.narration && <div className="shot-narration">{p.narration}</div>}
-
-                {!isEditingThis && isExpanded && hasPromptOrMood && (
+                {isExpanded && hasPromptOrMood && (
                   <div className="shot-prompt-drawer" style={{ marginTop: 6 }}>
                     {p.mood && (
                       <div className="shot-mood-line">
@@ -2547,8 +2498,138 @@ export function Gallery({
         );
       })}
 
+      {editingPlan && (() => {
+        const previewImg = (editingPlan.images || []).find((im) => im.status === "done" && im.url);
+        const isSavingModal = Boolean(editingPlan.id && savingPlanId === editingPlan.id);
+        return (
+          <div
+            className="backdrop"
+            onClick={() => {
+              if (!isSavingModal) setEditingPlanId(null);
+            }}
+          >
+            <div
+              className="modal plan-edit-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`ویرایش پلان ${String(editingPlan.number).padStart(2, "0")}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <div className="row" style={{ gap: 8, flexWrap: "nowrap", minWidth: 0 }}>
+                  <strong style={{ fontSize: 15 }}>
+                    ویرایش پلان {String(editingPlan.number).padStart(2, "0")}
+                  </strong>
+                  {editingPlan.start_sec != null && editingPlan.end_sec != null && (
+                    <span className="plan-time-chip" dir="ltr">
+                      {formatPlanTime(editingPlan.start_sec)} – {formatPlanTime(editingPlan.end_sec)}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="img-ctrl-icon"
+                  disabled={isSavingModal}
+                  onClick={() => setEditingPlanId(null)}
+                  title="بستن (Esc)"
+                  aria-label="بستن"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="modal-body">
+                {previewImg?.url && (
+                  <div className="plan-edit-preview">
+                    <img src={previewImg.url} alt={`پلان ${editingPlan.number}`} />
+                    <div className="plan-edit-preview-info">
+                      <span className="plan-edit-preview-title">
+                        پیش‌نمایش تصویر فعلی پلان {String(editingPlan.number).padStart(2, "0")}
+                      </span>
+                      <span className="plan-edit-preview-sub">
+                        {editingPlan.narration || editingPlan.frame_text || "ویرایش متن بدون تغییر در چیدمان صفحه انجام می‌شود."}
+                      </span>
+                    </div>
+                  </div>
+                )}
+                <div className="grid-2" style={{ gap: 12 }}>
+                  <div className="field">
+                    <label>دکوپاژ / نریشن</label>
+                    <textarea
+                      rows={4}
+                      value={editPlanNarration}
+                      onChange={(e) => setEditPlanNarration(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>پرامپت فارسی</label>
+                    <textarea
+                      rows={4}
+                      value={editPlanFrame}
+                      onChange={(e) => setEditPlanFrame(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="grid-2" style={{ gap: 12, marginTop: 12 }}>
+                  <div className="field">
+                    <label>پرامپت انگلیسی</label>
+                    <textarea
+                      dir="ltr"
+                      className="en-prompt-box"
+                      rows={4}
+                      value={editPlanPromptEn}
+                      onChange={(e) => setEditPlanPromptEn(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>مود / حس (اختیاری)</label>
+                    <input
+                      type="text"
+                      value={editPlanMood}
+                      onChange={(e) => setEditPlanMood(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+              <div className="plan-edit-modal-foot">
+                <button
+                  type="button"
+                  className="sm ghost"
+                  disabled={isSavingModal}
+                  onClick={() => setEditingPlanId(null)}
+                >
+                  انصراف
+                </button>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={isSavingModal}
+                    onClick={() => saveEditPlan(editingPlan, false)}
+                  >
+                    {isSavingModal ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+                    ذخیره متن
+                  </button>
+                  <button
+                    type="button"
+                    className="sm primary"
+                    disabled={isSavingModal}
+                    onClick={() => saveEditPlan(editingPlan, true)}
+                  >
+                    {isSavingModal ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                    ذخیره و تولید مجدد تصاویر
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {zoom && (
-        <div className="lightbox" onClick={() => setZoom(null)}>
+        <div
+          className={`lightbox${activeLightboxItem && lightboxRejectOpen ? " has-reject-bar" : ""}`}
+          onClick={() => setZoom(null)}
+        >
           <button
             type="button"
             className="lightbox-close"

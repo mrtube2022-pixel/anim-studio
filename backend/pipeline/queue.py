@@ -3,6 +3,7 @@ account leasing + failover and automatic resume after rate limits."""
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
 import time
@@ -50,7 +51,7 @@ def _normalize_match_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-_FA_SUFFIX_OPT = r"(?:هایی|های|ها|ان|ین|ات|اش|ام|مان|تان|شان|مون|تون|شون|ش|ا)?"
+_FA_SUFFIX_OPT = r"(?:هایی|های|ها|ان|ین|ات|اش|ام|مان|تان|شان|مون|تون|شون|ی|ش|ا)?"
 _KNOWN_FUSED_FA_PAIRS: tuple[tuple[str, str], ...] = (
     ("سیاهپوست", "سیاه پوست"),
     ("سرخپوست", "سرخ پوست"),
@@ -61,17 +62,111 @@ _KNOWN_FUSED_FA_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _norm_asset_key(item: dict) -> str:
+    raw = (
+        str(item.get("english_tag") or "").strip()
+        or str(item.get("tag") or "").strip()
+        or str(item.get("name") or "").strip()
+    )
+    norm = _normalize_match_text(raw.lstrip("@#"))
+    return re.sub(r"[\s_\-]+", "", norm)
+
+
+def _expand_fused_variants(norm_tok: str) -> list[str]:
+    """Expand known bidirectional fused<->spaced Persian compounds (including inside multi-word tokens)."""
+    variants = [norm_tok]
+    for fused, spaced in _KNOWN_FUSED_FA_PAIRS:
+        for cur in list(variants):
+            if re.search(rf"(?<!\w){re.escape(fused)}(?!\w)", cur):
+                cand = re.sub(rf"(?<!\w){re.escape(fused)}(?!\w)", spaced, cur)
+                if cand not in variants:
+                    variants.append(cand)
+            if re.search(rf"(?<!\w){re.escape(spaced)}(?!\w)", cur):
+                cand = re.sub(rf"(?<!\w){re.escape(spaced)}(?!\w)", fused, cur)
+                if cand not in variants:
+                    variants.append(cand)
+    return variants
+
+
+def _collect_asset_tokens(ch: dict) -> list[str]:
+    """Collect deduplicated match tokens (tag, english_tag, name, digit-stripped name, aliases)."""
+    raw_aliases = ch.get("aliases") or ""
+    alias_list: list[str] = []
+    if isinstance(raw_aliases, str) and raw_aliases.strip():
+        alias_list = [a.strip().lstrip("@#") for a in re.split(r"[,،;؛|\n]+", raw_aliases) if a.strip()]
+    elif isinstance(raw_aliases, list):
+        alias_list = [str(a).strip().lstrip("@#") for a in raw_aliases if str(a).strip()]
+    raw_name = (ch.get("name") or "").strip()
+    stripped_name = re.sub(r"[\s_-]*[0-9۰-۹]+$", "", raw_name).strip()
+    raw_tokens = [
+        tok for tok in (
+            (ch.get("tag") or "").strip().lstrip("@#"),
+            (ch.get("english_tag") or "").strip().lstrip("@#"),
+            raw_name,
+            stripped_name if (stripped_name and stripped_name != raw_name) else "",
+            *alias_list,
+        )
+        if tok
+    ]
+    tokens: list[str] = []
+    seen_norm: set[str] = set()
+    for tok in raw_tokens:
+        nt = _normalize_match_text(tok)
+        if nt and nt not in seen_norm:
+            seen_norm.add(nt)
+            tokens.append(tok)
+    return tokens
+
+
+def _resolve_explicit_mentions(
+    tokens_per_item: list[list[str]],
+    raw_text: str,
+) -> tuple[dict[int, int], str]:
+    """Resolve explicit `@mention` tags using word boundaries + longest-span-wins per `@` index.
+
+    Returns `(explicit_hits_by_item_idx, masked_normalized_text)` where consumed `@mention` spans
+    are replaced with spaces so multi-word tags like `@مردم سیاه‌پوست` or `@سیاهپوست بدون لباس`
+    never leak shorter prefixes (`@مرد`, `@مردم`) or auto-trigger solo `سیاهپوست`.
+    """
+    norm_txt = _normalize_match_text(raw_text)
+    if "@" not in norm_txt:
+        return {}, norm_txt
+
+    by_start: dict[int, list[tuple[int, int]]] = {}
+    for idx, toks in enumerate(tokens_per_item):
+        for tok in toks:
+            nt = _normalize_match_text(tok)
+            if not nt:
+                continue
+            for vt in _expand_fused_variants(nt):
+                parts = [re.escape(p) for p in vt.split(" ") if p]
+                if not parts:
+                    continue
+                core = r"[\s\u200c]*".join(parts)
+                for m in re.finditer(rf"(?<!\w)@\s*{core}(?!\w)", norm_txt):
+                    by_start.setdefault(m.start(), []).append((m.end(), idx))
+
+    if not by_start:
+        return {}, norm_txt
+
+    hits: dict[int, int] = {}
+    chars = list(norm_txt)
+    for start, matches in by_start.items():
+        max_end = max(end for end, _ in matches)
+        winners = {idx for end, idx in matches if end == max_end}
+        for idx in winners:
+            hits[idx] = hits.get(idx, 0) + 1
+        for pos in range(start, min(max_end, len(chars))):
+            chars[pos] = " "
+    masked = re.sub(r"\s+", " ", "".join(chars)).strip()
+    return hits, masked
+
+
 def _token_match_count(token: str, normalized_haystack: str) -> int:
     norm_tok = _normalize_match_text(token)
     if not norm_tok or not normalized_haystack:
         return 0
-    # Expand known bidirectional fused<->spaced Persian compounds (e.g. سیاهپوست <-> سیاه پوست)
-    variants = [norm_tok]
-    for fused, spaced in _KNOWN_FUSED_FA_PAIRS:
-        if norm_tok == fused and spaced not in variants:
-            variants.append(spaced)
-        elif norm_tok == spaced and fused not in variants:
-            variants.append(fused)
+    variants = _expand_fused_variants(norm_tok)
     best = 0
     for vt in variants:
         parts = [re.escape(p) for p in vt.split(" ") if p]
@@ -80,9 +175,15 @@ def _token_match_count(token: str, normalized_haystack: str) -> int:
         core = r"[\s\u200c]*".join(parts)
         is_persian = any("\u0600" <= ch <= "\u06ff" for ch in vt)
         compact_len = len(vt.replace(" ", ""))
-        # Bounded Persian plural/clitic suffixes only on tokens >= 4 chars so 3-char names (e.g. علی)
-        # never falsely match words like علیم or تعلیم.
-        suffix = _FA_SUFFIX_OPT if (is_persian and compact_len >= 4) else ""
+        # Bounded Persian plural/clitic/indefinite suffixes only on tokens >= 4 chars so 3-char
+        # names (e.g. علی) never falsely match words like علیم or تعلیم.
+        # For ASCII/English tokens >= 4 chars, allow simple plural (s/es).
+        if is_persian and compact_len >= 4:
+            suffix = _FA_SUFFIX_OPT
+        elif not is_persian and compact_len >= 4:
+            suffix = r"(?:es|s)?"
+        else:
+            suffix = ""
         cnt = len(re.findall(rf"(?<!\w){core}{suffix}(?!\w)", normalized_haystack))
         if cnt > best:
             best = cnt
@@ -120,45 +221,51 @@ def _plan_match_text(pl: dict) -> str:
 
 
 def select_plan_characters(ep_chars: list[dict], plan: dict, all_plans: list[dict]) -> list[dict]:
-    """Return episode/series characters that belong to `plan`.
+    """Return episode/series/project characters that belong to `plan`.
 
     Uses canonical Persian normalization, bidirectional fused/spaced matching,
-    bounded Persian plural/clitic suffixes (on stems >= 4 chars), optional `aliases`,
-    and visual-first matching (falling back to narration only when visual fields are empty).
-    The `not mentioned_anywhere` fallback applies ONLY to episode-scoped assets so
-    series/project libraries never flood unrelated shots. Caps extra refs to top 4.
+    bounded Persian plural/clitic/indefinite suffixes (on stems >= 4 chars), English
+    plural matching, optional `aliases`, `auto_match` manual `@tag`-only mode with
+    longest-span-wins `@mention` resolution, deduplicated tokens (preventing alias
+    inflation), and visual-first matching (falling back to narration only when visual
+    fields are empty). The `not mentioned_anywhere` fallback applies ONLY to
+    episode-scoped assets so series/project libraries never flood unrelated shots.
+    Caps extra refs to top 4.
     """
     valid = [ch for ch in ep_chars if (ch.get("path") or "").strip() and Path(ch["path"]).is_file()]
     if not valid:
         return []
-    plan_haystack = _normalize_match_text(_plan_match_text(plan))
-    all_haystack = _normalize_match_text(" ".join(_plan_match_text(pl) for pl in (all_plans or [plan])))
+    raw_vis = _plan_match_text(plan)
+    raw_all_vis = " ".join(_plan_match_text(pl) for pl in (all_plans or [plan]))
+
+    tokens_per_item = [_collect_asset_tokens(ch) for ch in valid]
+    explicit_hits_map, masked_vis_norm = _resolve_explicit_mentions(tokens_per_item, raw_vis)
+    all_explicit_map, all_masked_norm = _resolve_explicit_mentions(tokens_per_item, raw_all_vis)
+
     scored_chosen: list[tuple[int, int, int, dict]] = []
-    for order_idx, ch in enumerate(valid):
-        raw_aliases = ch.get("aliases") or ""
-        alias_list: list[str] = []
-        if isinstance(raw_aliases, str) and raw_aliases.strip():
-            alias_list = [a.strip().lstrip("@#") for a in re.split(r"[,،;؛|\n]+", raw_aliases) if a.strip()]
-        elif isinstance(raw_aliases, list):
-            alias_list = [str(a).strip().lstrip("@#") for a in raw_aliases if str(a).strip()]
-        raw_name = (ch.get("name") or "").strip()
-        stripped_name = re.sub(r"[\s_-]+[0-9۰-۹]+$", "", raw_name).strip()
-        tokens = [
-            tok for tok in (
-                (ch.get("tag") or "").strip().lstrip("@#"),
-                (ch.get("english_tag") or "").strip().lstrip("@#"),
-                raw_name,
-                stripped_name if (stripped_name and stripped_name != raw_name) else "",
-                *alias_list,
-            )
-            if tok
-        ]
-        plan_hits = sum(_token_match_count(tok, plan_haystack) for tok in tokens)
-        mentioned_anywhere = plan_hits > 0 or any(_token_matches_text(tok, all_haystack) for tok in tokens)
+    for order_idx, (ch, tokens) in enumerate(zip(valid, tokens_per_item)):
+        auto_match = bool(int(ch.get("auto_match", 1) if ch.get("auto_match") is not None else 1))
         scope = str(ch.get("scope") or "episode").strip().lower()
         is_ep_scope = scope in ("", "episode")
+        scope_rank = 0 if is_ep_scope else (1 if scope == "series" else 2)
+        exp_hits = explicit_hits_map.get(order_idx, 0)
+
+        if not auto_match:
+            # Manual @tag-only mode: match ONLY when explicitly @mentioned in visual text
+            if exp_hits > 0:
+                scored_chosen.append((scope_rank, -exp_hits, order_idx, ch))
+            continue
+
+        # Take max single-token match count (avoids alias inflation when کریستف کلمب matches 3 tokens)
+        auto_hits = max((_token_match_count(tok, masked_vis_norm) for tok in tokens), default=0)
+        plan_hits = exp_hits + auto_hits
+        mentioned_anywhere = (
+            plan_hits > 0
+            or all_explicit_map.get(order_idx, 0) > 0
+            or any(_token_matches_text(tok, all_masked_norm) for tok in tokens)
+        )
         if plan_hits > 0 or (is_ep_scope and not mentioned_anywhere):
-            scored_chosen.append((0 if is_ep_scope else 1, -plan_hits, order_idx, ch))
+            scored_chosen.append((scope_rank, -plan_hits, order_idx, ch))
     scored_chosen.sort(key=lambda t: (t[0], t[1], t[2]))
     chosen = [item[3] for item in scored_chosen[:4]]
     # Preserve original input order for deterministic downstream prompt notes
@@ -696,19 +803,27 @@ class QueueRunner:
             seen_tags: set[str] = set()
             ep_chars = db.q("SELECT * FROM episode_characters WHERE episode_id=? ORDER BY id", (ep["id"],))
             for ch in ep_chars:
-                tg_k = ((ch.get("english_tag") or ch.get("tag") or ch.get("name") or "").strip().lstrip("@#").lower())
+                tg_k = _norm_asset_key(ch)
                 if tg_k:
                     seen_tags.add(tg_k)
                 combined_refs.append({**ch, "kind": "character", "scope": "episode"})
             if ep.get("series_id"):
-                s_assets = db.q("SELECT * FROM series_assets WHERE series_id=? ORDER BY id", (int(ep["series_id"]),))
+                s_assets = db.q("SELECT * FROM series_assets WHERE series_id=? ORDER BY kind, id", (int(ep["series_id"]),))
                 for sa in s_assets:
-                    tg_k = ((sa.get("english_tag") or sa.get("tag") or sa.get("name") or "").strip().lstrip("@#").lower())
+                    tg_k = _norm_asset_key(sa)
                     if tg_k and tg_k in seen_tags:
                         continue
                     if tg_k:
                         seen_tags.add(tg_k)
                     combined_refs.append({**sa, "scope": "series"})
+            p_assets = db.q("SELECT * FROM project_assets WHERE project_id=? ORDER BY kind, id", (pid,))
+            for pa in p_assets:
+                tg_k = _norm_asset_key(pa)
+                if tg_k and tg_k in seen_tags:
+                    continue
+                if tg_k:
+                    seen_tags.add(tg_k)
+                combined_refs.append({**pa, "scope": "project"})
             if combined_refs:
                 all_plans = db.q(
                     "SELECT narration, decoupage_text, frame_text, prompt_en FROM plans WHERE episode_id=?",
@@ -837,6 +952,35 @@ class QueueRunner:
                 )
                 if part
             )
+            exemplar_ref = ""
+            if (
+                bool(settings.get("visual_exemplar_enabled", True))
+                and not edit_source
+                and not continuity_ref
+                and len(extra_refs) <= 2
+                and rule_query
+            ):
+                try:
+                    from . import memory as _mem
+
+                    ex_match = _mem.retrieve_visual_exemplar(
+                        pid,
+                        query_text=rule_query,
+                        exclude_plan_id=int(plan["id"]),
+                        exclude_episode_id=int(ep["id"]),
+                        min_similarity=0.20,
+                    )
+                    if ex_match and ex_match.get("path"):
+                        ex_p = str(ex_match["path"])
+                        if ex_p not in base_refs and ex_p not in extra_refs and Path(ex_p).is_file():
+                            exemplar_ref = ex_p
+                            subject = (
+                                f"{subject}\n"
+                                "[STYLE EXEMPLAR ONLY: Use the attached optional exemplar frame strictly as a secondary cue "
+                                "for ink line weight, sparse irregular hatching, and framing energy; NEVER copy its characters, poses, props, or layout.]"
+                            )
+                except Exception:
+                    exemplar_ref = ""
             prompt = build_image_prompt(
                 template,
                 subject,
@@ -857,6 +1001,7 @@ class QueueRunner:
                 "extra_ref_items": extra_ref_items,
                 "edit_source_path": edit_source,
                 "continuity_ref_path": continuity_ref,
+                "exemplar_ref_path": exemplar_ref,
                 "_log_fn": self._log,
             }
             eff_prov = (proj.get("image_provider") if proj else None) or settings["provider"]
@@ -871,22 +1016,63 @@ class QueueRunner:
                 )
                 if prev_im and prev_im.get("account_id"):
                     ep_prefer_acct = int(prev_im["account_id"])
-            gen_meta = {"chat_url": ""}
+            gen_meta = {"chat_url": "", "prov_cls": ""}
+            tmp_out = out.parent / ".staging" / out.name
+            tmp_out.parent.mkdir(parents=True, exist_ok=True)
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
 
             async def _run_gen(p):
-                res = await p.generate_image(prompt, refs, out)
+                gen_meta["prov_cls"] = p.__class__.__name__
+                res = await p.generate_image(prompt, refs, tmp_out)
                 gen_meta["chat_url"] = (getattr(p, "_last_chat_url", "") or "").strip()
                 return res
 
             t0 = time.monotonic()
-            _, acct = await self.run_with_failover(
-                _run_gen,
-                on_account=on_acct,
-                allowed=allowed,
-                settings_override=override,
-                provider_override=eff_prov,
-                prefer_override=ep_prefer_acct,
-            )
+            try:
+                _, acct = await self.run_with_failover(
+                    _run_gen,
+                    on_account=on_acct,
+                    allowed=allowed,
+                    settings_override=override,
+                    provider_override=eff_prov,
+                    prefer_override=ep_prefer_acct,
+                )
+                if eff_prov != "mock" and tmp_out.is_file():
+                    from . import visual_qa as _vqa_chk
+
+                    is_real_prov = gen_meta["prov_cls"] in ("WebProvider", "OpenAIAPIProvider", "GeminiAPIProvider")
+                    check_blank = (not os.environ.get("DECOUPAGE_TEST_MODE")) or is_real_prov
+                    if check_blank and _vqa_chk.is_blank_or_corrupt_image(tmp_out):
+                        raise ProviderError("تصویر خروجی خالی یا خراب بود و ذخیره نشد؛ تلاش مجدد انجام می‌شود.")
+                    non_edit_chk = [p for p in (list(base_refs) + list(extra_refs)) if p]
+                    if continuity_ref and continuity_ref != edit_source:
+                        non_edit_chk.append(continuity_ref)
+                    if exemplar_ref and not edit_source and not continuity_ref:
+                        non_edit_chk.append(exemplar_ref)
+                    clone_hit = _vqa_chk.detect_reference_clone(tmp_out, non_edit_chk) if non_edit_chk else None
+                    if clone_hit:
+                        raise ProviderError(
+                            f"تصویر دریافتی با رفرنس ورودی ({Path(clone_hit).name}) یکسان بود و ذخیره نشد؛ بازتولید انجام می‌شود."
+                        )
+                    if edit_source and _vqa_chk.detect_reference_clone(tmp_out, [edit_source], exact_only=True):
+                        raise ProviderError(
+                            "تصویر دریافتی دقیقاً همان نسخه قبلی بدون تغییر بود و ذخیره نشد؛ بازتولید انجام می‌شود."
+                        )
+                if tmp_out.is_file():
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(tmp_out, out)
+            finally:
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                try:
+                    if tmp_out.parent.exists() and not any(tmp_out.parent.iterdir()):
+                        tmp_out.parent.rmdir()
+                except Exception:
+                    pass
             gen_sec = max(0.1, time.monotonic() - t0)
             db.ex(
                 "UPDATE images SET status='done', path=?, account_id=?, chat_url=?, error=NULL, regen_hint='', edit_source_path='', continuity_ref_path='', updated_at=? WHERE id=?",
@@ -1105,7 +1291,7 @@ def refresh_status(plan_id: int, episode_id: int, runner_inst: QueueRunner | Non
                     xml_path, summary = premiere.build_premiere_xml(
                         ep,
                         plans,
-                        fps=int(s.get("premiere_fps") or 25),
+                        fps=float(s.get("premiere_fps") or 25),
                         default_sec=float(s.get("premiere_default_sec") or 4.0),
                         width=int((proj or {}).get("width") or 1920),
                         height=int((proj or {}).get("height") or 1080),

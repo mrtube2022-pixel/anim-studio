@@ -63,9 +63,10 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "qa_auto_regen": False,       # OFF by default to preserve quota; max 1 retry per image when enabled
     "qa_min_score": 6.0,          # Minimum QA score (0..10) before flagging / auto-regen
     "director_critic_pass": False, # Opt-in second-pass Director Critic (keeps ChatGPT first pass fast & pure by default)
+    "visual_exemplar_enabled": True, # Budget-safe retrieval of at most 1 high-similarity visual exemplar frame (never modifies ref_1..3)
     "font": "Yekan Bakh",         # Yekan Bakh | Vazirmatn
     "premiere_version": "auto",   # auto | 2026 | 2025 | custom path
-    "premiere_fps": 25,           # 24 | 25 | 30
+    "premiere_fps": 25,           # 24 | 25 | 29.97 | 30
     "premiere_default_sec": 4.0,  # fallback duration per plan when timing is missing
     "premiere_timing_mode": "fixed",  # fixed | decoupage
     "premiere_auto_open": False,  # auto-launch Premiere when episode finishes generating

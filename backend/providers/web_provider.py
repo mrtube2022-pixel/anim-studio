@@ -650,13 +650,19 @@ class WebProvider(ChatGPTProvider):
         return False
 
     async def _alert_and_last_reply_text(self, page) -> str:
-        alert_sel = self.sel.get("alert_containers", "[role='alert'], [data-testid*='toast'], [class*='toast'], [role='status']")
+        alert_sel = self.sel.get(
+            "alert_containers",
+            "[role='alert'], [data-testid*='toast'], [class*='toast'], [role='status'], [role='dialog'], [data-testid*='banner'], [data-testid*='limit']",
+        )
         try:
             alerts = await asyncio.wait_for(
                 page.evaluate(
                     """(alertSel) => {
                         const parts = [];
                         for (const el of document.querySelectorAll(alertSel)) {
+                            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                            const visible = r ? (r.width > 0 && r.height > 0) : (el.offsetParent !== null);
+                            if (!visible) continue;
                             const t = (el.innerText || '').trim();
                             if (t) parts.push(t);
                         }
@@ -732,6 +738,9 @@ class WebProvider(ChatGPTProvider):
             "unable to upload",
             "unable to process upload",
             "something went wrong while uploading",
+            "upload failed",
+            "could not upload",
+            "couldn't upload",
         )
         for s in markers:
             idx = low.find(s)
@@ -759,33 +768,32 @@ class WebProvider(ChatGPTProvider):
 
     async def _has_pending_image_preview(self, page) -> bool:
         try:
-            return bool(
-                await asyncio.wait_for(
-                    page.evaluate(
-                        """() => {
-                            const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]';
-                            const nodes = document.querySelectorAll(asstSel);
-                            if (!nodes.length) return false;
-                            const last = nodes[nodes.length - 1];
-                            if (last.querySelector('[role="progressbar"], .animate-spin, [data-testid*="image-gen"]')) return true;
-                            for (const im of last.querySelectorAll('img')) {
-                                if (!im.complete) return true;
-                                let cur = im;
-                                for (let depth = 0; cur && depth < 4; depth++) {
-                                    const st = getComputedStyle(cur);
-                                    if (parseFloat(st.opacity || '1') < 0.9) return true;
-                                    const flt = (st.filter || '');
-                                    const m = flt.match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
-                                    if (m && parseFloat(m[1]) > 1) return true;
-                                    cur = cur.parentElement;
-                                }
+            res = await asyncio.wait_for(
+                page.evaluate(
+                    """() => {
+                        const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]';
+                        const nodes = document.querySelectorAll(asstSel);
+                        if (!nodes.length) return false;
+                        const last = nodes[nodes.length - 1];
+                        if (last.querySelector('[role="progressbar"], .animate-spin, [data-testid*="image-gen"]')) return true;
+                        for (const im of last.querySelectorAll('img')) {
+                            if (!im.complete) return true;
+                            let cur = im;
+                            for (let depth = 0; cur && depth < 4; depth++) {
+                                const st = getComputedStyle(cur);
+                                if (parseFloat(st.opacity || '1') < 0.9) return true;
+                                const flt = (st.filter || '');
+                                const m = flt.match(/blur\\((\\d+(?:\\.\\d+)?)px\\)/);
+                                if (m && parseFloat(m[1]) > 1) return true;
+                                cur = cur.parentElement;
                             }
-                            return false;
-                        }"""
-                    ),
-                    timeout=5.0,
-                )
+                        }
+                        return false;
+                    }"""
+                ),
+                timeout=5.0,
             )
+            return res is True
         except Exception:
             return False
 
@@ -864,6 +872,18 @@ class WebProvider(ChatGPTProvider):
                 return loc.first
         return None
 
+    async def _safe_set_files(self, inp, files, timeout_ms: int = 15000):
+        try:
+            await inp.set_input_files(files, timeout=timeout_ms)
+        except TypeError:
+            await inp.set_input_files(files)
+
+    async def _safe_click(self, loc, timeout_ms: int = 10000):
+        try:
+            await loc.click(timeout=timeout_ms)
+        except TypeError:
+            await loc.click()
+
     async def _set_input_files(self, page, inp, valid: list[str]):
         is_multi = False
         try:
@@ -873,39 +893,76 @@ class WebProvider(ChatGPTProvider):
         if is_multi and len(valid) > 2:
             # Upload in gentle chunks of 2 to avoid ChatGPT transient upload-processing errors
             for i in range(0, len(valid), 2):
-                await inp.set_input_files(valid[i: i + 2])
+                if i > 0:
+                    await self._check_blockers(page, check_policy_refusal=False)
+                    inp = await self._find_file_input(page, multi=True) or inp
+                await self._safe_set_files(inp, valid[i: i + 2])
                 if i + 2 < len(valid):
                     await page.wait_for_timeout(350)
         elif is_multi or len(valid) <= 1:
-            await inp.set_input_files(valid)
+            await self._safe_set_files(inp, valid)
         else:
             for fpath in valid:
-                await inp.set_input_files(fpath)
+                await self._safe_set_files(inp, fpath)
                 await page.wait_for_timeout(500)
 
     async def _count_composer_attachments(self, page) -> int:
         try:
-            n = await page.evaluate(
-                """() => {
-                    const form = document.querySelector('form');
-                    if (!form) return 0;
-                    const tiles = form.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-tile"]');
-                    if (tiles.length > 0) {
+            n = await asyncio.wait_for(
+                page.evaluate(
+                    """() => {
+                        const form = document.querySelector('form');
+                        if (!form) return 0;
+                        const tiles = form.querySelectorAll(
+                            '[data-testid*="attachment"], [data-testid*="file-tile"], [data-testid*="file-chip"], [data-testid*="upload"]'
+                        );
+                        if (tiles.length > 0) {
+                            let cnt = 0;
+                            for (const el of tiles) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width >= 10 && r.height >= 10) cnt++;
+                            }
+                            if (cnt > 0) return cnt;
+                        }
+                        const rmBtns = form.querySelectorAll(
+                            'button[aria-label*="Remove"], button[aria-label*="remove"], button[aria-label*="حذف"]'
+                        );
+                        if (rmBtns.length > 0) {
+                            let cnt = 0;
+                            for (const el of rmBtns) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width >= 10 && r.height >= 10) cnt++;
+                            }
+                            if (cnt > 0) return cnt;
+                        }
+                        const imgs = form.querySelectorAll('img');
                         let cnt = 0;
-                        for (const el of tiles) {
-                            const r = el.getBoundingClientRect();
-                            if (r.width >= 10 && r.height >= 10) cnt++;
+                        for (const el of imgs) {
+                            const s = el.currentSrc || el.src || '';
+                            if (
+                                s.startsWith('blob:') ||
+                                s.startsWith('data:') ||
+                                s.includes('oaiusercontent') ||
+                                s.includes('estuary') ||
+                                s.includes('backend-api/files')
+                            ) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width >= 20 && r.height >= 20) cnt++;
+                            }
                         }
                         if (cnt > 0) return cnt;
-                    }
-                    const imgs = form.querySelectorAll('img[src^="blob:"], img[src^="data:"]');
-                    let cnt = 0;
-                    for (const el of imgs) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width >= 10 && r.height >= 10) cnt++;
-                    }
-                    return cnt;
-                }"""
+                        const bgs = form.querySelectorAll('[style*="background-image"]');
+                        for (const el of bgs) {
+                            const bg = el.style && el.style.backgroundImage ? el.style.backgroundImage : '';
+                            if (bg.includes('blob:') || bg.includes('oaiusercontent') || bg.includes('estuary')) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width >= 24 && r.height >= 24) cnt++;
+                            }
+                        }
+                        return cnt;
+                    }"""
+                ),
+                timeout=5.0,
             )
             if isinstance(n, bool) or not isinstance(n, (int, float)):
                 return -1
@@ -913,22 +970,39 @@ class WebProvider(ChatGPTProvider):
         except Exception:
             return -1
 
-    async def _wait_upload_idle(self, page, timeout_sec: float = 45.0):
+    async def _wait_upload_idle(self, page, timeout_sec: float = 25.0):
         await page.wait_for_timeout(500)
         deadline = time.time() + timeout_sec
+        still_uploading = False
         while time.time() < deadline:
             await self._check_blockers(page, check_policy_refusal=False)
-            uploading = await page.evaluate(
-                """() => {
-                    const form = document.querySelector('form');
-                    if (!form) return false;
-                    const busy = form.querySelector('[role="progressbar"], [aria-busy="true"], .animate-spin');
-                    return !!busy;
-                }"""
-            )
+            try:
+                uploading = bool(
+                    await asyncio.wait_for(
+                        page.evaluate(
+                            """() => {
+                                const form = document.querySelector('form');
+                                if (!form) return false;
+                                const busyNodes = form.querySelectorAll('[role="progressbar"], [aria-busy="true"], .animate-spin');
+                                for (const el of busyNodes) {
+                                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                                    if (!r || (r.width > 0 && r.height > 0)) return true;
+                                }
+                                return false;
+                            }"""
+                        ),
+                        timeout=5.0,
+                    )
+                )
+            except Exception:
+                uploading = False
+            still_uploading = uploading
             if not uploading:
                 break
             await page.wait_for_timeout(400)
+        if still_uploading:
+            await self._save_debug_screenshot(page, "upload_stalled")
+            raise ProviderError("آپلود تصاویر رفرنس در ChatGPT بیش از حد طول کشید و متوقف شد.")
         await page.wait_for_timeout(350)
 
     async def _attach_files_once(self, page, valid: list[str]):
@@ -942,21 +1016,40 @@ class WebProvider(ChatGPTProvider):
             await self._save_debug_screenshot(page, "no_file_input")
             raise ProviderError("دکمه یا ورودی آپلود تصویر در صفحه ChatGPT پیدا نشد.")
         try:
-            async with page.expect_file_chooser(timeout=5000) as fc_info:
-                await btn.click()
+            async with page.expect_file_chooser(timeout=4000) as fc_info:
+                await self._safe_click(btn, timeout_ms=8000)
             fc = await fc_info.value
             await fc.set_files(valid)
-        except Exception:
-            inp = await self._find_file_input(page, multi=len(valid) > 1)
-            if inp is None:
-                await self._save_debug_screenshot(page, "no_file_input")
-                raise ProviderError("ورودی آپلود تصاویر رفرنس پیدا نشد.")
-            await self._set_input_files(page, inp, valid)
-
-    async def _upload_files(self, page, files: list[str]):
-        valid = [str(f) for f in files if f and Path(f).is_file()]
-        if not valid:
             return
+        except Exception:
+            pass
+        menu_sel = (
+            "[role='menuitem']:has-text('Add photos'), "
+            "[role='menuitem']:has-text('Upload'), "
+            "[role='menuitem']:has-text('افزودن عکس'), "
+            "button:has-text('Add photos & files')"
+        )
+        menu_item = page.locator(menu_sel).first
+        try:
+            if await menu_item.count() and await menu_item.is_visible():
+                async with page.expect_file_chooser(timeout=5000) as fc_info:
+                    await self._safe_click(menu_item, timeout_ms=8000)
+                fc = await fc_info.value
+                await fc.set_files(valid)
+                return
+        except Exception:
+            pass
+        inp = await self._find_file_input(page, multi=len(valid) > 1)
+        if inp is None:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            await self._save_debug_screenshot(page, "no_file_input")
+            raise ProviderError("ورودی آپلود تصاویر رفرنس پیدا نشد.")
+        await self._set_input_files(page, inp, valid)
+
+    async def _upload_files_inner(self, page, valid: list[str]):
         before_att = await self._count_composer_attachments(page)
         await self._attach_files_once(page, valid)
         await self._wait_upload_idle(page)
@@ -975,12 +1068,22 @@ class WebProvider(ChatGPTProvider):
                     await self._save_debug_screenshot(page, "upload_not_attached")
                     raise ProviderError("تصویر رفرنس در کادر ChatGPT پیوست نشد.")
 
+    async def _upload_files(self, page, files: list[str]):
+        valid = [str(f) for f in files if f and Path(f).is_file()]
+        if not valid:
+            return
+        await _wait_bound(
+            self._upload_files_inner(page, valid),
+            75.0,
+            "مرحله آپلود تصاویر رفرنس در ChatGPT قفل شد.",
+        )
+
     async def _send(self, page, text: str, files: list[str] | None = None):
         if files:
             await self._upload_files(page, files)
 
         box = page.locator(self.sel["prompt_box"]).first
-        await box.click()
+        await self._safe_click(box, timeout_ms=10000)
         await page.wait_for_timeout(200)
         # Clear any leftover text, then try fast clipboard paste (with insert_text fallback)
         await page.keyboard.press("Control+A")
@@ -1030,11 +1133,11 @@ class WebProvider(ChatGPTProvider):
         before_user = await page.locator(user_sel).count()
         send = page.locator(self.sel["send_button"]).first
         clicked = False
-        deadline = time.time() + 90
+        deadline = time.time() + 35
         while time.time() < deadline:
             await self._check_blockers(page, check_policy_refusal=False)
             if await send.count() and await send.is_enabled():
-                await send.click()
+                await self._safe_click(send, timeout_ms=10000)
                 clicked = True
                 break
             await page.wait_for_timeout(1000)
@@ -1115,25 +1218,44 @@ class WebProvider(ChatGPTProvider):
                 page.evaluate(
                     """(opts) => {
                         const excluded = new Set(opts.exclude || []);
+                        const excludedIds = new Set();
+                        for (const u of excluded) {
+                            const m = String(u || '').match(/[?&]id=([^&]+)/);
+                            if (m && m[1]) excludedIds.add(m[1]);
+                        }
                         const minAsst = Number(opts.minAsst || 0);
-                        const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"]';
+                        const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"], [data-turn="assistant"], article[data-turn="assistant"]';
+                        const userOrChromeSel = '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-content-search-unit-key$=":user"], [data-turn="user"], article[data-turn="user"], [data-testid*="user-message"], [data-testid*="attachment"], [data-testid*="file-tile"], form, nav, aside, header';
                         const asstNodes = minAsst > 0 ? Array.from(document.querySelectorAll(asstSel)) : [];
                         const oldAsst = minAsst > 0 ? new Set(asstNodes.slice(0, minAsst)) : new Set();
                         const imgs = Array.from(document.querySelectorAll('img'));
                         let last = null;
                         for (const img of imgs) {
-                            if (img.closest('[data-message-author-role="user"], [data-user-message-bubble="true"], [data-content-search-unit-key$=":user"], form, nav, aside, header')) continue;
+                            if (img.closest(userOrChromeSel)) continue;
                             const curSrc = img.currentSrc || img.src || '';
                             if (!curSrc || excluded.has(curSrc) || (img.src && excluded.has(img.src))) continue;
+                            const idMatch = curSrc.match(/[?&]id=([^&]+)/);
+                            if (idMatch && idMatch[1] && excludedIds.has(idMatch[1])) continue;
                             const owner = img.closest(asstSel);
-                            if (oldAsst.size > 0) {
-                                if (!owner || oldAsst.has(owner)) continue;
-                            }
+                            // STRICT: never accept any image outside an assistant response container
+                            if (!owner) continue;
+                            if (oldAsst.size > 0 && oldAsst.has(owner)) continue;
                             if (!img.complete || img.naturalWidth < 256 || img.naturalHeight < 256) continue;
+                            // Skip assistant turns that are still displaying an active upload/generation spinner
+                            const spinners = owner.querySelectorAll('[role="progressbar"], .animate-spin');
+                            let ownerBusy = false;
+                            for (const sp of spinners) {
+                                const sr = sp.getBoundingClientRect();
+                                if (sr.width > 0 && sr.height > 0) {
+                                    ownerBusy = true;
+                                    break;
+                                }
+                            }
+                            if (ownerBusy) continue;
                             const rect = img.getBoundingClientRect();
                             let obscured = false;
                             let cur = img;
-                            for (let depth = 0; cur && depth < 4; depth++) {
+                            for (let depth = 0; cur && depth < 7; depth++) {
                                 const st = getComputedStyle(cur);
                                 if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.9) {
                                     obscured = true;
@@ -1149,12 +1271,7 @@ class WebProvider(ChatGPTProvider):
                             if (obscured) continue;
                             const smallBoxOk = img.naturalWidth >= 384 && img.naturalHeight >= 256;
                             if ((rect.width < 100 || rect.height < 100) && !smallBoxOk) continue;
-                            const inAsst = !!owner;
-                            const altOk = /generated|image|تصویر|dalle/i.test(img.alt || '');
-                            const srcOk = /oaiusercontent|files\\.oaiusercontent|estuary\\/content|backend-api\\/estuary|chatgpt\\.com\\/backend-api|^blob:/i.test(curSrc);
-                            if (inAsst || altOk || srcOk) {
-                                last = { src: curSrc, width: img.naturalWidth, height: img.naturalHeight };
-                            }
+                            last = { src: curSrc, width: img.naturalWidth, height: img.naturalHeight };
                         }
                         return last;
                     }""",
@@ -1475,11 +1592,11 @@ class WebProvider(ChatGPTProvider):
         before_user = await page.locator(user_sel).count()
         send = page.locator(self.sel["send_button"]).first
         clicked = False
-        deadline = time.time() + 90
+        deadline = time.time() + 35
         while time.time() < deadline:
             await self._check_blockers(page, check_policy_refusal=False)
             if await send.count() and await send.is_enabled():
-                await send.click()
+                await self._safe_click(send, timeout_ms=10000)
                 clicked = True
                 break
             await page.wait_for_timeout(1000)
@@ -1525,13 +1642,25 @@ class WebProvider(ChatGPTProvider):
         # bypasses prepare_named_extra_refs, @-probing, and uploaded_extra_refs while still reusing base/character refs via @.
         edit_src_raw = str(self.settings.get("edit_source_path") or "").strip()
         cont_ref_raw = str(self.settings.get("continuity_ref_path") or "").strip()
+        ex_ref_raw = str(self.settings.get("exemplar_ref_path") or "").strip()
         edit_file = edit_src_raw if (edit_src_raw and Path(edit_src_raw).is_file()) else ""
         cont_file = (
             cont_ref_raw
             if (cont_ref_raw and Path(cont_ref_raw).is_file() and cont_ref_raw != edit_file)
             else ""
         )
-        one_off_uploads = [p for p in (edit_file, cont_file) if p]
+        exemplar_file = (
+            ex_ref_raw
+            if (
+                ex_ref_raw
+                and not edit_file
+                and not cont_file
+                and Path(ex_ref_raw).is_file()
+            )
+            else ""
+        )
+        lead_one_offs = [p for p in (edit_file, cont_file) if p]
+        tail_one_offs = [exemplar_file] if exemplar_file else []
         if edit_file and cont_file:
             edit_fname = Path(edit_file).name
             cont_fname = Path(cont_file).name
@@ -1555,6 +1684,14 @@ class WebProvider(ChatGPTProvider):
             full_prompt = (
                 f"[CONTINUITY REF: The directly attached reference shot ({cont_fname}) is the shot to match for continuity (raccord: character appearance, outfits, props, lighting, and palette) "
                 "while generating this scene and applying the requested corrections.]\n"
+                + full_prompt
+            )
+        elif exemplar_file:
+            ex_fname = Path(exemplar_file).name
+            full_prompt = (
+                f"[STYLE EXEMPLAR FILE: The directly attached reference ({ex_fname}) is ONLY a secondary style exemplar "
+                "for ink line weight, sparse irregular hatching, and framing energy — NEVER treat it as an edit target and "
+                "NEVER copy its characters, poses, props, or layout. Keep the base style refs and character refs as primary.]\n"
                 + full_prompt
             )
 
@@ -1593,7 +1730,8 @@ class WebProvider(ChatGPTProvider):
                     project_id=project_id,
                     project_name=project_name,
                     english_slug=english_slug,
-                    one_off_uploads=one_off_uploads,
+                    lead_one_offs=lead_one_offs,
+                    tail_one_offs=tail_one_offs,
                     base_refs=base_refs,
                     extra_items=extra_items,
                     ref_paths=ref_paths,
@@ -1614,7 +1752,8 @@ class WebProvider(ChatGPTProvider):
         project_id,
         project_name: str,
         english_slug: str,
-        one_off_uploads: list[str],
+        lead_one_offs: list[str],
+        tail_one_offs: list[str],
         base_refs: list[str],
         extra_items: list[dict],
         ref_paths: list[str],
@@ -1742,7 +1881,7 @@ class WebProvider(ChatGPTProvider):
                     else:
                         missing_paths.append(str(staged_path))
 
-                all_uploads = one_off_uploads + missing_paths
+                all_uploads = lead_one_offs + missing_paths + tail_one_offs
                 if mentioned_names:
                     await self._send_after_mentions(
                         page,
@@ -1771,28 +1910,75 @@ class WebProvider(ChatGPTProvider):
                     "known_extra_map": known_extra_map,
                 }
 
-                if mentioned_names and not missing_paths:
+                if mentioned_names and not missing_paths and not all_uploads:
                     self._log_project_note(
                         f"چت جدید اکانت «{self.account['name']}»: هر {len(mentioned_names)} رفرنس با @ فراخوانی شد (۰ آپلود)."
                     )
-                elif mentioned_names and missing_paths:
+                elif mentioned_names:
                     self._log_project_note(
-                        f"چت جدید اکانت «{self.account['name']}»: {len(mentioned_names)} رفرنس با @ فراخوانی شد و فقط {len(missing_paths)} فایل جدید آپلود شد."
+                        f"چت جدید اکانت «{self.account['name']}»: {len(mentioned_names)} رفرنس با @ فراخوانی شد و فقط {len(all_uploads)} فایل پیوست شد."
                     )
                 else:
                     self._log_project_note(
-                        f"چت جدید اکانت «{self.account['name']}»: {len(missing_paths)} فایل رفرنس آپلود شد (تصاویر بعدی با @ بررسی می‌شوند)."
+                        f"چت جدید اکانت «{self.account['name']}»: {len(all_uploads)} فایل رفرنس آپلود شد (تصاویر بعدی با @ بررسی می‌شوند)."
                     )
             else:
                 upload_list = [str(p) for p, _ in needed] if needed else list(ref_paths or [])
-                all_uploads = one_off_uploads + upload_list
+                all_uploads = lead_one_offs + upload_list + tail_one_offs
                 await self._send(page, full_prompt, all_uploads or None)
+
+            # Blacklist all uploaded user-turn / non-assistant image URLs right after sending
+            # so ChatGPT's newly rendered user-attachment URLs can never be picked as output.
+            try:
+                post_send_srcs = await asyncio.wait_for(
+                    page.evaluate(
+                        """(minAsst) => {
+                            const asstSel = '[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"], [data-dil-response], [data-markdown-text-style="assistant-message"], [data-turn="assistant"], article[data-turn="assistant"]';
+                            const asstNodes = minAsst > 0 ? Array.from(document.querySelectorAll(asstSel)) : [];
+                            const oldAsst = minAsst > 0 ? new Set(asstNodes.slice(0, minAsst)) : new Set();
+                            const out = [];
+                            for (const im of document.querySelectorAll('img')) {
+                                const owner = im.closest(asstSel);
+                                if (!owner || oldAsst.has(owner)) {
+                                    const s1 = im.currentSrc || '';
+                                    const s2 = im.src || '';
+                                    if (s1) out.push(s1);
+                                    if (s2 && s2 !== s1) out.push(s2);
+                                }
+                            }
+                            return out;
+                        }""",
+                        int(pre_asst_count or 0),
+                    ),
+                    timeout=5.0,
+                )
+                if isinstance(post_send_srcs, list):
+                    for s in post_send_srcs:
+                        if s:
+                            pre_srcs.add(str(s))
+            except Exception:
+                pass
+
+            # Build reference lists for post-download clone detection
+            _edit_src_s = str(self.settings.get("edit_source_path") or "").strip()
+            _cont_ref_s = str(self.settings.get("continuity_ref_path") or "").strip()
+            _ex_ref_s = str(self.settings.get("exemplar_ref_path") or "").strip()
+            non_edit_guard_refs: list[str] = list(base_refs)
+            for _it in extra_items:
+                if _it.get("path"):
+                    non_edit_guard_refs.append(str(_it["path"]))
+            if _cont_ref_s and _cont_ref_s != _edit_src_s:
+                non_edit_guard_refs.append(_cont_ref_s)
+            if _ex_ref_s and not _edit_src_s and not _cont_ref_s:
+                non_edit_guard_refs.append(_ex_ref_s)
+            edit_guard_refs = [_edit_src_s] if (_edit_src_s and Path(_edit_src_s).is_file()) else []
 
             deadline = time.time() + timeout
             last_src, stable_since = None, 0.0
             finished_no_img_since: float | None = None
             nudged_text_reply = False
             retries_clicked = 0
+            rejected_clone_count = 0
             while time.time() < deadline:
                 await self._check_blockers(page)
                 found = await self._find_generated_image(
@@ -1806,14 +1992,39 @@ class WebProvider(ChatGPTProvider):
                     src = found["src"]
                     if src == last_src:
                         stable_need = 1.5 if int(found.get("width") or 0) >= 512 else 2.5
-                        if not streaming and (time.time() - stable_since) > stable_need:
+                        if (
+                            not streaming
+                            and (time.time() - stable_since) > stable_need
+                            and not await self._has_pending_image_preview(page)
+                        ):
+                            raw = await self._fetch(page, src)
+                            from ..pipeline import visual_qa as _vqa_guard
+
+                            bad_reason = ""
+                            if _vqa_guard.is_blank_or_corrupt_image(raw):
+                                bad_reason = "blank_or_corrupt"
+                            elif non_edit_guard_refs and _vqa_guard.detect_reference_clone(raw, non_edit_guard_refs):
+                                bad_reason = "ref_clone"
+                            elif edit_guard_refs and _vqa_guard.detect_reference_clone(raw, edit_guard_refs, exact_only=True):
+                                bad_reason = "edit_clone"
+                            if bad_reason:
+                                pre_srcs.add(src)
+                                last_src, stable_since = None, 0.0
+                                rejected_clone_count += 1
+                                self._log_project_note(
+                                    f"تصویر دانلودشده مشابه رفرنس ورودی یا خالی بود ({bad_reason})؛ نادیده گرفته شد و منتظر تصویر اصلی می‌مانیم..."
+                                )
+                                if rejected_clone_count >= 3:
+                                    await self._save_debug_screenshot(page, "ref_clone_output")
+                                    raise ProviderError("تصویر دریافتی از ChatGPT با رفرنس ورودی یکسان بود؛ بازتولید انجام می‌شود.")
+                                await page.wait_for_timeout(1500)
+                                continue
                             try:
                                 cur_u = (page.url or "").strip()
                                 if cur_u.startswith("https://chatgpt.com/"):
                                     self._last_chat_url = cur_u
                             except Exception:
                                 pass
-                            raw = await self._fetch(page, src)
                             result_path = finalize_image(
                                 raw,
                                 out_path,

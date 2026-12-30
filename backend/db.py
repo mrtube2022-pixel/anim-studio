@@ -175,6 +175,19 @@ CREATE TABLE IF NOT EXISTS series_assets (
   path TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL DEFAULT 1,
+  kind TEXT NOT NULL DEFAULT 'character' CHECK(kind IN ('character','object')),
+  name TEXT NOT NULL,
+  tag TEXT NOT NULL DEFAULT '',
+  english_tag TEXT NOT NULL DEFAULT '',
+  aliases TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  auto_match INTEGER NOT NULL DEFAULT 1,
+  path TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 MIGRATIONS = [
@@ -195,6 +208,10 @@ MIGRATIONS = [
     ("projects", "style_playbook", "TEXT NOT NULL DEFAULT ''"),
     ("episode_characters", "aliases", "TEXT NOT NULL DEFAULT ''"),
     ("series_assets", "aliases", "TEXT NOT NULL DEFAULT ''"),
+    ("episode_characters", "auto_match", "INTEGER NOT NULL DEFAULT 1"),
+    ("series_assets", "auto_match", "INTEGER NOT NULL DEFAULT 1"),
+    ("project_assets", "aliases", "TEXT NOT NULL DEFAULT ''"),
+    ("project_assets", "auto_match", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "style_playbook_enabled", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "style_playbook_updated_at", "TEXT"),
     ("projects", "text_provider", "TEXT"),

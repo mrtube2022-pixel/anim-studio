@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend import app as app_mod
-from backend import db
+from backend import db, mcp_server
 from backend.pipeline import decoupage
 from backend.pipeline.queue import QueuePaused, QueueRunner
 from backend.providers import account_pool as pool
@@ -32,10 +32,12 @@ class AnimStudioHardeningTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._orig_db_path = db.DB_PATH
         self._orig_conn = db._conn
+        self._orig_mcp_dir = mcp_server.MCP_MEMORY_DIR
         if db._conn is not None:
             db._conn.close()
             db._conn = None
         db.DB_PATH = Path(self._tmp.name) / "test_app.db"
+        mcp_server.MCP_MEMORY_DIR = Path(self._tmp.name) / "mcp_memory"
         db.conn()
 
     def tearDown(self):
@@ -43,6 +45,7 @@ class AnimStudioHardeningTests(unittest.TestCase):
             db._conn.close()
             db._conn = None
         db.DB_PATH = self._orig_db_path
+        mcp_server.MCP_MEMORY_DIR = self._orig_mcp_dir
         self._tmp.cleanup()
 
     def test_db_backup_and_crash_recovery(self):

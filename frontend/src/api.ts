@@ -261,6 +261,13 @@ export interface PlanVideo {
   url: string | null;
 }
 
+export interface MatchedCharacterBadge {
+  name: string;
+  tag: string;
+  scope: "episode" | "series" | "project" | string;
+  kind: "character" | "object" | string;
+}
+
 export interface Plan {
   id?: number;
   number: number;
@@ -278,6 +285,7 @@ export interface Plan {
   status?: string;
   images?: PlanImage[];
   videos?: PlanVideo[];
+  matched_characters?: MatchedCharacterBadge[];
 }
 
 export interface ExcelFilesInfo {
@@ -285,6 +293,21 @@ export interface ExcelFilesInfo {
   prompts_exists: boolean;
   decoupage_name: string;
   prompts_name: string;
+}
+
+export interface ProjectAsset {
+  id: number;
+  project_id: number;
+  kind: "character" | "object";
+  scope?: "project";
+  name: string;
+  tag: string;
+  english_tag: string;
+  aliases?: string;
+  description: string;
+  auto_match?: boolean;
+  url: string;
+  created_at?: string;
 }
 
 export interface SeriesAsset {
@@ -295,7 +318,9 @@ export interface SeriesAsset {
   name: string;
   tag: string;
   english_tag: string;
+  aliases?: string;
   description: string;
+  auto_match?: boolean;
   url: string;
   created_at?: string;
 }
@@ -357,11 +382,13 @@ export interface EpisodeCharacter {
   id: number;
   episode_id: number;
   kind?: "character" | "object";
-  scope?: "episode" | "series";
+  scope?: "episode" | "series" | "project";
   name: string;
   tag: string;
   english_tag: string;
+  aliases?: string;
   description: string;
+  auto_match?: boolean;
   url: string;
   created_at?: string;
 }
@@ -380,6 +407,7 @@ export interface Episode extends EpisodeSummary {
   visual_bible?: string;
   premiere_xml_exists?: boolean;
   series_assets?: SeriesAsset[];
+  project_assets?: ProjectAsset[];
   characters?: EpisodeCharacter[];
 }
 
@@ -641,21 +669,61 @@ export const api = {
   uploadSeriesAsset: (
     sid: number,
     file: File,
-    opts: { name: string; tag?: string; kind?: "character" | "object"; description?: string }
+    opts: { name: string; tag?: string; kind?: "character" | "object"; aliases?: string; description?: string; auto_match?: boolean }
   ) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("name", opts.name);
     if (opts.tag) fd.append("tag", opts.tag);
     if (opts.kind) fd.append("kind", opts.kind);
+    if (opts.aliases !== undefined) fd.append("aliases", opts.aliases);
     if (opts.description) fd.append("description", opts.description);
+    if (opts.auto_match !== undefined) fd.append("auto_match", String(opts.auto_match));
     return req<Series>(`/api/series/${sid}/assets`, { method: "POST", body: fd });
   },
   updateSeriesAsset: (
     aid: number,
-    body: { name?: string; tag?: string; kind?: "character" | "object"; description?: string }
+    body: { name?: string; tag?: string; kind?: "character" | "object"; aliases?: string; description?: string; auto_match?: boolean }
   ) => req<Series>(`/api/series_assets/${aid}`, json("PUT", body)),
   deleteSeriesAsset: (aid: number) => req<Series>(`/api/series_assets/${aid}`, { method: "DELETE" }),
+  listProjectAssets: (pid: number) => req<ProjectAsset[]>(`/api/projects/${pid}/assets`),
+  uploadProjectAsset: (
+    pid: number,
+    file: File,
+    opts: { name: string; tag?: string; kind?: "character" | "object"; aliases?: string; description?: string; auto_match?: boolean }
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("name", opts.name);
+    if (opts.tag) fd.append("tag", opts.tag);
+    if (opts.kind) fd.append("kind", opts.kind);
+    if (opts.aliases !== undefined) fd.append("aliases", opts.aliases);
+    if (opts.description) fd.append("description", opts.description);
+    if (opts.auto_match !== undefined) fd.append("auto_match", String(opts.auto_match));
+    return req<ProjectAsset[]>(`/api/projects/${pid}/assets`, { method: "POST", body: fd });
+  },
+  bulkUploadProjectAssets: (pid: number, files: File[]) => {
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f);
+    return req<{ assets: ProjectAsset[]; added: number; skipped: number }>(
+      `/api/projects/${pid}/assets/bulk`,
+      { method: "POST", body: fd }
+    );
+  },
+  updateProjectAsset: (
+    aid: number,
+    body: { name?: string; tag?: string; kind?: "character" | "object"; aliases?: string; description?: string; auto_match?: boolean }
+  ) => req<ProjectAsset[]>(`/api/project_assets/${aid}`, json("PUT", body)),
+  deleteProjectAsset: (aid: number) => req<ProjectAsset[]>(`/api/project_assets/${aid}`, { method: "DELETE" }),
+  exportProjectAssetsPackUrl: (pid: number) => `/api/projects/${pid}/assets/export_pack`,
+  importProjectAssetsPack: (pid: number, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ assets: ProjectAsset[]; added: number; updated: number; skipped: number }>(
+      `/api/projects/${pid}/assets/import_pack`,
+      { method: "POST", body: fd }
+    );
+  },
   duplicateEpisode: (id: number) => req<Episode>(`/api/episodes/${id}/duplicate`, { method: "POST" }),
   editEpisode: (id: number) => req<Episode>(`/api/episodes/${id}/edit`, { method: "POST" }),
   stopEpisode: (id: number) => req<Episode>(`/api/episodes/${id}/stop`, { method: "POST" }),
@@ -716,16 +784,24 @@ export const api = {
     }
   ) => req<Episode>(`/api/plans/${planId}`, json("PUT", body)),
   listEpisodeCharacters: (eid: number) => req<EpisodeCharacter[]>(`/api/episodes/${eid}/characters`),
-  uploadEpisodeCharacter: (eid: number, file: File, opts: { name: string; tag?: string; description?: string }) => {
+  uploadEpisodeCharacter: (
+    eid: number,
+    file: File,
+    opts: { name: string; tag?: string; aliases?: string; description?: string; auto_match?: boolean }
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("name", opts.name);
     if (opts.tag) fd.append("tag", opts.tag);
+    if (opts.aliases !== undefined) fd.append("aliases", opts.aliases);
     if (opts.description) fd.append("description", opts.description);
+    if (opts.auto_match !== undefined) fd.append("auto_match", String(opts.auto_match));
     return req<Episode>(`/api/episodes/${eid}/characters`, { method: "POST", body: fd });
   },
-  updateEpisodeCharacter: (cid: number, body: { name?: string; tag?: string; description?: string }) =>
-    req<Episode>(`/api/episode_characters/${cid}`, json("PUT", body)),
+  updateEpisodeCharacter: (
+    cid: number,
+    body: { name?: string; tag?: string; aliases?: string; description?: string; auto_match?: boolean }
+  ) => req<Episode>(`/api/episode_characters/${cid}`, json("PUT", body)),
   deleteEpisodeCharacter: (cid: number) =>
     req<Episode>(`/api/episode_characters/${cid}`, { method: "DELETE" }),
   getProjectAgentMemory: (pid: number) =>

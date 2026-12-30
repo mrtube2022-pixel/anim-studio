@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from pathlib import Path
 
 from .. import db
 from . import persian_nlp
@@ -209,3 +210,147 @@ def retrieve_relevant_rules(project_id: int, query_text: str, scope: str, limit:
         scored.append((rank, r))
     scored.sort(key=lambda pair: (pair[0], pair[1].get("id", 0)), reverse=True)
     return [r for _, r in scored[:limit]]
+
+
+def retrieve_relevant_episode_samples(project_id: int, query_text: str = "", limit: int = 2) -> list[dict]:
+    """Return top-K enabled episode_samples ranked by TF-IDF relevance + recency tie-breaker."""
+    lim = max(1, min(10, int(limit or 2)))
+    rows = db.q(
+        "SELECT id, project_id, title, narration_text, decoupage_text, enabled, source_episode_id, created_at "
+        "FROM episode_samples WHERE project_id=? AND enabled=1 ORDER BY id DESC LIMIT 30",
+        (int(project_id),),
+    )
+    if not rows:
+        return []
+    q_toks = normalize_tokens(query_text)
+    if not q_toks:
+        out = [dict(r) for r in rows[:lim]]
+        for r in out:
+            r["similarity"] = 0.0
+        return out
+
+    docs_toks = [
+        normalize_tokens(" ".join([
+            str(r.get("title") or ""),
+            str(r.get("narration_text") or "")[:3000],
+            str(r.get("decoupage_text") or "")[:3500],
+        ]))
+        for r in rows
+    ]
+    idf = _idf_map(docs_toks + [q_toks])
+    total = len(rows)
+    scored: list[tuple[float, dict]] = []
+    for idx, (row, d_toks) in enumerate(zip(rows, docs_toks)):
+        sim = score_similarity(q_toks, d_toks, idf=idf)
+        recency = 1.0 - (idx / max(1, total))
+        combined = (sim * 0.85) + (recency * 0.15)
+        item = dict(row)
+        item["similarity"] = round(sim, 4)
+        scored.append((combined, item))
+    scored.sort(key=lambda pair: (pair[0], pair[1].get("id", 0)), reverse=True)
+    return [item for _, item in scored[:lim]]
+
+
+def retrieve_visual_exemplar(
+    project_id: int,
+    query_text: str,
+    exclude_plan_id: int | None = None,
+    exclude_episode_id: int | None = None,
+    min_similarity: float = 0.20,
+) -> dict | None:
+    """Return at most 1 high-similarity verified visual exemplar from approved images or sample_images.
+
+    Strictly enforces `min_similarity` so unrelated shots never receive random exemplar frames.
+    Never modifies or touches project base refs (`ref_1..3`).
+    """
+    q_toks = normalize_tokens(query_text)
+    if len(q_toks) < 2:
+        return None
+
+    candidates: list[dict] = []
+
+    approved_rows = db.q(
+        "SELECT i.id AS image_id, i.plan_id, i.path, i.qa_score, i.comment, "
+        "p.episode_id, p.narration, p.decoupage_text, p.frame_text, p.prompt_en, p.mood, "
+        "e.name AS episode_name "
+        "FROM images i "
+        "JOIN plans p ON p.id=i.plan_id "
+        "JOIN episodes e ON e.id=p.episode_id "
+        "WHERE e.project_id=? AND i.review='approved' AND i.status='done' AND TRIM(COALESCE(i.path,''))!='' "
+        "ORDER BY i.id DESC LIMIT 80",
+        (int(project_id),),
+    )
+    for r in approved_rows:
+        if exclude_plan_id is not None and int(r["plan_id"]) == int(exclude_plan_id):
+            continue
+        if exclude_episode_id is not None and int(r["episode_id"]) == int(exclude_episode_id):
+            continue
+        p_str = str(r.get("path") or "").strip()
+        if not p_str or not Path(p_str).is_file():
+            continue
+        qa = r.get("qa_score")
+        if qa is not None and float(qa) < 7.0:
+            continue
+        blob = " ".join(
+            str(r.get(k) or "")
+            for k in ("decoupage_text", "frame_text", "prompt_en", "narration", "mood", "comment")
+        ).strip()
+        if not blob:
+            continue
+        candidates.append({
+            "source": "approved_image",
+            "id": int(r["image_id"]),
+            "path": p_str,
+            "label": str(r.get("episode_name") or ""),
+            "text": blob,
+            "qa_bonus": 0.04 if (qa is not None and float(qa) >= 8.0) else 0.0,
+        })
+
+    sample_rows = db.q(
+        "SELECT si.id, si.path, si.caption, si.plan_number, es.title AS sample_title "
+        "FROM sample_images si "
+        "JOIN episode_samples es ON es.id=si.sample_id "
+        "WHERE es.project_id=? AND es.enabled=1 AND TRIM(COALESCE(si.path,''))!='' "
+        "  AND TRIM(COALESCE(si.caption,''))!='' "
+        "ORDER BY si.id DESC LIMIT 80",
+        (int(project_id),),
+    )
+    for r in sample_rows:
+        p_str = str(r.get("path") or "").strip()
+        if not p_str or not Path(p_str).is_file():
+            continue
+        cap = str(r.get("caption") or "").strip()
+        if len(cap) < 12:
+            continue
+        candidates.append({
+            "source": "sample_image",
+            "id": int(r["id"]),
+            "path": p_str,
+            "label": str(r.get("sample_title") or ""),
+            "text": f"{r.get('sample_title') or ''} {cap}".strip(),
+            "qa_bonus": 0.02,
+        })
+
+    if not candidates:
+        return None
+
+    docs_toks = [normalize_tokens(c["text"]) for c in candidates]
+    idf = _idf_map(docs_toks + [q_toks])
+    best_rank = -1.0
+    best_item: dict | None = None
+    threshold = max(0.05, float(min_similarity))
+    for cand, d_toks in zip(candidates, docs_toks):
+        sim = score_similarity(q_toks, d_toks, idf=idf)
+        if sim < threshold:
+            continue
+        rank = sim + cand["qa_bonus"]
+        if rank > best_rank:
+            best_rank = rank
+            best_item = {
+                "source": cand["source"],
+                "id": cand["id"],
+                "path": cand["path"],
+                "label": cand["label"],
+                "similarity": round(sim, 4),
+            }
+    return best_item

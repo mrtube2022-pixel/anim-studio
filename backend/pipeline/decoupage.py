@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from .. import db, skill_loader
-from .prompt import rules_block
+from .prompt import rules_block, rules_block_combined
 
 _FA = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 NUM = r"(\d+(?:[.,]\d+)?)"
@@ -741,9 +741,88 @@ def _extract_smart_response(text: str) -> tuple[list[dict], str]:
     return [], ""
 
 
+def _format_few_shot_samples(
+    project_id: int,
+    query_text: str,
+    limit: int = 1,
+    max_chars_total: int = 1800,
+    decoupage_focus: bool = False,
+) -> str:
+    """Retrieve compact dynamic few-shot excerpts from enabled `episode_samples` with anti-copy guard."""
+    from . import memory
+
+    samples = memory.retrieve_relevant_episode_samples(project_id, query_text=query_text, limit=limit)
+    if not samples:
+        return ""
+    header = (
+        "الگوی ساختاری و ریتم از نمونه‌های نهایی این پروژه "
+        "(هشدار ضدتکرار: به هیچ وجه صحنه‌ها، لوکیشن‌ها، جملات یا کاراکترهای این نمونه را کپی نکن؛ "
+        "فقط از ریتم تقطیع، طنز تصویری و شیوه نگارش پلان الهام بگیر):"
+    )
+    per_sample = max(450, (max_chars_total - len(header) - 40) // max(1, len(samples)))
+    blocks: list[str] = []
+    for s in samples:
+        title = (s.get("title") or "نمونه").strip()
+        nar = (s.get("narration_text") or "").strip()
+        dec = (s.get("decoupage_text") or "").strip()
+        parts: list[str] = []
+        if decoupage_focus:
+            if nar:
+                parts.append("نریشن: " + nar[: min(320, per_sample // 3)])
+            if dec:
+                parts.append("دکوپاژ:\n" + dec[: max(260, per_sample - 360)])
+        else:
+            if nar:
+                parts.append("نریشن:\n" + nar[: min(550, per_sample // 2)])
+            if dec:
+                parts.append("دکوپاژ:\n" + dec[: max(300, per_sample - min(550, per_sample // 2) - 40)])
+        if parts:
+            blocks.append(f"--- {title} ---\n" + "\n".join(parts))
+    if not blocks:
+        return ""
+    return (header + "\n" + "\n".join(blocks))[:max_chars_total]
+
+
+def _format_approved_examples_compact(
+    project_id: int,
+    query_text: str,
+    limit: int = 3,
+    max_chars_total: int = 1100,
+) -> str:
+    """Compact approved visual examples for all directing styles (balanced/ironic/literal)."""
+    from . import memory
+
+    approved_imgs = memory.retrieve_relevant_approved_examples(
+        project_id=project_id,
+        query_text=query_text,
+        limit=limit,
+    )
+    if not approved_imgs:
+        return ""
+    lines: list[str] = []
+    for a in approved_imgs:
+        frm = (a.get("frame_text") or "").strip()[:130]
+        pen = (a.get("prompt_en") or "").strip()[:150]
+        mood = (a.get("mood") or "").strip()
+        if not (frm or pen):
+            continue
+        line = "- پلان تاییدشده" + (f" ({mood})" if mood else "") + (f": «{frm}»" if frm else "")
+        if pen:
+            line += f" | EN: {pen}"
+        lines.append(line)
+    if not lines:
+        return ""
+    out = (
+        "نمونه پلان‌های تاییدشده مرتبط در این پروژه (الگوی زبان بصری موفق؛ بدون کپی صحنه):\n"
+        + "\n".join(lines)
+    )
+    return out[:max_chars_total]
+
+
 def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: int = 1,
                       directing_style: str = "balanced", feedback: str = "",
-                      exclude_episode_id: int | None = None) -> tuple[str, str]:
+                      exclude_episode_id: int | None = None,
+                      characters: list[dict] | None = None) -> tuple[str, str]:
     style_key = directing_style or "balanced"
     style_guidance = DIRECTING_STYLES.get(style_key, DIRECTING_STYLES["balanced"])
     system = AUTO_SYSTEM.format(wps=wps, style_guidance=style_guidance)
@@ -769,30 +848,43 @@ def build_auto_prompt(narration: str, limit: int, wps: float = 2.5, project_id: 
                 "(هشدار مهم ضدتکرار: به هیچ وجه صحنه‌ها، لوکیشن‌ها یا شوخی‌های تکراری قسمت‌های قبلی را کپی نکن؛ "
                 "فقط از منطق کارگردانی، ریتم و زبان بصری بالا برای خلق صحنه‌های کاملاً جدید متناسب با نریشن فعلی استفاده کن.)"
             )
+            few_shot = _format_few_shot_samples(project_id, query_text=narration, limit=1, max_chars_total=1800)
+            if few_shot:
+                system += f"\n\n{few_shot}"
         else:
-            samples = db.q(
-                "SELECT title,narration_text,decoupage_text FROM episode_samples "
-                "WHERE project_id=? AND enabled=1 ORDER BY id DESC LIMIT 2",
-                (project_id,),
-            )
-            if samples:
-                system += (
-                    "\n\nمرجع ریتم و لحن از نمونه‌های فعال پروژه "
-                    "(هرگز صحنه‌ها یا موضوعات این نمونه‌ها را کپی نکن؛ فقط ریتم تقطیع، منطق طنز و سطح جزئیات را الهام بگیر):\n"
-                )
-                for s in samples:
-                    hdr = s["title"] or "نمونه"
-                    parts = []
-                    if (s.get("narration_text") or "").strip():
-                        parts.append("نریشن:\n" + s["narration_text"].strip()[:2500])
-                    if (s.get("decoupage_text") or "").strip():
-                        parts.append("دکوپاژ:\n" + s["decoupage_text"].strip()[:3500])
-                    system += f"\n--- {hdr} ---\n" + "\n".join(parts) + "\n"
+            few_shot = _format_few_shot_samples(project_id, query_text=narration, limit=2, max_chars_total=3000)
+            if few_shot:
+                system += f"\n\n{few_shot}"
 
     if style_key == "smart":
         hist_ctx = _collect_project_history_context(project_id, exclude_episode_id=exclude_episode_id, query_text=narration)
         if hist_ctx:
             system += f"\n\n{hist_ctx[:5000]}"
+    else:
+        approved_ctx = _format_approved_examples_compact(project_id, query_text=narration, limit=3, max_chars_total=1100)
+        if approved_ctx:
+            system += f"\n\n{approved_ctx}"
+
+    # Wire project/episode character library into Auto-Decoupage (only matched / episode-scoped characters)
+    eff_chars = characters
+    if eff_chars is None:
+        eff_chars = [
+            {**pa, "scope": "project"}
+            for pa in db.q("SELECT * FROM project_assets WHERE project_id=? ORDER BY kind, id", (int(project_id),))
+        ]
+    if eff_chars:
+        filtered_chars = _filter_chars_for_episode(eff_chars, [{"narration": narration}])
+        char_lines = [
+            _format_char_llm_line(ch)
+            for ch in filtered_chars
+            if (ch.get("name") or "").strip() or (ch.get("tag") or ch.get("english_tag") or "").strip()
+        ]
+        if char_lines:
+            system += (
+                "\n\nکاراکترها و آبجکت‌های ثابت این پروژه مرتبط با نریشن "
+                "(در هر پلانی که حضور دارند، تگ @ آن‌ها را در frame_1 و prompt_en بیاور و ویژگی رفتاری/ظاهری‌شان را رعایت کن):\n"
+                + "\n".join(char_lines)
+            )
 
     rb = rules_block("decoupage", limit, project_id=project_id, query_text=narration)
     if rb:
@@ -1093,10 +1185,11 @@ async def auto_decoupage(provider, narration: str, limit: int, wps: float = 2.5,
                          total_sec: float | None = None, project_id: int = 1,
                          directing_style: str = "balanced", feedback: str = "",
                          exclude_episode_id: int | None = None,
-                         return_analysis: bool = False):
+                         return_analysis: bool = False,
+                         characters: list[dict] | None = None):
     system, user = build_auto_prompt(
         narration, limit, wps, project_id=project_id, directing_style=directing_style,
-        feedback=feedback, exclude_episode_id=exclude_episode_id,
+        feedback=feedback, exclude_episode_id=exclude_episode_id, characters=characters,
     )
     text = await provider.generate_text(system, user)
     plans: list[dict] = []
@@ -1157,6 +1250,69 @@ PROMPT_GEN_SYSTEM = """تو کارگردان انیمیشن و متخصص تبد
 [{{"shot":1,"mood":"...","contrast":false,"director_note":"","prompt_fa":"...","prompt_en":"..."}}]"""
 
 
+def _filter_chars_for_episode(characters: list[dict], plans: list[dict] | None) -> list[dict]:
+    """Filter character/object library for LLM prompt injection.
+
+    - Episode-scoped assets are always kept (explicitly attached to this episode).
+    - Series/project assets with `auto_match=0` are kept ONLY if explicitly `@mentioned`.
+    - Series/project assets with `auto_match=1` are kept ONLY if matched in `plans`.
+    - Never dumps unrelated project characters on zero-match episodes.
+    """
+    if not characters:
+        return []
+    if not plans:
+        ep_only = [ch for ch in characters if str(ch.get("scope") or "episode").strip().lower() in ("", "episode")]
+        return ep_only
+
+    from . import queue as _queue
+
+    raw_ep = " ".join(
+        " ".join(
+            str(p.get(k) or "")
+            for k in ("narration", "decoupage_text", "frame_text", "prompt_en")
+        )
+        for p in plans
+    )
+    tokens_per_item = [_queue._collect_asset_tokens(ch) for ch in characters]
+    explicit_hits_map, masked_ep_blob = _queue._resolve_explicit_mentions(tokens_per_item, raw_ep)
+
+    ep_kept: list[dict] = []
+    lib_scored: list[tuple[int, int, int, dict]] = []
+    for idx, (ch, toks) in enumerate(zip(characters, tokens_per_item)):
+        scope = str(ch.get("scope") or "episode").strip().lower()
+        if scope in ("", "episode"):
+            ep_kept.append(ch)
+            continue
+
+        auto_match = bool(int(ch.get("auto_match", 1) if ch.get("auto_match") is not None else 1))
+        scope_rank = 0 if scope == "series" else 1
+        exp_hits = explicit_hits_map.get(idx, 0)
+
+        if not auto_match:
+            if exp_hits > 0:
+                lib_scored.append((scope_rank, -exp_hits, idx, ch))
+            continue
+
+        auto_hits = max((_queue._token_match_count(t, masked_ep_blob) for t in toks), default=0)
+        hits = exp_hits + auto_hits
+        if hits > 0:
+            lib_scored.append((scope_rank, -hits, idx, ch))
+
+    lib_scored.sort(key=lambda t: (t[0], t[1], t[2]))
+    lib_kept = [item[3] for item in lib_scored[:12]]
+    return ep_kept + lib_kept
+
+
+def _format_char_llm_line(ch: dict) -> str:
+    nm = (ch.get("name") or "").strip()
+    tg = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
+    ds = (ch.get("description") or "").strip()
+    al = (ch.get("aliases") or "").strip()
+    prefix = "[آبجکت] " if ch.get("kind") == "object" else ""
+    alias_note = f" | نام‌های دیگر: {al}" if al else ""
+    return f"- {prefix}{nm} (@{tg}{alias_note})" + (f": {ds}" if ds else "")
+
+
 def build_prompt_gen_prompt(
     plans: list[dict],
     limit: int,
@@ -1184,11 +1340,25 @@ def build_prompt_gen_prompt(
     proj = db.get_project(project_id)
     playbook_enabled = True if not proj else bool(proj.get("style_playbook_enabled", True))
     playbook = ((proj or {}).get("style_playbook") or "").strip() if playbook_enabled else ""
-    if playbook:
-        system += (
-            "\n\nکتابچه سبک کارگردانی آموخته‌شده این پروژه (برای لحن و فضای بصری الهام بگیر، اما صحنه تکراری کپی نکن):\n"
-            f"{playbook[:4500]}"
+    query_txt = " ".join(
+        f"{p.get('narration') or ''} {p.get('decoupage_text') or ''} {p.get('frame_text') or ''} {p.get('prompt_en') or ''}"
+        for p in plans[:25]
+    )
+    if playbook_enabled:
+        if playbook:
+            system += (
+                "\n\nکتابچه سبک کارگردانی آموخته‌شده این پروژه (برای لحن و فضای بصری الهام بگیر، اما صحنه تکراری کپی نکن):\n"
+                f"{playbook[:4500]}"
+            )
+        few_shot = _format_few_shot_samples(
+            project_id,
+            query_text=query_txt,
+            limit=1,
+            max_chars_total=1400,
+            decoupage_focus=True,
         )
+        if few_shot:
+            system += f"\n\n{few_shot}"
 
     if (series_context or "").strip():
         system += (
@@ -1202,10 +1372,6 @@ def build_prompt_gen_prompt(
             f"{visual_bible.strip()[:2000]}"
         )
 
-    query_txt = " ".join(
-        f"{p.get('narration') or ''} {p.get('decoupage_text') or ''} {p.get('frame_text') or ''} {p.get('prompt_en') or ''}"
-        for p in plans[:25]
-    )
     if style_key == "smart":
         hist_ctx = _collect_project_history_context(
             project_id,
@@ -1214,23 +1380,27 @@ def build_prompt_gen_prompt(
         )
         if hist_ctx:
             system += f"\n\n{hist_ctx[:4500]}"
+    else:
+        approved_ctx = _format_approved_examples_compact(
+            project_id,
+            query_text=query_txt,
+            limit=3,
+            max_chars_total=1100,
+        )
+        if approved_ctx:
+            system += f"\n\n{approved_ctx}"
 
-    rb_dec = rules_block("decoupage", limit, project_id=project_id, query_text=query_txt)
-    rb_img = rules_block("image", limit, project_id=project_id, query_text=query_txt)
-    rules_parts = [x for x in (rb_dec, rb_img) if x]
-    if rules_parts:
-        system += "\n\nقوانین پروژه:\n" + "\n".join(rules_parts)
+    rb_all = rules_block_combined(("decoupage", "image"), limit, project_id=project_id, query_text=query_txt)
+    if rb_all:
+        system += "\n\nقوانین پروژه:\n" + rb_all
 
     if characters:
-        char_lines = []
-        for ch in characters:
-            nm = (ch.get("name") or "").strip()
-            tg = (ch.get("tag") or ch.get("english_tag") or "").strip().lstrip("@#")
-            ds = (ch.get("description") or "").strip()
-            if not nm and not tg:
-                continue
-            prefix = "[آبجکت] " if ch.get("kind") == "object" else ""
-            char_lines.append(f"- {prefix}{nm} (@{tg})" + (f": {ds}" if ds else ""))
+        filtered_chars = _filter_chars_for_episode(characters, plans)
+        char_lines = [
+            _format_char_llm_line(ch)
+            for ch in filtered_chars
+            if (ch.get("name") or "").strip() or (ch.get("tag") or ch.get("english_tag") or "").strip()
+        ]
         if char_lines:
             system += (
                 "\n\nکاراکترها و آبجکت‌های مشترک/خاص این قسمت (در صورت حضور هر مورد در دکوپاژ پلان، تگ @ آن را داخل پرامپت فارسی و انگلیسی حفظ کن):\n"
@@ -1419,11 +1589,8 @@ async def extract_episode_visual_bible(
     if proj and (proj.get("style_playbook") or "").strip() and proj.get("style_playbook_enabled", True):
         parts.append("سبک پروژه:\n" + proj["style_playbook"].strip()[:1200])
     if characters:
-        c_lines = [
-            f"- {'[آبجکت] ' if ch.get('kind') == 'object' else ''}{ch.get('name', '')} (@{(ch.get('tag') or ch.get('english_tag') or '').lstrip('@#')})"
-            + (f": {ch.get('description')}" if ch.get("description") else "")
-            for ch in characters
-        ]
+        filtered_chars = _filter_chars_for_episode(characters, plans)
+        c_lines = [_format_char_llm_line(ch) for ch in filtered_chars]
         parts.append("کاراکترها و آبجکت‌های قسمت/مجموعه:\n" + "\n".join(c_lines))
     parts.append("دکوپاژ پلان‌های قسمت:\n" + "\n".join(
         f"پلان {p.get('number') or i}: "

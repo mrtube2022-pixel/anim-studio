@@ -70,11 +70,15 @@ class OpenAIAPIProvider(ChatGPTProvider):
         valid_refs = [str(p) for p in (ref_paths or []) if p and Path(p).is_file()]
         edit_src = str(self.settings.get("edit_source_path") or "").strip()
         cont_ref = str(self.settings.get("continuity_ref_path") or "").strip()
+        ex_ref = str(self.settings.get("exemplar_ref_path") or "").strip()
         edit_file = edit_src if (edit_src and Path(edit_src).is_file()) else ""
         cont_file = cont_ref if (cont_ref and Path(cont_ref).is_file() and cont_ref != edit_file) else ""
+        ex_file = ex_ref if (ex_ref and not edit_file and not cont_file and Path(ex_ref).is_file()) else ""
         eff_prompt = prompt
         lead_refs = [p for p in (edit_file, cont_file) if p]
         ordered_refs = lead_refs + [p for p in valid_refs if p not in lead_refs]
+        if ex_file and ex_file not in ordered_refs:
+            ordered_refs.append(ex_file)
         if edit_file and cont_file:
             eff_prompt = (
                 "[EDIT TARGET: Image 1 is the current draft to modify — keep its layout and apply ONLY the requested corrections. "
@@ -91,6 +95,13 @@ class OpenAIAPIProvider(ChatGPTProvider):
             eff_prompt = (
                 "[CONTINUITY REF: Image 1 is the reference shot to match for continuity (raccord: character look, outfits, props, lighting, palette) "
                 "while applying the scene and requested corrections.]\n"
+                + prompt
+            )
+        elif ex_file:
+            eff_prompt = (
+                f"[STYLE EXEMPLAR: Image {len(ordered_refs)} is ONLY a secondary style exemplar for ink line weight, "
+                "sparse irregular hatching, and framing energy — NEVER copy its characters, poses, props, or layout. "
+                "Keep earlier base style refs and character refs as primary.]\n"
                 + prompt
             )
         model = self.settings.get("api_image_model", "gpt-image-1")
