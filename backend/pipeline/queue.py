@@ -434,13 +434,16 @@ class QueueRunner:
             n = len(accts)
         return max(1, n)
 
+    def clear_log(self):
+        self.log.clear()
+
     def status(self) -> dict:
         counts = {r["state"]: r["n"] for r in db.q("SELECT state, COUNT(*) n FROM jobs GROUP BY state")}
         return {"state": self.state, "message": self.message, "wake_at": self.wake_at,
                 "blocked_account_id": self.blocked_account_id, "blocked_account_name": self.blocked_account_name,
                 "current": self.current, "workers": list(self.workers.values()),
                 "parallel": self.desired_workers(), "busy_accounts": sorted(self._busy),
-                "counts": counts, "log": self.log[-50:]}
+                "counts": counts, "log": self.log[-100:]}
 
     # ---- failover core -----------------------------------------------------
     async def _wait_for_cooldown(self, pname: str, kind: str, settings: dict, only: int | None = None,
@@ -1439,6 +1442,8 @@ def enqueue_regenerate(
     if not img:
         raise ValueError("تصویر پیدا نشد")
     if db.one("SELECT id FROM jobs WHERE image_id=? AND state IN ('queued','running')", (image_id,)):
+        if img.get("status") == "failed":
+            db.ex("UPDATE images SET status='pending', error=NULL, updated_at=? WHERE id=?", (db.now(), image_id))
         return ""
     plan = db.one("SELECT episode_id, number FROM plans WHERE id=?", (img["plan_id"],))
     continuity_ref = ""

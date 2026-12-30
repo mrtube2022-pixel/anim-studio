@@ -846,6 +846,7 @@ export function Gallery({
   const [premTimingMode, setPremTimingMode] = useState<"fixed" | "decoupage">(
     settings?.premiere_timing_mode === "decoupage" ? "decoupage" : "fixed"
   );
+  const [premSettingsOpen, setPremSettingsOpen] = useState(false);
   const [installingPlugin, setInstallingPlugin] = useState(false);
   const [openingPremiere, setOpeningPremiere] = useState(false);
   const [downloadingXml, setDownloadingXml] = useState(false);
@@ -1568,197 +1569,228 @@ export function Gallery({
       )}
 
       {/* Stage 3: Adobe Premiere Pro Auto-Timeline Card */}
-      {currentStage === 3 && (
-      <div ref={stage4Ref} className="premiere-stage-card">
-        <div className="spread" style={{ gap: 10 }}>
-          <div className="row" style={{ gap: 8 }}>
-            <span className="pill premiere-pill" style={{ fontWeight: 700 }}>
-              <Film size={13} /> مرحله ۳ — چیدمان در Adobe Premiere Pro
-            </span>
-          </div>
-
-          <label className="row" style={{ gap: 6, fontSize: 12.5, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={Boolean(settings?.premiere_auto_open)}
-              onChange={(e) => savePremierePref({ premiere_auto_open: e.target.checked })}
-            />
-            <span>بعد از اتمام تصاویر خودکار پریمیر باز شود</span>
-          </label>
-        </div>
-
-        {bridge && !bridge.installed && (
-          <div className="spread" style={{ gap: 8, marginTop: 8 }}>
-            <button
-              type="button"
-              className="sm primary"
-              disabled={installingPlugin}
-              onClick={handleInstallPremierePlugin}
-            >
-              {installingPlugin ? <Loader2 size={13} className="spin" /> : <Film size={13} />}
-              نصب پلاگین پریمیر (۱ کلیک)
-            </button>
-          </div>
-        )}
-
-        <div className="premiere-controls-bar">
-          <div className="row" style={{ gap: 8 }}>
-            <select
-              style={{ width: "auto", maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
-              value={resolvedPremSelectValue}
-              onChange={(e) => {
-                setPremVersion(e.target.value);
-                savePremierePref({ premiere_version: e.target.value });
-              }}
-              title="نسخه Adobe Premiere Pro"
-            >
-              <option value="auto">خودکار ({premiereInstalls[0]?.name || "جدیدترین نسخه"})</option>
-              {premiereInstalls.map((inst) => (
-                <option key={inst.exe} value={inst.exe}>
-                  {inst.name}
-                  {inst.file_version ? ` (${inst.file_version})` : ""}
-                </option>
-              ))}
-            </select>
-
-            <select
-              style={{ width: "auto", maxWidth: "100%", minHeight: 34, padding: "4px 10px", fontSize: 12.5 }}
-              value={premTimingMode}
-              onChange={(e) => {
-                const v = e.target.value === "decoupage" ? "decoupage" : "fixed";
-                setPremTimingMode(v);
-                savePremierePref({ premiere_timing_mode: v });
-              }}
-              title="روش محاسبه مدت هر پلان روی تایم‌لاین"
-            >
-              <option value="fixed">مدت ثابت (پیش‌فرض)</option>
-              <option value="decoupage">زمان‌بندی دکوپاژ (حداقل ۱.۵ث)</option>
-            </select>
-
-            <select
-              style={{ width: 96, minHeight: 34, padding: "4px 8px", fontSize: 12.5 }}
-              value={premFps}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setPremFps(v);
-                savePremierePref({ premiere_fps: v });
-              }}
-              title="نرخ فریم تایم‌لاین"
-            >
-              <option value={25}>25 fps</option>
-              <option value={29.97}>29.97 fps</option>
-              <option value={30}>30 fps</option>
-              <option value={24}>24 fps</option>
-            </select>
-
-            <div className="row" style={{ gap: 4, flexWrap: "nowrap" }} title="مدت ثابت هر پلان (یا پیش‌فرض وقتی زمان دکوپاژ ثبت نشده)">
-              <span className="muted" style={{ fontSize: 12 }}>
-                {premTimingMode === "fixed" ? "مدت هر پلان:" : "مدت پیش‌فرض:"}
-              </span>
-              <input
-                type="number"
-                min={0.5}
-                max={30}
-                step={0.5}
-                style={{ width: 64, minHeight: 34, padding: "4px 8px", fontSize: 12.5, textAlign: "center" }}
-                value={premDefaultSec}
-                onChange={(e) => setPremDefaultSec(Number(e.target.value) || 4)}
-                onBlur={() => savePremierePref({ premiere_default_sec: Math.max(0.5, premDefaultSec) })}
-              />
-              <span className="muted" style={{ fontSize: 12 }}>ثانیه</span>
-            </div>
-
-            {episode.audio_name ? (
-              <div className="row" style={{ gap: 6 }}>
-                <span className="pill ok" style={{ gap: 5 }}>
-                  <Music size={12} /> {episode.audio_name}
-                  <button
-                    type="button"
-                    className="sm ghost"
-                    style={{ minHeight: 18, padding: 0, color: "inherit" }}
-                    disabled={uploadingAudio}
-                    onClick={handleDeleteAudio}
-                    title="حذف فایل صوتی"
-                  >
-                    <X size={12} />
-                  </button>
+      {currentStage === 3 && (() => {
+        const readyPremPlansCount = episode.plans.filter((p) => (p.images || []).some((i) => i.status === "done")).length;
+        return (
+          <div ref={stage4Ref} className="premiere-stage-card">
+            <div className="premiere-main-bar">
+              <div className="premiere-title-group">
+                <span className="premiere-title">
+                  <Film size={15} color="var(--accent)" />
+                  <strong>خروجی تایم‌لاین پریمیر</strong>
                 </span>
-                {episode.audio_align_status === "running" ? (
-                  <span className="pill running" style={{ fontSize: 11.5 }}>
-                    <Loader2 size={11} className="spin" /> هم‌ترازی با صدا...
-                  </span>
-                ) : episode.audio_align_status === "done" ? (
-                  <span className="pill ok" style={{ fontSize: 11.5 }}>زمان‌بندی دقیق ✓</span>
+
+                {episode.audio_name ? (
+                  <div className={`premiere-audio-chip${episode.audio_align_status === "done" ? " is-aligned" : ""}`}>
+                    <Music size={12} />
+                    <span className="premiere-audio-name" title={episode.audio_name}>
+                      {episode.audio_name}
+                    </span>
+                    {episode.audio_align_status === "running" ? (
+                      <span title="در حال هم‌ترازی با صدا..." style={{ display: "inline-flex" }}>
+                        <Loader2 size={11} className="spin" />
+                      </span>
+                    ) : episode.audio_align_status === "done" ? (
+                      <span className="premiere-audio-ok" title="زمان‌بندی دقیق با صدا انجام شده">✓</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="premiere-audio-icon"
+                        onClick={() =>
+                          api
+                            .alignEpisodeAudio(episode.id)
+                            .then((ep) => {
+                              onEpisodeChange(ep);
+                              onNotify("هم‌ترازی دقیق صدا با متن پلان‌ها شروع شد.");
+                            })
+                            .catch((e) => onNotify(e.message, true))
+                        }
+                        title="هم‌ترازی دقیق صدا با متن پلان‌ها"
+                        aria-label="هم‌ترازی با صدا"
+                      >
+                        <RefreshCw size={11.5} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="premiere-audio-icon"
+                      disabled={uploadingAudio}
+                      onClick={handleDeleteAudio}
+                      title="حذف فایل صوتی"
+                      aria-label="حذف فایل صوتی"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
                 ) : (
+                  <label
+                    className="btn-link sm premiere-audio-upload"
+                    style={{ cursor: uploadingAudio ? "wait" : "pointer" }}
+                    title="افزودن فایل صدای نریشن به ترک A1 تایم‌لاین"
+                  >
+                    {uploadingAudio ? <Loader2 size={12.5} className="spin" /> : <Music size={12.5} />}
+                    افزودن صدا
+                    <input
+                      type="file"
+                      accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+                      hidden
+                      disabled={uploadingAudio}
+                      onChange={(e) => {
+                        handleUploadAudio(e.target.files?.[0]);
+                        e.currentTarget.value = "";
+                      }}
+                    />
+                  </label>
+                )}
+
+                <button
+                  type="button"
+                  className={`premiere-cfg-toggle${premSettingsOpen ? " active" : ""}`}
+                  onClick={() => setPremSettingsOpen((v) => !v)}
+                  aria-expanded={premSettingsOpen}
+                  title="تنظیمات نسخه پریمیر، نرخ فریم و زمان‌بندی"
+                >
+                  <SettingsIcon size={12.5} />
+                  <span dir="ltr" style={{ unicodeBidi: "isolate" }}>{premFps} fps</span>
+                  <span className="shot-meta-sep" aria-hidden="true">·</span>
+                  <span>{premTimingMode === "decoupage" ? "دکوپاژ" : `${premDefaultSec}ث`}</span>
+                  {premSettingsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                </button>
+              </div>
+
+              <div className="premiere-action-group">
+                {bridge && !bridge.installed && (
                   <button
                     type="button"
                     className="sm"
-                    style={{ minHeight: 30, padding: "0 9px", fontSize: 12 }}
-                    onClick={() =>
-                      api
-                        .alignEpisodeAudio(episode.id)
-                        .then((ep) => {
-                          onEpisodeChange(ep);
-                          onNotify("هم‌ترازی دقیق صدا با متن پلان‌ها شروع شد.");
-                        })
-                        .catch((e) => onNotify(e.message, true))
-                    }
+                    disabled={installingPlugin}
+                    onClick={handleInstallPremierePlugin}
+                    title="نصب پلاگین اتصال مستقیم پریمیر (۱ کلیک)"
                   >
-                    <RefreshCw size={12} /> هم‌ترازی با صدا
+                    {installingPlugin ? <Loader2 size={13} className="spin" /> : <Film size={13} />}
+                    نصب پلاگین
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  className="premiere-icon-action"
+                  disabled={doneCount === 0 || revealingXml || openingPremiere}
+                  onClick={handleRevealPremiereXml}
+                  title="نمایش XML در پوشه"
+                  aria-label="نمایش XML در پوشه"
+                >
+                  {revealingXml ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
+                </button>
+
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={doneCount === 0 || downloadingXml || openingPremiere}
+                  onClick={handleDownloadPremiereXml}
+                  title="دانلود تایم‌لاین (.xml)"
+                >
+                  {downloadingXml ? <Loader2 size={13.5} className="spin" /> : <Download size={13.5} />}
+                  XML
+                </button>
+
+                <button
+                  type="button"
+                  className="sm primary"
+                  disabled={doneCount === 0 || openingPremiere}
+                  onClick={handleOpenPremiere}
+                  title={doneCount === 0 ? "ابتدا باید حداقل یک تصویر ساخته شود" : "ساخت تایم‌لاین و ارسال به Adobe Premiere Pro"}
+                >
+                  {openingPremiere ? <Loader2 size={14} className="spin" /> : <Film size={14} />}
+                  {bridge?.connected ? "ارسال به پریمیر" : "باز کردن در پریمیر"} ({readyPremPlansCount}) ←
+                </button>
               </div>
-            ) : (
-              <label className="btn-link sm" style={{ cursor: uploadingAudio ? "wait" : "pointer" }} title="افزودن فایل صدای نریشن به ترک A1 تایم‌لاین">
-                {uploadingAudio ? <Loader2 size={13} className="spin" /> : <Music size={13} />}
-                افزودن صدای نریشن (A1)
-                <input
-                  type="file"
-                  accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
-                  hidden
-                  disabled={uploadingAudio}
-                  onChange={(e) => {
-                    handleUploadAudio(e.target.files?.[0]);
-                    e.currentTarget.value = "";
-                  }}
-                />
-              </label>
+            </div>
+
+            {premSettingsOpen && (
+              <div className="premiere-settings-tray">
+                <div className="premiere-settings-grid">
+                  <div className="field">
+                    <label>نسخه پریمیر</label>
+                    <select
+                      value={resolvedPremSelectValue}
+                      onChange={(e) => {
+                        setPremVersion(e.target.value);
+                        savePremierePref({ premiere_version: e.target.value });
+                      }}
+                    >
+                      <option value="auto">خودکار ({premiereInstalls[0]?.name || "جدیدترین نسخه"})</option>
+                      {premiereInstalls.map((inst) => (
+                        <option key={inst.exe} value={inst.exe}>
+                          {inst.name}
+                          {inst.file_version ? ` (${inst.file_version})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>نرخ فریم</label>
+                    <select
+                      dir="ltr"
+                      value={premFps}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setPremFps(v);
+                        savePremierePref({ premiere_fps: v });
+                      }}
+                    >
+                      <option value={29.97}>29.97 fps</option>
+                      <option value={25}>25 fps</option>
+                      <option value={30}>30 fps</option>
+                      <option value={24}>24 fps</option>
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>حالت زمان‌بندی</label>
+                    <select
+                      value={premTimingMode}
+                      onChange={(e) => {
+                        const v = e.target.value === "decoupage" ? "decoupage" : "fixed";
+                        setPremTimingMode(v);
+                        savePremierePref({ premiere_timing_mode: v });
+                      }}
+                    >
+                      <option value="decoupage">زمان‌بندی دکوپاژ (حداقل ۱.۵ث)</option>
+                      <option value="fixed">مدت ثابت (پیش‌فرض)</option>
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>{premTimingMode === "fixed" ? "مدت هر پلان (ثانیه)" : "مدت پیش‌فرض (ثانیه)"}</label>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={30}
+                      step={0.5}
+                      dir="ltr"
+                      style={{ textAlign: "center" }}
+                      value={premDefaultSec}
+                      onChange={(e) => setPremDefaultSec(Number(e.target.value) || 4)}
+                      onBlur={() => savePremierePref({ premiere_default_sec: Math.max(0.5, premDefaultSec) })}
+                    />
+                  </div>
+                </div>
+
+                <label className="shot-edit-check">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings?.premiere_auto_open)}
+                    onChange={(e) => savePremierePref({ premiere_auto_open: e.target.checked })}
+                  />
+                  <span>بعد از اتمام تصاویر خودکار پریمیر باز شود</span>
+                </label>
+              </div>
             )}
           </div>
-
-          <div className="row" style={{ gap: 8 }}>
-            <button
-              className="sm"
-              disabled={doneCount === 0 || revealingXml || openingPremiere}
-              onClick={handleRevealPremiereXml}
-              title="ساخت XML و نمایش آن در ویندوز اکسپلورر برای کشیدن به داخل پریمیر"
-            >
-              {revealingXml ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
-              نمایش XML در پوشه
-            </button>
-
-            <button
-              className="sm"
-              disabled={doneCount === 0 || downloadingXml || openingPremiere}
-              onClick={handleDownloadPremiereXml}
-            >
-              {downloadingXml ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
-              دانلود تایم‌لاین (.xml)
-            </button>
-
-            <button
-              className="primary"
-              disabled={doneCount === 0 || openingPremiere}
-              onClick={handleOpenPremiere}
-              title={doneCount === 0 ? "ابتدا باید حداقل یک تصویر ساخته شود" : "ساخت تایم‌لاین و ارسال به Adobe Premiere Pro"}
-            >
-              {openingPremiere ? <Loader2 size={15} className="spin" /> : <Film size={15} />}
-              {bridge?.connected ? "ارسال خودکار به تایم‌لاین پریمیر" : "باز کردن در پریمیر و چیدمان ریل"} ({doneCount > 0 ? `${episode.plans.filter((p) => (p.images || []).some((i) => i.status === "done")).length} پلان` : "۰"}) ←
-            </button>
-          </div>
-        </div>
-      </div>
-      )}
+        );
+      })()}
 
       {/* Stage 3: Compact Timeline Preview Strip */}
       {currentStage === 3 && (

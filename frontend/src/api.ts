@@ -436,11 +436,30 @@ export interface QueueStatus {
   log: string[];
 }
 
+export interface StorageInfo {
+  path: string;
+  total_gb: number;
+  free_gb: number;
+  used_pct: number;
+  low_space: boolean;
+  critical_space: boolean;
+}
+
+export interface LogStats {
+  exists: boolean;
+  size_bytes: number;
+  recent_total: number;
+  recent_errors: number;
+  recent_warnings: number;
+}
+
 export interface HealthInfo {
   ok: boolean;
+  status?: "ok" | "warning" | "critical";
   db: {
     ok: boolean;
     path: string;
+    size_bytes?: number;
     latest_backup: { name: string; size: number; mtime: string } | null;
   };
   browser: {
@@ -462,8 +481,157 @@ export interface HealthInfo {
     blocked_account_id: number | null;
     blocked_account_name: string | null;
   };
+  issues?: {
+    critical: number;
+    warning: number;
+    total: number;
+    failed_images: number;
+    failed_jobs: number;
+    stuck_jobs: number;
+    episode_errors: number;
+  };
+  storage?: StorageInfo;
+  log?: LogStats;
+  ffmpeg_ok?: boolean;
+  uptime_sec?: number;
   debug_screenshots: number;
   checked_at: string;
+}
+
+export interface ErrorCategory {
+  code: string;
+  label: string;
+  severity: "critical" | "warning" | "info" | string;
+  hint: string;
+}
+
+export interface DiagnosticItem {
+  id: string;
+  severity: "critical" | "warning" | "info";
+  category: string;
+  title: string;
+  detail: string;
+  action?: string | null;
+  action_label?: string;
+  target_id?: number | null;
+  count?: number;
+}
+
+export interface FailedImageIssue {
+  id: number;
+  plan_id: number;
+  episode_id: number;
+  episode_name: string;
+  project_id: number;
+  project_name: string;
+  plan_number: number;
+  idx: number;
+  status: string;
+  version: number;
+  error: string;
+  qa_score?: number | null;
+  qa_notes?: string;
+  account_name?: string;
+  updated_at?: string;
+  error_category: ErrorCategory;
+}
+
+export interface ProblemAccountIssue {
+  id: number;
+  kind: "api" | "web" | "gemini" | string;
+  name: string;
+  email?: string;
+  enabled: number;
+  logged_in: number;
+  status: string;
+  health_score: number;
+  fail_count: number;
+  cooldown_until?: string | null;
+  last_error: string;
+  error_category: ErrorCategory;
+}
+
+export interface EpisodeIssue {
+  id: number;
+  project_id: number;
+  project_name: string;
+  name: string;
+  status: string;
+  workflow_stage: string;
+  error: string;
+  warning: string;
+  audio_align_status: string;
+  audio_align_error: string;
+}
+
+export interface FailedJobIssue {
+  id: number;
+  image_id: number;
+  state: string;
+  attempts: number;
+  episode_id?: number | null;
+  episode_name?: string;
+  plan_number?: number | null;
+  created_at?: string;
+  error: string;
+}
+
+export interface VideoErrorIssue {
+  id: number;
+  plan_id: number;
+  episode_id: number;
+  episode_name: string;
+  plan_number: number;
+  provider_name: string;
+  status: string;
+  error: string;
+  updated_at: string;
+}
+
+export interface DiagnosticsSummary {
+  health_status: "ok" | "warning" | "critical";
+  issue_counts: {
+    critical: number;
+    warning: number;
+    info: number;
+    total: number;
+    failed_images: number;
+    failed_jobs: number;
+    stuck_jobs: number;
+    problem_accounts: number;
+    episode_errors: number;
+    video_errors: number;
+  };
+  diagnostics: DiagnosticItem[];
+  failed_images: FailedImageIssue[];
+  problem_accounts: ProblemAccountIssue[];
+  episode_issues: EpisodeIssue[];
+  failed_jobs: FailedJobIssue[];
+  video_errors: VideoErrorIssue[];
+  system: {
+    db_ok: boolean;
+    db_size_bytes: number;
+    latest_backup: { name: string; size: number; mtime: string } | null;
+    log: LogStats;
+    storage: StorageInfo;
+    ffmpeg_ok: boolean;
+    browser_ok: boolean;
+    browser_channel: string;
+    browser_executable: string | null;
+    python_version: string;
+    os: string;
+    uptime_sec: number;
+  };
+  compact_report: string;
+  checked_at: string;
+}
+
+export interface LogEntry {
+  timestamp: string;
+  level: "ERROR" | "WARN" | "INFO" | string;
+  source: string;
+  message: string;
+  raw: string;
 }
 
 export interface DebugScreenshot {
@@ -471,6 +639,10 @@ export interface DebugScreenshot {
   size: number;
   mtime: string;
   url: string;
+  tag?: string;
+  tag_label?: string;
+  tag_hint?: string;
+  account_id?: number | null;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -866,8 +1038,37 @@ export const api = {
   resumeQueue: () => req<QueueStatus>("/api/queue/resume", { method: "POST" }),
 
   getHealth: () => req<HealthInfo>("/api/health"),
+  getDebugSummary: () => req<DiagnosticsSummary>("/api/debug/summary"),
+  getDebugLogs: (opts?: { level?: string; q?: string; source?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.level) params.set("level", opts.level);
+    if (opts?.q) params.set("q", opts.q);
+    if (opts?.source) params.set("source", opts.source);
+    if (opts?.limit) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return req<{ entries: LogEntry[]; stats: LogStats }>(`/api/debug/logs${qs ? `?${qs}` : ""}`);
+  },
+  clearDebugLogs: () => req<{ ok: boolean; cleared_bytes: number }>("/api/debug/logs", { method: "DELETE" }),
   listDebugScreenshots: () => req<{ screenshots: DebugScreenshot[] }>("/api/debug/screenshots"),
+  deleteDebugScreenshot: (name: string) =>
+    req<{ ok: boolean; name: string }>(`/api/debug/screenshots/${encodeURIComponent(name)}`, { method: "DELETE" }),
   clearDebugScreenshots: () => req<{ ok: boolean; removed: number }>("/api/debug/screenshots", { method: "DELETE" }),
+  retryAllFailed: (episode_id?: number) =>
+    req<{ ok: boolean; retried: number }>(
+      "/api/debug/retry_all_failed",
+      json("POST", episode_id !== undefined ? { episode_id } : {})
+    ),
+  clearFailedJobs: () =>
+    req<{ ok: boolean; deleted_failed: number; recovered_stuck: number }>("/api/debug/clear_failed_jobs", {
+      method: "POST",
+    }),
+  resetDebugAccount: (aid: number) =>
+    req<{ ok: boolean; account_id: number; name: string }>(`/api/debug/reset_account/${aid}`, { method: "POST" }),
+  backupNow: () =>
+    req<{ ok: boolean; path: string; latest_backup: { name: string; size: number; mtime: string } | null }>(
+      "/api/debug/backup_now",
+      { method: "POST" }
+    ),
   pickFolder: (initial_dir?: string, title?: string) =>
     req<{ ok: boolean; cancelled: boolean; path: string | null }>("/api/system/pick_folder", json("POST", { initial_dir, title })),
   openPath: (path: string) =>

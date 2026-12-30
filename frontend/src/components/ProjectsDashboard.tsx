@@ -27,6 +27,8 @@ interface Props {
   accounts: Account[];
   settings: Settings | null;
   queue: QueueStatus | null;
+  healthStatus?: "ok" | "warning" | "critical";
+  healthIssueCount?: number;
   countdown: string | null;
   toast: { msg: string; error?: boolean } | null;
   theme: "dark" | "light";
@@ -45,6 +47,8 @@ export function ProjectsDashboard({
   accounts,
   settings,
   queue,
+  healthStatus = "ok",
+  healthIssueCount = 0,
   countdown,
   toast,
   theme,
@@ -265,12 +269,24 @@ export function ProjectsDashboard({
           </button>
 
           <button
-            className="sm ghost"
+            className={`sm ghost topbar-health-btn-dash ${
+              healthIssueCount > 0 ? (healthStatus === "critical" ? "topbar-health-critical" : "topbar-health-warn") : ""
+            }`}
             onClick={onOpenHealth}
-            title="گزارش زنده و سلامت سیستم"
-            aria-label="گزارش زنده و سلامت سیستم"
+            title={
+              healthIssueCount > 0
+                ? `مرکز سلامت و رفع باگ — ${healthIssueCount} مورد نیازمند بررسی`
+                : "مرکز سلامت و رفع باگ — سیستم سالم"
+            }
+            aria-label="مرکز سلامت و رفع باگ"
           >
             <Activity size={15} />
+            {healthIssueCount > 0 && (
+              <span
+                className={`topbar-health-dot ${healthStatus === "critical" ? "bad" : "warn"}`}
+                aria-hidden="true"
+              />
+            )}
           </button>
 
           <button

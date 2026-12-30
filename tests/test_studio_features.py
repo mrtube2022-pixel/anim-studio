@@ -715,12 +715,12 @@ class NewStudioFeaturesTests(unittest.TestCase):
         self.assertIn("هم‌زمانی: خودکار (نامحدود)", settings_tsx)
         self.assertNotIn("width: 255", settings_tsx)
 
-        # Premiere controls bar inline selects must override global select { width: 100% }
+        # Premiere settings live inside a clean 4-column collapsible tray grid
         gallery_tsx = (frontend_src / "components" / "Gallery.tsx").read_text(encoding="utf-8")
         self.assertIn('value={resolvedPremSelectValue}', gallery_tsx)
         self.assertIn('value={premTimingMode}', gallery_tsx)
-        prem_block = gallery_tsx.split("premiere-controls-bar", 1)[1].split("premFps", 1)[0]
-        self.assertGreaterEqual(prem_block.count('width: "auto"'), 2)
+        self.assertIn("premiere-settings-tray", gallery_tsx)
+        self.assertIn("premiere-settings-grid", gallery_tsx)
 
 
     def test_episode_characters_crud_and_tag_prompt_injection(self):

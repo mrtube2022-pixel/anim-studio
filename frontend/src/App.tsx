@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, ChevronDown, ChevronLeft, Clock, ExternalLink, FileSpreadsheet, Folder, FolderOpen, Layers, Loader2, Moon, Music, Pause, Play, Plus, RotateCcw, Settings as SettingsIcon, Sparkles, Sun, Trash2, Upload, Users, X } from "lucide-react";
-import { Account, api, Assets, DirectingStyle, Episode, EpisodeSummary, Project, QueueStatus, Series, Settings } from "./api";
+import { Account, api, Assets, DirectingStyle, Episode, EpisodeSummary, HealthInfo, Project, QueueStatus, Series, Settings } from "./api";
 import { readAudioFileDuration } from "./audioMeta";
 import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { DecoupageEditor } from "./components/DecoupageEditor";
@@ -58,6 +58,7 @@ export default function App() {
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>([]);
   const [activeEp, setActiveEp] = useState<Episode | null>(null);
   const [queue, setQueue] = useState<QueueStatus | null>(null);
+  const [health, setHealth] = useState<HealthInfo | null>(null);
   const [countdown, setCountdown] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
@@ -162,7 +163,7 @@ export default function App() {
 
   const loadCore = useCallback(async () => {
     const pid = activeProjectId ?? 1;
-    const [s, prjs, a, ac, eps, sers, q] = await Promise.all([
+    const [s, prjs, a, ac, eps, sers, q, h] = await Promise.all([
       api.getSettings(),
       api.listProjects(),
       api.getAssets(pid),
@@ -170,6 +171,7 @@ export default function App() {
       api.listEpisodes(pid),
       api.listSeries(pid),
       api.getQueue(),
+      api.getHealth().catch(() => null),
     ]);
     setSettings(s);
     setProjects(prjs);
@@ -179,16 +181,18 @@ export default function App() {
     setEpisodes(eps);
     setSeriesList(sers);
     setQueue(q);
+    if (h) setHealth(h);
   }, [activeProjectId]);
 
   const refreshActive = useCallback(async () => {
     const pid = activeProjectId ?? 1;
-    const [prjs, eps, sers, q, ac] = await Promise.all([
+    const [prjs, eps, sers, q, ac, h] = await Promise.all([
       api.listProjects(),
       api.listEpisodes(pid),
       api.listSeries(pid),
       api.getQueue(),
       api.getAccounts(),
+      api.getHealth().catch(() => null),
     ]);
     setProjects(prjs);
     setEpisodes(eps);
@@ -196,6 +200,7 @@ export default function App() {
     setQueue(q);
     setAccounts(ac.accounts);
     setActiveAccounts(ac.active);
+    if (h) setHealth(h);
     if (activeEp) {
       try {
         const updated = await api.getEpisode(activeEp.id);
@@ -686,6 +691,8 @@ export default function App() {
           accounts={accounts}
           settings={settings}
           queue={queue}
+          healthStatus={health?.status ?? "ok"}
+          healthIssueCount={health?.issues?.total ?? 0}
           countdown={countdown}
           toast={toast}
           theme={theme}
@@ -819,39 +826,66 @@ export default function App() {
         </div>
 
         <div className="topbar-actions">
-          {queue && queue.state !== "idle" && (
-            <span className={`pill ${queue.state}`} style={{ cursor: "pointer" }} onClick={() => setShowHealth(true)} title="مشاهده گزارش زنده صف">
-              {queue.state === "running" && (
-                <>
-                  <Loader2 size={13} className="spin" />
-                  {queue.workers && queue.workers.length > 1
-                    ? `${queue.workers.length} ورکر فعال: ` +
-                      queue.workers
-                        .map((w) => `${w.project_name ? `${w.project_name}: ` : ""}پ${w.plan}/${w.image}${w.account ? ` (${w.account})` : ""}`)
-                        .join(" · ")
-                    : queue.current
-                    ? `${queue.current.project_name ? `${queue.current.project_name} · ` : ""}پلان ${queue.current.plan} · تصویر ${queue.current.image}${queue.current.account ? ` (${queue.current.account})` : ""}`
-                    : "در حال اجرا"}
-                </>
-              )}
-              {queue.state === "waiting" && (
-                <>
-                  <Clock size={13} /> انتظار محدودیت {countdown || ""}
-                </>
-              )}
-              {queue.state === "paused" && <>متوقف</>}
-            </span>
-          )}
-
-          {queue && queue.state !== "idle" && (
-            <button
-              className="topbar-icon-btn"
-              onClick={() => (queue.state === "paused" ? api.resumeQueue() : api.pauseQueue()).then(refreshActive)}
-              title={queue.state === "paused" ? "ادامه صف" : "توقف موقت"}
-            >
-              {queue.state === "paused" ? <Play size={14} /> : <Pause size={14} />}
-            </button>
-          )}
+          {queue && queue.state !== "idle" && (() => {
+            const workerList = queue.workers || [];
+            const queueTooltip =
+              queue.state === "running"
+                ? workerList.length > 0
+                  ? workerList
+                      .map((w) => `پلان ${w.plan}/${w.image}${w.account ? ` — ${w.account}` : ""}`)
+                      .join("\n")
+                  : queue.current
+                  ? `پلان ${queue.current.plan}/${queue.current.image}${queue.current.account ? ` — ${queue.current.account}` : ""}`
+                  : "در حال ساخت تصویر"
+                : queue.state === "waiting"
+                ? `انتظار محدودیت${countdown ? ` (${countdown})` : ""}`
+                : queue.message || "صف متوقف است";
+            const isPaused = queue.state === "paused";
+            return (
+              <div className={`topbar-queue-chip ${queue.state}`}>
+                <button
+                  type="button"
+                  className="topbar-queue-status"
+                  onClick={() => setShowHealth(true)}
+                  title={`${queueTooltip}\nکلیک برای گزارش زنده صف`}
+                >
+                  {queue.state === "running" && (
+                    <>
+                      <Loader2 size={13} className="spin" />
+                      <span>
+                        {workerList.length > 1
+                          ? `در حال ساخت · ${workerList.length} همزمان`
+                          : queue.current
+                          ? `در حال ساخت · پلان ${queue.current.plan}`
+                          : "در حال ساخت"}
+                      </span>
+                    </>
+                  )}
+                  {queue.state === "waiting" && (
+                    <>
+                      <Clock size={13} />
+                      <span>انتظار{countdown ? ` · ${countdown}` : ""}</span>
+                    </>
+                  )}
+                  {isPaused && (
+                    <>
+                      <span className="topbar-queue-dot" aria-hidden="true" />
+                      <span>متوقف</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="topbar-queue-toggle"
+                  onClick={() => (isPaused ? api.resumeQueue() : api.pauseQueue()).then(refreshActive)}
+                  title={isPaused ? "ادامه صف" : "توقف موقت"}
+                  aria-label={isPaused ? "ادامه صف" : "توقف موقت"}
+                >
+                  {isPaused ? <Play size={12.5} /> : <Pause size={12.5} />}
+                </button>
+              </div>
+            );
+          })()}
 
           {settings?.ui_show_account_switcher && providerAccounts.length > 0 && (
             <select
@@ -894,12 +928,28 @@ export default function App() {
 
           <button
             type="button"
-            className="topbar-icon-btn"
+            className={`topbar-icon-btn ${
+              (health?.issues?.total ?? 0) > 0
+                ? health?.status === "critical"
+                  ? "topbar-health-critical"
+                  : "topbar-health-warn"
+                : ""
+            }`}
             onClick={() => setShowHealth(true)}
-            title="گزارش زنده و سلامت سیستم"
-            aria-label="گزارش زنده و سلامت سیستم"
+            title={
+              (health?.issues?.total ?? 0) > 0
+                ? `مرکز سلامت و رفع باگ — ${health?.issues?.total} مورد نیازمند بررسی`
+                : "مرکز سلامت و رفع باگ — سیستم سالم"
+            }
+            aria-label="مرکز سلامت و رفع باگ"
           >
             <Activity size={15} />
+            {(health?.issues?.total ?? 0) > 0 && (
+              <span
+                className={`topbar-health-dot ${health?.status === "critical" ? "bad" : "warn"}`}
+                aria-hidden="true"
+              />
+            )}
           </button>
 
           <button

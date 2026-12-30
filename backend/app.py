@@ -42,6 +42,7 @@ from .pipeline.queue import (
 from .providers import account_pool as pool
 
 LOAD_REPORT: dict = {}
+SERVER_STARTED_AT: float = time.time()
 
 
 @asynccontextmanager
@@ -4531,6 +4532,7 @@ async def build_episode_visual_bible_route(eid: int):
 # ---- health & debug --------------------------------------------------------
 @app.get("/api/health")
 def get_health():
+    from . import diag_log
     from .providers.web_provider import find_browser_executable
     from datetime import datetime
 
@@ -4538,16 +4540,66 @@ def get_health():
     accts = pool.list_accounts()
     dbg_dir = DATA_DIR / "debug"
     dbg_count = len(list(dbg_dir.glob("*.png"))) if dbg_dir.exists() else 0
-    exe = find_browser_executable(str(s.get("web_browser_channel", "chrome")))
+    channel = str(s.get("web_browser_channel", "chrome") or "chrome")
+    exe = find_browser_executable(channel)
+    db_file = Path(DB_PATH)
+    db_ok = db_file.is_file()
+    db_size = db_file.stat().st_size if db_ok else 0
+    disk = diag_log.storage_stats(DATA_DIR)
+    lstats = diag_log.log_stats()
+
+    failed_images = int((db.one("SELECT COUNT(*) AS n FROM images WHERE status='failed'") or {}).get("n") or 0)
+    failed_jobs = int((db.one("SELECT COUNT(*) AS n FROM jobs WHERE state='failed'") or {}).get("n") or 0)
+    stuck_jobs = (
+        int((db.one("SELECT COUNT(*) AS n FROM jobs WHERE state='running'") or {}).get("n") or 0)
+        if len(runner.workers) == 0
+        else 0
+    )
+    ep_errors = int(
+        (
+            db.one(
+                "SELECT COUNT(*) AS n FROM episodes "
+                "WHERE (error IS NOT NULL AND error!='') "
+                "OR (audio_align_error IS NOT NULL AND audio_align_error!='')"
+            )
+            or {}
+        ).get("n")
+        or 0
+    )
+    limited_cnt = sum(1 for a in accts if a["status"] == "limited")
+    auth_cnt = sum(1 for a in accts if a["status"] == "auth_error")
+    bot_cnt = sum(1 for a in accts if a["status"] == "bot_check")
+    needs_browser = s.get("provider") == "web" or any(a["kind"] == "web" and a["enabled"] for a in accts)
+
+    critical_cnt = (
+        (0 if db_ok else 1)
+        + (1 if disk.get("critical_space") else 0)
+        + (1 if (needs_browser and not exe) else 0)
+        + (1 if (runner.state == "paused" and runner.blocked_account_id) else 0)
+        + bot_cnt
+        + auth_cnt
+        + (1 if stuck_jobs > 0 else 0)
+    )
+    warning_cnt = (
+        (1 if (disk.get("low_space") and not disk.get("critical_space")) else 0)
+        + (1 if (runner.state == "paused" and not runner.blocked_account_id) else 0)
+        + (1 if limited_cnt > 0 else 0)
+        + (1 if failed_images > 0 else 0)
+        + (1 if failed_jobs > 0 else 0)
+        + (1 if ep_errors > 0 else 0)
+    )
+
     return {
         "ok": True,
+        "status": "critical" if critical_cnt > 0 else ("warning" if warning_cnt > 0 else "ok"),
         "db": {
-            "ok": Path(DB_PATH).is_file(),
+            "ok": db_ok,
             "path": str(DB_PATH),
+            "size_bytes": db_size,
             "latest_backup": db.latest_backup_info(),
         },
         "browser": {
-            "channel": s.get("web_browser_channel", "chrome"),
+            "channel": channel,
             "executable": exe,
             "ok": bool(exe),
         },
@@ -4555,9 +4607,9 @@ def get_health():
             "total": len(accts),
             "enabled": sum(1 for a in accts if a["enabled"]),
             "web_logged_in": sum(1 for a in accts if a["kind"] == "web" and a.get("logged_in")),
-            "limited": sum(1 for a in accts if a["status"] == "limited"),
-            "auth_error": sum(1 for a in accts if a["status"] == "auth_error"),
-            "bot_check": sum(1 for a in accts if a["status"] == "bot_check"),
+            "limited": limited_cnt,
+            "auth_error": auth_cnt,
+            "bot_check": bot_cnt,
         },
         "queue": {
             "state": runner.state,
@@ -4565,9 +4617,49 @@ def get_health():
             "blocked_account_id": runner.blocked_account_id,
             "blocked_account_name": runner.blocked_account_name,
         },
+        "issues": {
+            "critical": critical_cnt,
+            "warning": warning_cnt,
+            "total": critical_cnt + warning_cnt,
+            "failed_images": failed_images,
+            "failed_jobs": failed_jobs,
+            "stuck_jobs": stuck_jobs,
+            "episode_errors": ep_errors,
+        },
+        "storage": disk,
+        "log": lstats,
+        "ffmpeg_ok": bool(shutil.which("ffmpeg")),
+        "uptime_sec": max(0, int(time.time() - SERVER_STARTED_AT)),
         "debug_screenshots": dbg_count,
         "checked_at": datetime.now().isoformat(timespec="seconds"),
     }
+
+
+@app.get("/api/debug/summary")
+def get_debug_summary():
+    from . import diag_log
+
+    return diag_log.build_diagnostics_summary(runner, started_at=SERVER_STARTED_AT)
+
+
+@app.get("/api/debug/logs")
+def get_debug_logs(level: str = "all", q: str = "", source: str = "", limit: int = 200):
+    from . import diag_log
+
+    entries = diag_log.read_log_entries(limit=limit, level=level, q=q, source=source)
+    return {
+        "entries": entries,
+        "stats": diag_log.log_stats(),
+    }
+
+
+@app.delete("/api/debug/logs")
+def clear_debug_logs():
+    from . import diag_log
+
+    res = diag_log.clear_log()
+    runner.clear_log()
+    return res
 
 
 @app.get("/api/debug/log")
@@ -4584,22 +4676,27 @@ def download_debug_log():
 
 @app.get("/api/debug/screenshots")
 def list_debug_screenshots():
+    from . import diag_log
+    from datetime import datetime
+
     dbg_dir = DATA_DIR / "debug"
     if not dbg_dir.exists():
         return {"screenshots": []}
-    from datetime import datetime
     files = sorted(dbg_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)[:30]
-    return {
-        "screenshots": [
+    out = []
+    for p in files:
+        meta = diag_log.parse_screenshot_meta(p.name)
+        st = p.stat()
+        out.append(
             {
                 "name": p.name,
-                "size": p.stat().st_size,
-                "mtime": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds"),
+                "size": st.st_size,
+                "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
                 "url": f"/api/debug/screenshots/{quote(p.name)}",
+                **meta,
             }
-            for p in files
-        ]
-    }
+        )
+    return {"screenshots": out}
 
 
 @app.get("/api/debug/screenshots/{name}")
@@ -4612,6 +4709,17 @@ def get_debug_screenshot(name: str):
     return FileResponse(p)
 
 
+@app.delete("/api/debug/screenshots/{name}")
+def delete_debug_screenshot(name: str):
+    if Path(name).name != name or not name.lower().endswith(".png"):
+        err("نام فایل نامعتبر است")
+    p = DATA_DIR / "debug" / name
+    if not p.is_file():
+        err("یافت نشد", 404)
+    p.unlink(missing_ok=True)
+    return {"ok": True, "name": name}
+
+
 @app.delete("/api/debug/screenshots")
 def clear_debug_screenshots():
     dbg_dir = DATA_DIR / "debug"
@@ -4621,6 +4729,77 @@ def clear_debug_screenshots():
             p.unlink(missing_ok=True)
             removed += 1
     return {"ok": True, "removed": removed}
+
+
+class RetryAllFailedIn(BaseModel):
+    episode_id: Optional[int] = None
+
+
+@app.post("/api/debug/retry_all_failed")
+def debug_retry_all_failed(body: Optional[RetryAllFailedIn] = None):
+    ep_id = body.episode_id if body else None
+    if ep_id is not None:
+        rows = db.q(
+            "SELECT i.id FROM images i JOIN plans p ON p.id=i.plan_id WHERE p.episode_id=? AND i.status='failed'",
+            (ep_id,),
+        )
+    else:
+        rows = db.q("SELECT id FROM images WHERE status='failed'")
+    retried = 0
+    for r in rows:
+        try:
+            iid = int(r["id"])
+            db.ex("DELETE FROM jobs WHERE image_id=? AND state='failed'", (iid,))
+            enqueue_regenerate(iid, priority=5)
+            retried += 1
+        except Exception:
+            pass
+    if retried > 0:
+        if runner.paused:
+            runner.resume()
+        else:
+            runner.kick()
+    return {"ok": True, "retried": retried}
+
+
+@app.post("/api/debug/clear_failed_jobs")
+def debug_clear_failed_jobs():
+    deleted_failed = int((db.one("SELECT COUNT(*) AS n FROM jobs WHERE state='failed'") or {}).get("n") or 0)
+    if deleted_failed > 0:
+        db.ex("DELETE FROM jobs WHERE state='failed'")
+    recovered_stuck = 0
+    if len(runner.workers) == 0:
+        recovered_stuck = runner.recover_stale_jobs()
+        if recovered_stuck > 0:
+            runner.kick()
+    return {"ok": True, "deleted_failed": deleted_failed, "recovered_stuck": recovered_stuck}
+
+
+@app.post("/api/debug/reset_account/{aid}")
+def debug_reset_account(aid: int):
+    acct = db.one("SELECT id, name FROM accounts WHERE id=?", (aid,))
+    if not acct:
+        err("اکانت پیدا نشد", 404)
+    db.ex(
+        "UPDATE accounts SET status='ok', cooldown_until=NULL, fail_count=0, last_error=NULL WHERE id=?",
+        (aid,),
+    )
+    if runner.blocked_account_id == aid:
+        runner.blocked_account_id = None
+        runner.blocked_account_name = None
+        if runner.paused:
+            runner.resume()
+    else:
+        runner.kick()
+    return {"ok": True, "account_id": aid, "name": acct["name"]}
+
+
+@app.post("/api/debug/backup_now")
+def debug_backup_now():
+    path = db.backup_db()
+    if not path:
+        err("گرفتن بکاپ ناموفق بود", 500)
+    return {"ok": True, "path": path, "latest_backup": db.latest_backup_info()}
 
 
 # ---- queue -----------------------------------------------------------------
