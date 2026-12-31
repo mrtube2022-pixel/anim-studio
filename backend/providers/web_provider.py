@@ -434,6 +434,7 @@ class WebProvider(ChatGPTProvider):
         self._last_email: str | None = None
         self._last_chat_url: str = ""
         self._last_mention_popover_seen: bool = False
+        self._mention_popover_skip_until: float = 0.0
 
     async def _connect(self):
         """Attach Playwright over CDP to the account's running browser (launching if needed)."""
@@ -1872,7 +1873,8 @@ class WebProvider(ChatGPTProvider):
                 mentioned_names: list[str] = []
                 missing_paths: list[str] = []
                 box = None
-                if to_probe:
+                popover_cooling = time.monotonic() < getattr(self, "_mention_popover_skip_until", 0.0)
+                if to_probe and not popover_cooling:
                     box = page.locator(self.sel["prompt_box"]).first
                     try:
                         await self._safe_click(box, timeout_ms=8000)
@@ -1891,7 +1893,7 @@ class WebProvider(ChatGPTProvider):
                     await page.keyboard.press("Backspace")
 
                 probe_idx = 0
-                popover_missing_abort = False
+                popover_missing_abort = popover_cooling
                 for staged_path, fname in needed:
                     already_uploaded = (
                         (fname in known_base_names)
@@ -1910,6 +1912,9 @@ class WebProvider(ChatGPTProvider):
                     )
                     if probe_idx == 0 and not found_m and not self._last_mention_popover_seen:
                         popover_missing_abort = True
+                        self._mention_popover_skip_until = time.monotonic() + 300.0
+                    elif self._last_mention_popover_seen:
+                        self._mention_popover_skip_until = 0.0
                     probe_idx += 1
                     if found_m:
                         mentioned_names.append(fname)

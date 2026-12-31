@@ -260,6 +260,25 @@ export function DecoupageEditor({
   const [rawModeRows, setRawModeRows] = useState<Record<number, boolean>>({});
   const [tagPickerRow, setTagPickerRow] = useState<number | null>(null);
   const [tagPickerQuery, setTagPickerQuery] = useState("");
+
+  useEffect(() => {
+    if (tagPickerRow === null) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.(".plan-tag-popover") && !target?.closest?.(".plan-tag-trigger")) {
+        setTagPickerRow(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTagPickerRow(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [tagPickerRow]);
   const [showRedoBox, setShowRedoBox] = useState(episode.plans.length === 0 || Boolean(episode.error));
   const [feedback, setFeedback] = useState("");
   const [style, setStyle] = useState<DirectingStyle>(episode.directing_style || "balanced");
@@ -1493,7 +1512,7 @@ export function DecoupageEditor({
                             {allPlanTags.length > 0 && (
                               <button
                                 type="button"
-                                className="plan-char-chip"
+                                className="plan-char-chip plan-tag-trigger"
                                 title="افزودن دستی تگ کاراکتر یا آبجکت به این پلان"
                                 onClick={() => {
                                   setTagPickerRow((prev) => (prev === i ? null : i));
