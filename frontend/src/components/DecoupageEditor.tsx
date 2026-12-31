@@ -258,6 +258,8 @@ export function DecoupageEditor({
   const [splitting, setSplitting] = useState(false);
   const [expanding, setExpanding] = useState(false);
   const [rawModeRows, setRawModeRows] = useState<Record<number, boolean>>({});
+  const [tagPickerRow, setTagPickerRow] = useState<number | null>(null);
+  const [tagPickerQuery, setTagPickerQuery] = useState("");
   const [showRedoBox, setShowRedoBox] = useState(episode.plans.length === 0 || Boolean(episode.error));
   const [feedback, setFeedback] = useState("");
   const [style, setStyle] = useState<DirectingStyle>(episode.directing_style || "balanced");
@@ -1456,35 +1458,109 @@ export function DecoupageEditor({
                               </span>
                             )}
                           </div>
-                          <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                            {allPlanTags.map((c) => {
-                              const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
-                              const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
-                              const isUsed = [rawTag, c.english_tag || "", c.name || ""]
-                                .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
-                                .some((t) => Boolean(t) && hay.includes(t));
-                              return (
-                                <button
-                                  key={c.key}
-                                  type="button"
-                                  className={`plan-char-chip ${isUsed ? "is-used" : ""}`}
-                                  dir="ltr"
-                                  title={isUsed ? `«${c.name}» در این پلان تگ شده (کلیک برای درج مجدد)` : `درج @${rawTag} (${c.name}) در این پلان`}
-                                  onClick={() => {
-                                    const f = focusedCellRef.current;
-                                    const optTarget =
-                                      isMulti && !isRaw
-                                        ? f && f.index === i && f.optionIdx !== undefined
-                                          ? f.optionIdx
-                                          : sel[0] ?? 0
-                                        : undefined;
-                                    insertTagIntoPlan(i, "decoupage_text", rawTag, f?.index === i ? f.el : undefined, optTarget);
-                                  }}
-                                >
-                                  @{rawTag}
-                                </button>
-                              );
-                            })}
+                          <div className="row" style={{ gap: 4, flexWrap: "wrap", position: "relative" }}>
+                            {allPlanTags
+                              .filter((c) => {
+                                const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                                const hay = `${p.narration || ""} ${p.decoupage_text || ""} ${p.frame_text || ""} ${p.prompt_en || ""}`.toLowerCase();
+                                return [rawTag, c.english_tag || "", c.name || ""]
+                                  .map((t) => t.trim().replace(/^[@#]+/, "").toLowerCase())
+                                  .some((t) => Boolean(t) && hay.includes(t));
+                              })
+                              .map((c) => {
+                                const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                                return (
+                                  <button
+                                    key={c.key}
+                                    type="button"
+                                    className="plan-char-chip is-used"
+                                    title={`«${c.name}» در این پلان تشخیص داده شده / تگ شده`}
+                                    onClick={() => {
+                                      const f = focusedCellRef.current;
+                                      const optTarget =
+                                        isMulti && !isRaw
+                                          ? f && f.index === i && f.optionIdx !== undefined
+                                            ? f.optionIdx
+                                            : sel[0] ?? 0
+                                          : undefined;
+                                      insertTagIntoPlan(i, "decoupage_text", rawTag, f?.index === i ? f.el : undefined, optTarget);
+                                    }}
+                                  >
+                                    <bdi>@{rawTag}</bdi>
+                                  </button>
+                                );
+                              })}
+                            {allPlanTags.length > 0 && (
+                              <button
+                                type="button"
+                                className="plan-char-chip"
+                                title="افزودن دستی تگ کاراکتر یا آبجکت به این پلان"
+                                onClick={() => {
+                                  setTagPickerRow((prev) => (prev === i ? null : i));
+                                  setTagPickerQuery("");
+                                }}
+                              >
+                                <Plus size={10} /> تگ
+                              </button>
+                            )}
+                            {tagPickerRow === i && (
+                              <div className="plan-tag-popover" onMouseDown={(e) => e.stopPropagation()}>
+                                <div className="row" style={{ gap: 4, marginBottom: 6 }}>
+                                  <input
+                                    type="text"
+                                    value={tagPickerQuery}
+                                    onChange={(e) => setTagPickerQuery(e.target.value)}
+                                    placeholder="جستجوی کاراکتر..."
+                                    autoFocus
+                                    style={{ minHeight: 28, padding: "2px 8px", fontSize: 12, flex: 1 }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="ghost sm"
+                                    style={{ minHeight: 26, padding: "0 4px" }}
+                                    onClick={() => setTagPickerRow(null)}
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </div>
+                                <div className="plan-tag-popover-list">
+                                  {allPlanTags
+                                    .filter((c) => {
+                                      const q = tagPickerQuery.trim().toLowerCase();
+                                      if (!q) return true;
+                                      return (
+                                        c.name.toLowerCase().includes(q) ||
+                                        (c.tag || "").toLowerCase().includes(q) ||
+                                        (c.english_tag || "").toLowerCase().includes(q)
+                                      );
+                                    })
+                                    .map((c) => {
+                                      const rawTag = (c.tag || c.english_tag || c.name).replace(/^[@#]+/, "");
+                                      return (
+                                        <button
+                                          key={c.key}
+                                          type="button"
+                                          className="plan-char-chip"
+                                          title={`درج @${rawTag} (${c.name})`}
+                                          onClick={() => {
+                                            const f = focusedCellRef.current;
+                                            const optTarget =
+                                              isMulti && !isRaw
+                                                ? f && f.index === i && f.optionIdx !== undefined
+                                                  ? f.optionIdx
+                                                  : sel[0] ?? 0
+                                                : undefined;
+                                            insertTagIntoPlan(i, "decoupage_text", rawTag, f?.index === i ? f.el : undefined, optTarget);
+                                            setTagPickerRow(null);
+                                          }}
+                                        >
+                                          <bdi>@{rawTag}</bdi>
+                                        </button>
+                                      );
+                                    })}
+                                </div>
+                              </div>
+                            )}
                             {isMulti && (
                               <button
                                 type="button"

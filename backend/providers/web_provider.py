@@ -515,7 +515,20 @@ class WebProvider(ChatGPTProvider):
         use_temp = bool(self.settings.get("web_temporary_chat", False)) if temporary is None else bool(temporary)
         url = self.sel["temporary_chat_url"] if use_temp else self.sel["new_chat_url"]
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            for _nav_try in range(2):
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    break
+                except Exception as _nav_err:
+                    _ne_low = str(_nav_err).lower()
+                    _is_net_blip = any(
+                        m in _ne_low
+                        for m in ("err_connection_reset", "err_connection_closed", "err_timed_out", "err_network_changed")
+                    )
+                    if _nav_try == 0 and _is_net_blip:
+                        await page.wait_for_timeout(2000)
+                        continue
+                    raise
             deadline = time.time() + 30
             box_found = False
             tried_restore = False
@@ -727,7 +740,8 @@ class WebProvider(ChatGPTProvider):
         return None
 
     def _match_transient_upload_error(self, text: str) -> str | None:
-        low = (text or "").lower()
+        raw = text or ""
+        low = raw.lower()
         if not low.strip():
             return None
         markers = (
@@ -745,10 +759,20 @@ class WebProvider(ChatGPTProvider):
         for s in markers:
             idx = low.find(s)
             if idx != -1:
-                return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+                start = idx
+                end = min(len(raw), idx + 140)
+                if start > 0:
+                    ws = raw.rfind(" ", max(0, start - 35), start)
+                    if ws != -1:
+                        start = ws + 1
+                snip = raw[start:end].replace("\n", " ").strip()
+                # Collapse repeated whitespace and trim trailing partial repetition
+                snip = re.sub(r"\s+", " ", snip)
+                return snip[:160].strip()
         if "something went wrong" in low and "try again later" in low:
             idx = low.find("something went wrong")
-            return text[max(0, idx - 40): idx + 180].replace("\n", " ").strip()
+            snip = re.sub(r"\s+", " ", raw[idx: min(len(raw), idx + 140)].replace("\n", " ")).strip()
+            return snip[:160].strip()
         return None
 
     def _is_generating_image_status(self, reply_text: str) -> bool:
@@ -1850,7 +1874,18 @@ class WebProvider(ChatGPTProvider):
                 box = None
                 if to_probe:
                     box = page.locator(self.sel["prompt_box"]).first
-                    await box.click()
+                    try:
+                        await self._safe_click(box, timeout_ms=8000)
+                    except Exception:
+                        try:
+                            await page.keyboard.press("Escape")
+                            await page.wait_for_timeout(150)
+                        except Exception:
+                            pass
+                        try:
+                            await box.click(timeout=5000, force=True)
+                        except Exception:
+                            await box.evaluate("el => el.focus()")
                     await page.wait_for_timeout(120)
                     await page.keyboard.press("Control+A")
                     await page.keyboard.press("Backspace")

@@ -631,17 +631,23 @@ class QueueRunner:
                 # Account itself is healthy; do not penalize or disconnect its browser.
                 raise
             except ProviderError as e:
+                low_msg = str(e).lower()
+                is_remote_upload_outage = (
+                    "خطای موقت آپلود در chatgpt" in low_msg
+                    or "trouble processing uploads" in low_msg
+                    or "having trouble processing" in low_msg
+                )
                 if acct:
                     pool.mark_failure(aid, str(e))
-                    self._consec_errors[int(aid)] = self._consec_errors.get(int(aid), 0) + 1
-                if prov_name == "web" and acct:
+                    if not is_remote_upload_outage:
+                        self._consec_errors[int(aid)] = self._consec_errors.get(int(aid), 0) + 1
+                if prov_name == "web" and acct and not is_remote_upload_outage:
                     p = self._providers.pop(key, None)
                     if p:
                         try:
                             await p.close()
                         except Exception:
                             pass
-                    low_msg = str(e).lower()
                     should_restart = self._consec_errors.get(int(aid), 0) >= 2 or any(
                         k in low_msg for k in ("زمان مقرر", "timeout", "پاسخ نداد", "قطع شد", "کادر پرامپت", "بدون قابلیت اتصال", "زمان کل")
                     )
@@ -654,6 +660,18 @@ class QueueRunner:
                             self._log(f"ریستارت خودکار مرورگر اکانت «{acct['name']}» پس از خطا/توقف.")
                         except Exception:
                             pass
+                if is_remote_upload_outage:
+                    now_m = time.monotonic()
+                    hist = getattr(self, "_recent_upload_outages", None)
+                    if hist is None:
+                        hist = []
+                        self._recent_upload_outages = hist
+                    hist[:] = [(ts, a_id) for ts, a_id in hist if (now_m - ts) < 60.0]
+                    hist.append((now_m, int(aid) if aid is not None else -1))
+                    distinct_accts = {a_id for _, a_id in hist if a_id >= 0}
+                    if len(distinct_accts) >= 2:
+                        # Multiple accounts hit ChatGPT's server-side upload outage — avoid thrashing every account.
+                        raise
                 if (
                     settings.get("auto_switch_account", True)
                     and aid is not None
@@ -1179,8 +1197,12 @@ class QueueRunner:
             attempts = job["attempts"] + 1
             retry = int(settings.get("retry_count", 2))
             msg = str(e)[:500] or e.__class__.__name__
+            is_upload_outage = (
+                "خطای موقت آپلود در chatgpt" in msg.lower()
+                or "trouble processing uploads" in msg.lower()
+            )
             if attempts <= retry:
-                delay = min(30, 3 * attempts)
+                delay = min(60, 20 * attempts) if is_upload_outage else min(30, 3 * attempts)
                 run_after = (datetime.now() + timedelta(seconds=delay)).isoformat(timespec="seconds")
                 db.ex(
                     "UPDATE jobs SET state='queued', attempts=?, error=?, run_after=? WHERE id=?",

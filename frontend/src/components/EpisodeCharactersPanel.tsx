@@ -44,7 +44,7 @@ export function EpisodeCharactersPanel({
   episode,
   projectRefs = [],
   defaultOpen = false,
-  autoExpand = true,
+  autoExpand = false,
   isOpen,
   onOpenChange,
   onEpisodeChange,
@@ -537,13 +537,23 @@ export function EpisodeCharactersPanel({
                         </div>
                       ) : (
                         <>
-                          <div className="spread" style={{ gap: 6 }}>
-                            <strong style={{ fontSize: 13 }}>{c.name}</strong>
-                            <div className="row" style={{ gap: 2 }}>
+                          <div className="spread" style={{ gap: 4 }}>
+                            <strong
+                              style={{
+                                fontSize: 12.5,
+                                whiteSpace: "nowrap",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                              title={c.description ? `${c.name} — ${c.description}` : c.name}
+                            >
+                              {c.name}
+                            </strong>
+                            <div className="row" style={{ gap: 1, flexShrink: 0 }}>
                               <button
                                 type="button"
                                 className="sm ghost"
-                                style={{ minHeight: 24, padding: "0 5px" }}
+                                style={{ minHeight: 22, padding: "0 4px" }}
                                 title="ویرایش تگ و نام‌های جایگزین"
                                 onClick={() => {
                                   setEditingKey(c.keyStr);
@@ -555,29 +565,32 @@ export function EpisodeCharactersPanel({
                                   setEditAutoMatch(c.autoMatch);
                                 }}
                               >
-                                <Pencil size={12} />
+                                <Pencil size={11.5} />
                               </button>
                               <button
                                 type="button"
                                 className="sm ghost"
-                                style={{ minHeight: 24, padding: "0 5px", color: "var(--bad)" }}
+                                style={{ minHeight: 22, padding: "0 4px", color: "var(--bad)" }}
                                 title="حذف"
                                 disabled={busy}
                                 onClick={() => handleDelete(c)}
                               >
-                                <Trash2 size={12} />
+                                <Trash2 size={11.5} />
                               </button>
                             </div>
                           </div>
-                          <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                          <div className="row" style={{ gap: 4, flexWrap: "nowrap", overflow: "hidden" }}>
                             <button
                               type="button"
                               className="char-tag-pill"
-                              dir="ltr"
+                              title={
+                                c.aliasesText
+                                  ? `کلیک برای درج/کپی @${displayTag}\nجایگزین‌ها: ${c.aliasesText}`
+                                  : `کلیک برای درج/کپی @${displayTag}`
+                              }
                               onClick={() => handleTagClick(displayTag)}
-                              title="کلیک برای کپی تگ"
                             >
-                              <Tag size={10} /> @{displayTag}
+                              <Tag size={9.5} /> <bdi>@{displayTag}</bdi>
                             </button>
                             <button
                               type="button"
@@ -590,26 +603,21 @@ export function EpisodeCharactersPanel({
                                   : "فقط در صورت ذکر @تگ — کلیک برای فعال‌سازی تشخیص خودکار"
                               }
                             >
-                              {c.autoMatch ? "خودکار" : "فقط با @تگ"}
+                              {c.autoMatch ? "خودکار" : "دستی"}
                             </button>
-                            {c.itemScope === "project" && (
-                              <span className="project-asset-badge">
-                                {c.itemKind === "object" ? "آبجکت پروژه" : "سراسری پروژه"}
-                              </span>
-                            )}
                             {c.itemScope === "series" && (
                               <span className={`series-asset-badge ${c.itemKind === "object" ? "is-object" : ""}`}>
-                                {c.itemKind === "object" ? "آبجکت مشترک" : "مشترک مجموعه"}
+                                مجموعه
                               </span>
                             )}
                           </div>
-                          {c.aliasesText && (
-                            <span className="muted" style={{ fontSize: 11 }}>
-                              جایگزین: {c.aliasesText}
-                            </span>
-                          )}
                           {c.description && (
-                            <span className="muted" style={{ fontSize: 11.5 }}>{c.description}</span>
+                            <span
+                              className="char-card-desc"
+                              title={c.aliasesText ? `${c.description}\nجایگزین‌ها: ${c.aliasesText}` : c.description}
+                            >
+                              {c.description}
+                            </span>
                           )}
                         </>
                       )}
