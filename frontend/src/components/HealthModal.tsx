@@ -39,15 +39,20 @@ import {
 } from "../api";
 import { GeminiIcon, OpenAIIcon } from "./ProviderIcons";
 
+export type HealthTabKey = "issues" | "overview" | "logs" | "screenshots";
+export type HealthLogSource = "persistent" | "live";
+
 interface Props {
   queue: QueueStatus | null;
+  initialTab?: HealthTabKey;
+  initialLogSource?: HealthLogSource;
   onClose: () => void;
   onRefresh: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-type TabKey = "issues" | "overview" | "logs" | "screenshots";
-type LogSource = "persistent" | "live";
+type TabKey = HealthTabKey;
+type LogSource = HealthLogSource;
 type LogLevelFilter = "all" | "errors_warnings" | "error";
 
 function formatBytes(bytes?: number | null): string {
@@ -97,19 +102,23 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
-  const [tab, setTab] = useState<TabKey>("issues");
-  const initialTabSet = useRef(false);
+export function HealthModal({ queue, initialTab, initialLogSource, onClose, onRefresh, onNotify }: Props) {
+  const [tab, setTab] = useState<TabKey>(initialTab || "issues");
+  const initialTabSet = useRef(Boolean(initialTab));
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [summary, setSummary] = useState<DiagnosticsSummary | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [shots, setShots] = useState<DebugScreenshot[]>([]);
   const [persistentLogs, setPersistentLogs] = useState<LogEntry[]>([]);
+  const [persistentLogTotal, setPersistentLogTotal] = useState<number>(0);
 
-  const [logSource, setLogSource] = useState<LogSource>("persistent");
+  const [logSource, setLogSource] = useState<LogSource>(initialLogSource || "persistent");
   const [logLevel, setLogLevel] = useState<LogLevelFilter>("all");
   const [logQuery, setLogQuery] = useState("");
+  const [debouncedLogQuery, setDebouncedLogQuery] = useState("");
   const [shotTagFilter, setShotTagFilter] = useState<string>("all");
   const [zoomIndex, setZoomIndex] = useState<number | null>(null);
 
@@ -118,23 +127,49 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const logReqSeq = useRef(0);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedLogQuery(logQuery.trim()), 240);
+    return () => window.clearTimeout(t);
+  }, [logQuery]);
+
+  const fetchPersistentLogs = useCallback(async (level: LogLevelFilter, q: string) => {
+    const seq = ++logReqSeq.current;
+    try {
+      const lg = await api.getDebugLogs({ level, q: q || undefined, limit: 300 });
+      if (seq !== logReqSeq.current) return;
+      setPersistentLogs(lg.entries || []);
+      setPersistentLogTotal(lg.stats?.recent_total ?? (lg.entries || []).length);
+    } catch {
+      /* keep previous logs on transient poll error */
+    }
+  }, []);
+
+  const logFilterRef = useRef({ level: logLevel, q: debouncedLogQuery });
+  logFilterRef.current = { level: logLevel, q: debouncedLogQuery };
 
   const load = useCallback(
     async (silent = false) => {
       if (!silent) setBusy(true);
       try {
+        const { level, q } = logFilterRef.current;
+        const logSeq = ++logReqSeq.current;
         const [h, sum, s, ac, lg] = await Promise.all([
           api.getHealth(),
           api.getDebugSummary(),
           api.listDebugScreenshots(),
           api.getAccounts(),
-          api.getDebugLogs({ level: "all", limit: 300 }),
+          api.getDebugLogs({ level, q: q || undefined, limit: 300 }),
         ]);
         setHealth(h);
         setSummary(sum);
         setShots(s.screenshots || []);
         setAccounts(ac.accounts || []);
-        setPersistentLogs(lg.entries || []);
+        if (logSeq === logReqSeq.current) {
+          setPersistentLogs(lg.entries || []);
+          setPersistentLogTotal(lg.stats?.recent_total ?? (lg.entries || []).length);
+        }
         if (!initialTabSet.current) {
           initialTabSet.current = true;
           const hasActiveIssues = (sum.issue_counts?.total ?? 0) > 0 || queue?.state === "paused";
@@ -153,6 +188,12 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
     load(false);
   }, [load]);
 
+  // Query backend /api/debug/logs whenever persistent log level/search changes so deep history is scanned
+  useEffect(() => {
+    if (logSource !== "persistent") return;
+    fetchPersistentLogs(logLevel, debouncedLogQuery);
+  }, [logSource, logLevel, debouncedLogQuery, fetchPersistentLogs]);
+
   // Live 5s auto-refresh while modal is open and lightbox is closed
   useEffect(() => {
     if (!liveRefresh || zoomIndex !== null) return;
@@ -166,6 +207,19 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
     if (shotTagFilter === "all") return shots;
     return shots.filter((s) => (s.tag || "other") === shotTagFilter);
   }, [shots, shotTagFilter]);
+
+  // Never trap the user on an empty filtered screenshot view after deleting the last shot of a tag
+  useEffect(() => {
+    if (shotTagFilter !== "all" && shots.length > 0 && filteredShots.length === 0) {
+      setShotTagFilter("all");
+    }
+  }, [shotTagFilter, shots.length, filteredShots.length]);
+
+  useEffect(() => {
+    if (zoomIndex !== null && zoomIndex >= filteredShots.length) {
+      setZoomIndex(filteredShots.length > 0 ? filteredShots.length - 1 : null);
+    }
+  }, [zoomIndex, filteredShots.length]);
 
   const uniqueShotTags = useMemo(() => {
     const map = new Map<string, { tag: string; label: string; count: number }>();
@@ -185,7 +239,7 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
         if (zoomIndex !== null) {
           setZoomIndex(null);
         } else {
-          onClose();
+          onCloseRef.current();
         }
       } else if (zoomIndex !== null && filteredShots.length > 1) {
         if (e.key === "ArrowLeft") {
@@ -197,7 +251,7 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [zoomIndex, filteredShots.length, onClose]);
+  }, [zoomIndex, filteredShots.length]);
 
   // Build normalized log entries for either persistent app.log or live queue session log
   const displayedLogs = useMemo<LogEntry[]>(() => {
@@ -524,6 +578,7 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
             <div className="health-section-stack">
               {(!summary || summary.diagnostics.length === 0) &&
               (summary?.failed_images.length ?? 0) === 0 &&
+              (summary?.failed_jobs.length ?? 0) === 0 &&
               (summary?.problem_accounts.length ?? 0) === 0 &&
               (summary?.episode_issues.length ?? 0) === 0 &&
               (summary?.video_errors.length ?? 0) === 0 ? (
@@ -592,6 +647,11 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                                 {a.kind === "gemini" ? <GeminiIcon size={13} /> : <OpenAIIcon size={13} />}
                                 <strong>{a.name}</strong>
+                                {!a.enabled && (
+                                  <span className="pill" style={{ fontSize: 11 }}>
+                                    غیرفعال
+                                  </span>
+                                )}
                                 <span
                                   className={`pill ${
                                     a.status === "ok"
@@ -684,12 +744,71 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                     </div>
                   )}
 
+                  {/* Failed / Stuck Jobs Panel */}
+                  {summary && summary.failed_jobs.length > 0 && (
+                    <div className="health-panel">
+                      <div className="spread" style={{ marginBottom: 10 }}>
+                        <strong style={{ fontSize: 13.5 }}>
+                          جاب‌های ناموفق یا گیرکرده ({summary.issue_counts.failed_jobs + summary.issue_counts.stuck_jobs})
+                        </strong>
+                        <button
+                          type="button"
+                          className="sm primary"
+                          disabled={actionBusy !== null}
+                          onClick={() =>
+                            runAction("clear_jobs_panel", async () => {
+                              const r = await api.clearFailedJobs();
+                              onNotify(
+                                `پاکسازی انجام شد: ${r.deleted_failed} جاب ناموفق حذف و ${r.recovered_stuck} جاب گیرکرده بازیابی شد.`
+                              );
+                            })
+                          }
+                        >
+                          <Wrench size={12.5} /> پاکسازی و بازیابی صف
+                        </button>
+                      </div>
+                      <div className="health-item-list">
+                        {summary.failed_jobs.map((jb) => (
+                          <div key={jb.id} className="health-issue-row">
+                            <div className="health-issue-main">
+                              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                <strong className="mono">Job #{jb.id}</strong>
+                                <span className={`pill ${jb.state === "running" ? "bad" : "waiting"}`}>
+                                  {jb.state === "running" ? "گیرکرده (running)" : "ناموفق (failed)"}
+                                </span>
+                                {jb.episode_name && (
+                                  <span>
+                                    {jb.episode_name}
+                                    {jb.plan_number ? ` · پلان ${jb.plan_number}` : ""}
+                                  </span>
+                                )}
+                                <span className="muted" style={{ fontSize: 11.5 }}>
+                                  تلاش: {jb.attempts}
+                                </span>
+                                {jb.created_at && (
+                                  <span className="muted mono" style={{ fontSize: 11 }}>
+                                    {formatShortTime(jb.created_at)}
+                                  </span>
+                                )}
+                              </div>
+                              {jb.error && (
+                                <div className="health-err-text" dir="auto">
+                                  {jb.error}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Failed Images List with Single & Bulk Retry */}
                   {summary && summary.failed_images.length > 0 && (
                     <div className="health-panel">
                       <div className="spread" style={{ marginBottom: 10 }}>
                         <strong style={{ fontSize: 13.5 }}>
-                          تصاویر ناموفق / دارای خطا ({summary.issue_counts.failed_images})
+                          تصاویر ناموفق / دارای خطا ({summary.issue_counts.failed_images || summary.failed_images.length})
                         </strong>
                         {summary.issue_counts.failed_images > 0 && (
                           <button
@@ -715,6 +834,15 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                                 <strong>
                                   {im.episode_name} · پلان {im.plan_number}/{im.idx}
                                 </strong>
+                                {im.status !== "failed" && (
+                                  <span className="pill" style={{ fontSize: 11 }}>
+                                    {im.status === "pending"
+                                      ? "در انتظار تلاش مجدد"
+                                      : im.status === "running"
+                                      ? "در حال ساخت"
+                                      : im.status}
+                                  </span>
+                                )}
                                 <span
                                   className={`pill ${
                                     im.error_category.severity === "critical" ? "bad" : "waiting"
@@ -737,19 +865,21 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                                 {im.error}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              className="sm"
-                              disabled={actionBusy !== null}
-                              onClick={() =>
-                                runAction(`retry_img_${im.id}`, async () => {
-                                  await api.regenerateImage(im.id);
-                                  onNotify(`تصویر پلان ${im.plan_number}/${im.idx} در صف ساخت مجدد قرار گرفت.`);
-                                })
-                              }
-                            >
-                              <RotateCcw size={12.5} /> تلاش مجدد
-                            </button>
+                            {im.status !== "running" && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={actionBusy !== null}
+                                onClick={() =>
+                                  runAction(`retry_img_${im.id}`, async () => {
+                                    await api.regenerateImage(im.id);
+                                    onNotify(`تصویر پلان ${im.plan_number}/${im.idx} در صف ساخت مجدد قرار گرفت.`);
+                                  })
+                                }
+                              >
+                                <RotateCcw size={12.5} /> تلاش مجدد
+                              </button>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -787,6 +917,20 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                                 </div>
                               )}
                             </div>
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() =>
+                                runAction(`clear_ep_err_${ep.id}`, async () => {
+                                  await api.clearEpisodeErrors(ep.id);
+                                  onNotify(`خطاها و هشدارهای اپیزود «${ep.name}» پاک شد.`);
+                                })
+                              }
+                              title="پاک کردن خطا و هشدار ثبت‌شده این اپیزود"
+                            >
+                              <Trash2 size={12.5} /> پاک کردن خطا
+                            </button>
                           </div>
                         ))}
                         {summary.video_errors.map((v) => (
@@ -1044,7 +1188,7 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
                     className={logSource === "persistent" ? "active" : ""}
                     onClick={() => setLogSource("persistent")}
                   >
-                    لاگ دائمی ({persistentLogs.length})
+                    لاگ دائمی ({persistentLogTotal || persistentLogs.length})
                   </button>
                   <button
                     type="button"
@@ -1242,7 +1386,25 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
       </div>
 
       {activeShot && zoomIndex !== null && (
-        <div className="lightbox" onClick={() => setZoomIndex(null)}>
+        <div
+          className="lightbox health-lightbox"
+          onClick={(e) => {
+            e.stopPropagation();
+            setZoomIndex(null);
+          }}
+        >
+          <button
+            type="button"
+            className="lightbox-close"
+            onClick={(e) => {
+              e.stopPropagation();
+              setZoomIndex(null);
+            }}
+            title="بستن (Esc)"
+          >
+            <X size={18} />
+          </button>
+
           {filteredShots.length > 1 && (
             <>
               <button
@@ -1275,6 +1437,11 @@ export function HealthModal({ queue, onClose, onRefresh, onNotify }: Props) {
           <div className="health-lightbox-bar" onClick={(e) => e.stopPropagation()}>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
               <span className="pill bad">{activeShot.tag_label || "خطا"}</span>
+              {filteredShots.length > 1 && (
+                <span className="pill mono" style={{ fontSize: 11 }} dir="ltr">
+                  {zoomIndex + 1} / {filteredShots.length}
+                </span>
+              )}
               <span className="mono" style={{ fontSize: 12 }} dir="ltr">
                 {activeShot.name}
               </span>

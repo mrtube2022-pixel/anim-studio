@@ -340,6 +340,58 @@ class QueueRunner:
             )
         return len(affected) + recovered_eps
 
+    def active_job_ids(self) -> set[int]:
+        out: set[int] = set()
+        for w in self.workers.values():
+            if isinstance(w, dict) and w.get("job_id") is not None:
+                try:
+                    out.add(int(w["job_id"]))
+                except Exception:
+                    pass
+        return out
+
+    def recover_orphaned_running_jobs(self) -> int:
+        """Recover state='running' jobs that are NOT owned by any currently active worker."""
+        active_ids = sorted(self.active_job_ids())
+        if not active_ids and len(self.workers) > 0:
+            # Workers are active without job_id metadata (e.g. legacy mock); avoid touching running jobs.
+            return 0
+        affected_plans: set[tuple[int, int]] = set()
+        recovered_count = 0
+        with db._lock:
+            if active_ids:
+                ph = ",".join("?" for _ in active_ids)
+                stuck_jobs = db.q(
+                    f"SELECT j.id, j.image_id, i.plan_id, p.episode_id, i.status AS img_status "
+                    f"FROM jobs j LEFT JOIN images i ON i.id=j.image_id LEFT JOIN plans p ON p.id=i.plan_id "
+                    f"WHERE j.state='running' AND j.id NOT IN ({ph})",
+                    tuple(active_ids),
+                )
+            else:
+                stuck_jobs = db.q(
+                    "SELECT j.id, j.image_id, i.plan_id, p.episode_id, i.status AS img_status "
+                    "FROM jobs j LEFT JOIN images i ON i.id=j.image_id LEFT JOIN plans p ON p.id=i.plan_id "
+                    "WHERE j.state='running'"
+                )
+            for sj in stuck_jobs:
+                db.ex("UPDATE jobs SET state='queued', run_after=NULL WHERE id=?", (int(sj["id"]),))
+                if sj.get("image_id") is not None and sj.get("img_status") in ("running", "failed"):
+                    db.ex(
+                        "UPDATE images SET status='pending', error=NULL, updated_at=? WHERE id=?",
+                        (db.now(), int(sj["image_id"])),
+                    )
+                if sj.get("plan_id") is not None and sj.get("episode_id") is not None:
+                    affected_plans.add((int(sj["plan_id"]), int(sj["episode_id"])))
+                recovered_count += 1
+        for pid, eid in affected_plans:
+            try:
+                refresh_status(pid, eid, runner_inst=self)
+            except Exception:
+                pass
+        if recovered_count > 0:
+            self._log(f"بازیابی {recovered_count} جاب گیرکرده در صف.")
+        return recovered_count
+
     def has_inflight_qa(self, episode_id: int) -> bool:
         tasks = self._inflight_qa.get(int(episode_id))
         if not tasks:
@@ -382,18 +434,18 @@ class QueueRunner:
         return next(iter(self.workers.values()), None)
 
     def _log(self, m: str):
-        ts_line = f"{datetime.now():%H:%M:%S} {m}"
-        self.log.append(ts_line)
-        self.log = self.log[-200:]
+        clean_m = str(m or "")
         try:
             from .. import diag_log
 
-            lvl = "ERROR" if any(k in m for k in ("ناموفق", "خطا", "رد محتوایی")) else (
-                "WARN" if any(k in m for k in ("محدودیت", "CAPTCHA", "متوقف", "ریستارت خودکار", "نشت رنگ", "تشخیص رنگ")) else "INFO"
-            )
-            diag_log.append_log(m, level=lvl, source="queue")
+            clean_m = diag_log.redact_secrets(clean_m)
+            lvl = diag_log.infer_log_level(clean_m)
+            diag_log.append_log(clean_m, level=lvl, source="queue")
         except Exception:
             pass
+        ts_line = f"{datetime.now():%H:%M:%S} {clean_m}"
+        self.log.append(ts_line)
+        self.log = self.log[-200:]
 
     def is_account_busy(self, account_id: int) -> bool:
         return account_id in self._busy
@@ -778,7 +830,8 @@ class QueueRunner:
         db.ex("UPDATE images SET status='running', updated_at=? WHERE id=?", (db.now(), img["id"]))
         db.ex("UPDATE plans SET status='running' WHERE id=?", (plan["id"],))
         db.ex("UPDATE episodes SET status='running' WHERE id=? AND status!='running'", (ep["id"],))
-        info = {"worker": idx + 1, "episode": ep["name"], "episode_id": ep["id"],
+        info = {"worker": idx + 1, "job_id": job["id"], "image_id": img["id"],
+                "episode": ep["name"], "episode_id": ep["id"],
                 "project_id": pid, "project_name": proj["name"] if proj else "",
                 "plan": plan["number"], "image": img["idx"], "account": None}
         self.workers[idx] = info
@@ -1441,9 +1494,18 @@ def enqueue_regenerate(
     img = db.one("SELECT * FROM images WHERE id=?", (image_id,))
     if not img:
         raise ValueError("تصویر پیدا نشد")
-    if db.one("SELECT id FROM jobs WHERE image_id=? AND state IN ('queued','running')", (image_id,)):
+    existing_job = db.one("SELECT id, state FROM jobs WHERE image_id=? AND state IN ('queued','running')", (image_id,))
+    if existing_job:
+        if existing_job.get("state") == "running" and int(existing_job["id"]) not in runner.active_job_ids() and len(runner.workers) == 0:
+            db.ex("UPDATE jobs SET state='queued', run_after=NULL WHERE id=?", (int(existing_job["id"]),))
+        elif existing_job.get("state") == "running" and runner.active_job_ids() and int(existing_job["id"]) not in runner.active_job_ids():
+            db.ex("UPDATE jobs SET state='queued', run_after=NULL WHERE id=?", (int(existing_job["id"]),))
         if img.get("status") == "failed":
             db.ex("UPDATE images SET status='pending', error=NULL, updated_at=? WHERE id=?", (db.now(), image_id))
+            plan_sync = db.one("SELECT episode_id FROM plans WHERE id=?", (img["plan_id"],))
+            if plan_sync:
+                db.ex("UPDATE plans SET status='pending' WHERE id=? AND status='failed'", (img["plan_id"],))
+                db.ex("UPDATE episodes SET status='running' WHERE id=? AND status IN ('failed','stopped')", (plan_sync["episode_id"],))
         return ""
     plan = db.one("SELECT episode_id, number FROM plans WHERE id=?", (img["plan_id"],))
     continuity_ref = ""

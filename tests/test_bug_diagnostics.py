@@ -213,6 +213,7 @@ class BugDiagnosticsTests(unittest.TestCase):
         self.assertEqual(clear_res["deleted_failed"], 1)
         self.assertGreaterEqual(clear_res["recovered_stuck"], 1)
         self.assertEqual(db.one("SELECT COUNT(*) AS n FROM jobs WHERE state='failed'")["n"], 0)
+        self.assertEqual(db.one("SELECT status FROM images WHERE id=?", (img2,))["status"], "pending")
 
         # 4. /api/debug/reset_account/{aid} resets account status & 404s on missing id
         r_ok = client.post(f"/api/debug/reset_account/{a_bot}")
@@ -226,10 +227,10 @@ class BugDiagnosticsTests(unittest.TestCase):
         r_404 = client.post("/api/debug/reset_account/999999")
         self.assertEqual(r_404.status_code, 404)
 
-        # 5. /api/debug/retry_all_failed re-enqueues failed images
+        # 5. /api/debug/retry_all_failed re-enqueues remaining failed image (img2 was recovered in step 3)
         retry_res = client.post("/api/debug/retry_all_failed", json={"episode_id": ep_id}).json()
         self.assertTrue(retry_res["ok"])
-        self.assertEqual(retry_res["retried"], 2)
+        self.assertEqual(retry_res["retried"], 1)
         self.assertEqual(db.one("SELECT COUNT(*) AS n FROM images WHERE status='failed'")["n"], 0)
 
         # 6. /api/debug/backup_now creates backup

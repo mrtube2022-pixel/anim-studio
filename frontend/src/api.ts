@@ -489,6 +489,7 @@ export interface HealthInfo {
     failed_jobs: number;
     stuck_jobs: number;
     episode_errors: number;
+    video_errors?: number;
   };
   storage?: StorageInfo;
   log?: LogStats;
@@ -1064,6 +1065,8 @@ export const api = {
     }),
   resetDebugAccount: (aid: number) =>
     req<{ ok: boolean; account_id: number; name: string }>(`/api/debug/reset_account/${aid}`, { method: "POST" }),
+  clearEpisodeErrors: (eid: number) =>
+    req<{ ok: boolean; episode_id: number }>(`/api/debug/clear_episode_errors/${eid}`, { method: "POST" }),
   backupNow: () =>
     req<{ ok: boolean; path: string; latest_backup: { name: string; size: number; mtime: string } | null }>(
       "/api/debug/backup_now",

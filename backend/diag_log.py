@@ -23,18 +23,50 @@ _SECRET_SUBSTRS = ("key", "token", "secret", "password")
 
 _lock = threading.Lock()
 _logger: logging.Logger | None = None
+_LOG_STATS_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+_STORAGE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ENV_CACHE: dict[str, tuple[float, Any]] = {}
 
-# Inline secret redaction patterns (OpenAI, Gemini/Google, Bearer tokens, URL/JSON secrets)
+# Inline secret redaction patterns (OpenAI, Gemini/Google, Bearer tokens, URL/JSON/dict/header secrets)
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}"), "[REDACTED_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)([?&](?:api_?key|key|token|access_token|secret)=)[^&\s\"'<>]+"), r"\1[REDACTED]"),
     (
         re.compile(r'(?i)("(?:api_?key|authorization|token|secret|password)"\s*:\s*")[^"]+(")'),
         r"\1[REDACTED]\2",
     ),
+    (
+        re.compile(r"(?i)('(?:api_?key|authorization|token|secret|password)'\s*:\s*')[^']+(')"),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(r"(?i)\b(x-(?:goog-)?api-key\s*:\s*)[^\s,;\"'<>]+"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)(__Secure-next-auth\.session-token=)[^\s;,\"'<>]+"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)\b(Cookie\s*:\s*)[^\r\n]+"),
+        r"\1[REDACTED]",
+    ),
 )
+
+_HTTP_AUTH_CODE_RE = re.compile(r"(?<!\d)(?:401|403)(?!\d)")
+_HTTP_RATE_CODE_RE = re.compile(r"(?<!\d)429(?!\d)")
+_HTTP_NET_CODE_RE = re.compile(r"(?<!\d)(?:502|503|504)(?!\d)")
+_LOG_ERROR_RE = re.compile(
+    r"traceback|exception|ناموفق|رد محتوایی|خطا|(?<!\w)(?:error|failed|fatal|ref_clone_output|no_file_input|no_prompt_box|upload_stalled)(?!\w)|(?<!\d)(?:401|403|500|502|503|504)(?!\d)",
+    re.I,
+)
+_LOG_WARN_RE = re.compile(
+    r"محدودیت|متوقف|تایم‌اوت|ریستارت خودکار|نشت رنگ|تشخیص رنگ|تلاش مجدد|(?<!\w)(?:warn|warning|captcha|rate[_\s]?limit|cooldown|timeout|timed out|stalled)(?!\w)|(?<!\d)429(?!\d)",
+    re.I,
+)
+_LOG_BENIGN_ERROR_RE = re.compile(r"(?i)\b(?:0\s+errors?|errors?\s*[:=]\s*0|no\s+errors?|error\s*[:=]\s*none)\b")
 
 _LOG_LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+\[(?P<lvl>[A-Z]+)\]\s+(?:\[(?P<src>[^\]]+)\]\s+)?(?P<msg>.*)$"
@@ -89,6 +121,18 @@ def parse_screenshot_meta(name: str) -> dict[str, Any]:
     }
 
 
+def infer_log_level(message: str) -> str:
+    """Infer INFO / WARN / ERROR level for a freeform log line (Persian + English)."""
+    clean = str(message or "")
+    if not clean:
+        return "INFO"
+    if _LOG_ERROR_RE.search(clean) and not _LOG_BENIGN_ERROR_RE.search(clean):
+        return "ERROR"
+    if _LOG_WARN_RE.search(clean):
+        return "WARN"
+    return "INFO"
+
+
 def classify_error(err_text: str) -> dict[str, str]:
     """Classify an error string into a stable category, Persian label, severity, and fix hint."""
     low = str(err_text or "").lower()
@@ -99,14 +143,36 @@ def classify_error(err_text: str) -> dict[str, str]:
             "severity": "critical",
             "hint": "مرورگر اکانت را باز کنید و تایید امنیتی را انجام دهید.",
         }
-    if any(k in low for k in ("401", "403", "auth", "unauthorized", "invalid api key", "login", "ورود", "احراز هویت", "session")):
+    if _HTTP_AUTH_CODE_RE.search(low) or any(
+        k in low
+        for k in (
+            "auth_error",
+            "unauthorized",
+            "forbidden",
+            "invalid api key",
+            "incorrect api key",
+            "api key not valid",
+            "authentication",
+            "not logged in",
+            "login required",
+            "session expired",
+            "session_expired",
+            "invalid session",
+            "نیاز به ورود",
+            "ورود مجدد",
+            "احراز هویت",
+            "کلید api نامعتبر",
+        )
+    ):
         return {
             "code": "auth",
             "label": "خطای ورود / کلید API",
             "severity": "critical",
             "hint": "ورود مجدد به اکانت یا بررسی کلید API در تنظیمات لازم است.",
         }
-    if any(k in low for k in ("429", "rate limit", "rate_limit", "quota", "محدودیت", "cooldown", "limit reached", "too many")):
+    if _HTTP_RATE_CODE_RE.search(low) or any(
+        k in low for k in ("rate limit", "rate_limit", "quota", "محدودیت", "cooldown", "limit reached", "too many")
+    ):
         return {
             "code": "rate_limit",
             "label": "محدودیت سهمیه / نرخ",
@@ -141,7 +207,9 @@ def classify_error(err_text: str) -> dict[str, str]:
             "severity": "warning",
             "hint": "سرعت پاسخ سرور یا اینترنت کند بوده؛ می‌توانید زمان مجاز را در تنظیمات افزایش دهید.",
         }
-    if any(k in low for k in ("connection", "network", "dns", "socket", "502", "503", "504", "ssl", "proxy", "اتصال")):
+    if _HTTP_NET_CODE_RE.search(low) or any(
+        k in low for k in ("connection", "network", "dns", "socket", "ssl", "proxy", "اتصال")
+    ):
         return {
             "code": "network",
             "label": "خطای شبکه / اتصال",
@@ -199,32 +267,59 @@ def append_log(message: str, level: str = "INFO", source: str = "queue", *, forc
         pass
 
 
+def _tail_file_lines(path: Path, limit: int) -> list[str]:
+    if limit <= 0 or not path.is_file():
+        return []
+    size = path.stat().st_size
+    if size == 0:
+        return []
+    chunk_size = 65536
+    data = b""
+    with path.open("rb") as fh:
+        pos = size
+        while pos > 0 and data.count(b"\n") <= limit + 2:
+            step = min(chunk_size, pos)
+            pos -= step
+            fh.seek(pos)
+            data = fh.read(step) + data
+    text = data.decode("utf-8", errors="replace")
+    raw_lines = text.splitlines()
+    if pos > 0 and raw_lines:
+        raw_lines = raw_lines[1:]
+    return raw_lines[-limit:]
+
+
+def _log_rotation_files() -> list[Path]:
+    """Return [app.log, app.log.1, app.log.2, app.log.3] for existing files (newest first)."""
+    files: list[Path] = []
+    if LOG_FILE.is_file():
+        files.append(LOG_FILE)
+    for idx in range(1, 4):
+        rotated = LOG_FILE.with_name(f"{LOG_FILE.name}.{idx}")
+        if rotated.is_file():
+            files.append(rotated)
+    return files
+
+
 def tail_lines(limit: int = 200) -> list[str]:
-    """Return the last `limit` secret-redacted lines from data/logs/app.log efficiently."""
+    """Return the last `limit` secret-redacted lines from app.log (spanning rotated backups if needed)."""
     if limit <= 0:
         return []
     try:
-        if not LOG_FILE.is_file():
-            return []
-        size = LOG_FILE.stat().st_size
-        if size == 0:
-            return []
-        # Fast backward chunked read so large 2MB logs never need a full read into memory.
-        chunk_size = 65536
-        data = b""
-        with LOG_FILE.open("rb") as fh:
-            pos = size
-            while pos > 0 and data.count(b"\n") <= limit + 2:
-                step = min(chunk_size, pos)
-                pos -= step
-                fh.seek(pos)
-                data = fh.read(step) + data
-        text = data.decode("utf-8", errors="replace")
-        raw_lines = text.splitlines()
-        if pos > 0 and raw_lines:
-            # First line may be partial if we started mid-line.
-            raw_lines = raw_lines[1:]
-        return [redact_secrets(ln) for ln in raw_lines[-limit:]]
+        collected_chunks: list[list[str]] = []
+        remaining = limit
+        for path in _log_rotation_files():
+            if remaining <= 0:
+                break
+            chunk = _tail_file_lines(path, remaining)
+            if chunk:
+                collected_chunks.append(chunk)
+                remaining -= len(chunk)
+        # Re-assemble in chronological order (oldest rotated -> current app.log)
+        ordered: list[str] = []
+        for chunk in reversed(collected_chunks):
+            ordered.extend(chunk)
+        return [redact_secrets(ln) for ln in ordered[-limit:]]
     except Exception:
         return []
 
@@ -244,12 +339,9 @@ def parse_log_line(raw: str) -> dict[str, str]:
             "message": m.group("msg"),
             "raw": clean,
         }
-    lvl = "ERROR" if re.search(r"error|exception|traceback|خطا|ناموفق|رد محتوایی", clean, re.I) else (
-        "WARN" if re.search(r"warn|captcha|limit|محدودیت|متوقف|تایم‌اوت", clean, re.I) else "INFO"
-    )
     return {
         "timestamp": "",
-        "level": lvl,
+        "level": infer_log_level(clean),
         "source": "app",
         "message": clean,
         "raw": clean,
@@ -290,8 +382,8 @@ def read_log_entries(
 
 
 def clear_log() -> dict[str, Any]:
-    """Safely truncate data/logs/app.log (closing RotatingFileHandler on Windows first)."""
-    global _logger
+    """Safely truncate app.log and remove rotated backups (closing RotatingFileHandler on Windows first)."""
+    global _logger, _LOG_STATS_CACHE
     with _lock:
         removed_bytes = 0
         try:
@@ -305,46 +397,77 @@ def clear_log() -> dict[str, Any]:
                     _logger.removeHandler(h)
                 _logger = None
             if LOG_FILE.is_file():
-                removed_bytes = LOG_FILE.stat().st_size
+                removed_bytes += LOG_FILE.stat().st_size
                 LOG_FILE.write_text("", encoding="utf-8")
+            for idx in range(1, 4):
+                rotated = LOG_FILE.with_name(f"{LOG_FILE.name}.{idx}")
+                if rotated.is_file():
+                    removed_bytes += rotated.stat().st_size
+                    rotated.unlink(missing_ok=True)
+            _LOG_STATS_CACHE = None
             return {"ok": True, "cleared_bytes": removed_bytes}
         except Exception as e:
+            _LOG_STATS_CACHE = None
             return {"ok": False, "cleared_bytes": removed_bytes, "error": str(e)}
 
 
 def log_stats() -> dict[str, Any]:
-    """Return compact stats about app.log without reading excessive history."""
-    exists = LOG_FILE.is_file()
-    size_bytes = LOG_FILE.stat().st_size if exists else 0
+    """Return compact stats about app.log using mtime/size caching for fast polling."""
+    global _LOG_STATS_CACHE
+    files = _log_rotation_files()
+    sig: list[Any] = [str(LOG_FILE)]
+    total_size = 0
+    for p in files:
+        try:
+            st = p.stat()
+            sig.append((p.name, st.st_mtime_ns, st.st_size))
+            total_size += st.st_size
+        except OSError:
+            pass
+    cache_key = tuple(sig)
+    cached = _LOG_STATS_CACHE
+    if cached is not None and cached[0] == cache_key:
+        return dict(cached[1])
+
+    exists = bool(files)
     recent = read_log_entries(limit=300)
     err_cnt = sum(1 for r in recent if r["level"] == "ERROR")
     warn_cnt = sum(1 for r in recent if r["level"] == "WARN")
-    return {
+    result = {
         "exists": exists,
-        "size_bytes": size_bytes,
+        "size_bytes": total_size,
         "recent_total": len(recent),
         "recent_errors": err_cnt,
         "recent_warnings": warn_cnt,
     }
+    _LOG_STATS_CACHE = (cache_key, result)
+    return dict(result)
 
 
 def storage_stats(target_path: Path | None = None) -> dict[str, Any]:
-    """Return disk space info for DATA_DIR (or given path) without ever raising."""
+    """Return disk space info for DATA_DIR (or given path) with short TTL caching."""
     p = target_path or DATA_DIR
     try:
         probe = p if p.exists() else p.parent
+        key = str(probe)
+        now_ts = time.monotonic()
+        cached = _STORAGE_CACHE.get(key)
+        if cached is not None and (now_ts - cached[0]) < 15.0:
+            return dict(cached[1])
         usage = shutil.disk_usage(probe)
         total_gb = round(usage.total / (1024 ** 3), 2)
         free_gb = round(usage.free / (1024 ** 3), 2)
         used_pct = round((usage.used / usage.total) * 100, 1) if usage.total else 0.0
-        return {
-            "path": str(probe),
+        res = {
+            "path": key,
             "total_gb": total_gb,
             "free_gb": free_gb,
             "used_pct": used_pct,
             "low_space": free_gb < 2.0,
             "critical_space": free_gb < 0.5,
         }
+        _STORAGE_CACHE[key] = (now_ts, res)
+        return dict(res)
     except Exception:
         return {
             "path": str(p),
@@ -354,6 +477,74 @@ def storage_stats(target_path: Path | None = None) -> dict[str, Any]:
             "low_space": False,
             "critical_space": False,
         }
+
+
+def _cached_ffmpeg_ok() -> bool:
+    now_ts = time.monotonic()
+    cached = _ENV_CACHE.get("ffmpeg_ok")
+    if cached is not None and (now_ts - cached[0]) < 60.0:
+        return bool(cached[1])
+    ok = bool(shutil.which("ffmpeg"))
+    _ENV_CACHE["ffmpeg_ok"] = (now_ts, ok)
+    return ok
+
+
+def _cached_browser_executable(channel: str) -> str | None:
+    from .providers.web_provider import find_browser_executable
+
+    key = f"browser:{channel}"
+    now_ts = time.monotonic()
+    cached = _ENV_CACHE.get(key)
+    if cached is not None and (now_ts - cached[0]) < 60.0:
+        return cached[1]
+    exe = find_browser_executable(channel)
+    _ENV_CACHE[key] = (now_ts, exe)
+    return exe
+
+
+def _is_actively_limited(acct: dict[str, Any]) -> bool:
+    if str(acct.get("status") or "") != "limited":
+        return False
+    cu = acct.get("cooldown_until")
+    if not cu:
+        return True
+    try:
+        return datetime.fromisoformat(str(cu)) > datetime.now()
+    except Exception:
+        return True
+
+
+def _active_job_ids(runner_obj: Any) -> set[int]:
+    if runner_obj is None:
+        return set()
+    fn = getattr(runner_obj, "active_job_ids", None)
+    if callable(fn):
+        try:
+            return {int(x) for x in fn()}
+        except Exception:
+            pass
+    workers = getattr(runner_obj, "workers", {}) or {}
+    out: set[int] = set()
+    for w in workers.values():
+        if isinstance(w, dict) and w.get("job_id") is not None:
+            try:
+                out.add(int(w["job_id"]))
+            except Exception:
+                pass
+    return out
+
+
+def _stuck_running_jobs_where(runner_obj: Any) -> tuple[str, tuple[Any, ...]]:
+    """Return SQL predicate & params selecting orphaned state='running' jobs."""
+    active_ids = sorted(_active_job_ids(runner_obj))
+    if active_ids:
+        ph = ",".join("?" for _ in active_ids)
+        return f"(j.state='running' AND j.id NOT IN ({ph}))", tuple(active_ids)
+    # Fallback if workers exist without job_id metadata (e.g. test mocks)
+    workers = getattr(runner_obj, "workers", {}) or {} if runner_obj is not None else {}
+    if len(workers) > 0:
+        return "(0=1)", ()
+    return "(j.state='running')", ()
 
 
 def _sanitize_settings(settings: dict) -> dict:
@@ -367,33 +558,226 @@ def _sanitize_settings(settings: dict) -> dict:
     return out
 
 
+def _collect_core_metrics(
+    runner_obj: Any = None,
+    started_at: float | None = None,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for system metrics and exact DB issue counts used by /api/health & /api/debug/summary."""
+    from . import db
+    from .providers import account_pool as pool
+
+    settings = db.get_settings()
+    channel = str(settings.get("web_browser_channel", "chrome") or "chrome")
+    browser_exe = _cached_browser_executable(channel)
+    browser_ok = bool(browser_exe)
+    db_path = Path(db.DB_PATH)
+    db_ok = db_path.is_file()
+    db_size = db_path.stat().st_size if db_ok else 0
+    latest_bkp = db.latest_backup_info()
+    target_data_dir = Path(data_dir) if data_dir is not None else Path(DATA_DIR)
+    disk = storage_stats(target_data_dir)
+    lstats = log_stats()
+    ffmpeg_ok = _cached_ffmpeg_ok()
+    uptime_sec = max(0, int(time.time() - started_at)) if started_at else 0
+
+    accounts = pool.list_accounts()
+    enabled_accts = [a for a in accounts if int(a.get("enabled") or 0)]
+    active_bot_accts = [a for a in enabled_accts if a.get("status") == "bot_check"]
+    active_auth_accts = [a for a in enabled_accts if a.get("status") == "auth_error"]
+    active_limited_accts = [a for a in enabled_accts if _is_actively_limited(a)]
+    needs_browser = settings.get("provider") == "web" or any(a["kind"] == "web" for a in enabled_accts)
+
+    total_failed_images = int((db.one("SELECT COUNT(*) AS n FROM images WHERE status='failed'") or {}).get("n") or 0)
+    failed_jobs_count = int((db.one("SELECT COUNT(*) AS n FROM jobs WHERE state='failed'") or {}).get("n") or 0)
+    stuck_where, stuck_params = _stuck_running_jobs_where(runner_obj)
+    stuck_jobs_count = int(
+        (db.one(f"SELECT COUNT(*) AS n FROM jobs j WHERE {stuck_where}", stuck_params) or {}).get("n") or 0
+    )
+    episode_errors_count = int(
+        (
+            db.one(
+                "SELECT COUNT(*) AS n FROM episodes "
+                "WHERE (error IS NOT NULL AND error!='') "
+                "OR (warning IS NOT NULL AND warning!='') "
+                "OR (audio_align_error IS NOT NULL AND audio_align_error!='')"
+            )
+            or {}
+        ).get("n")
+        or 0
+    )
+    video_errors_count = int(
+        (
+            db.one(
+                "SELECT COUNT(*) AS n FROM plan_videos "
+                "WHERE status='failed' OR (error IS NOT NULL AND error!='')"
+            )
+            or {}
+        ).get("n")
+        or 0
+    )
+
+    q_state = getattr(runner_obj, "state", "idle") if runner_obj is not None else "idle"
+    q_msg = redact_secrets(str(getattr(runner_obj, "message", "") or "")) if runner_obj is not None else ""
+    blocked_id = getattr(runner_obj, "blocked_account_id", None) if runner_obj is not None else None
+    blocked_name = getattr(runner_obj, "blocked_account_name", None) if runner_obj is not None else None
+    workers_count = len(getattr(runner_obj, "workers", {}) or {}) if runner_obj is not None else 0
+
+    critical_cnt = (
+        (0 if db_ok else 1)
+        + (1 if disk.get("critical_space") else 0)
+        + (1 if (needs_browser and not browser_ok) else 0)
+        + (1 if (q_state == "paused" and blocked_id) else 0)
+        + len(active_bot_accts)
+        + len(active_auth_accts)
+        + (1 if stuck_jobs_count > 0 else 0)
+    )
+    warning_cnt = (
+        (1 if (disk.get("low_space") and not disk.get("critical_space")) else 0)
+        + (1 if (q_state == "paused" and not blocked_id) else 0)
+        + (1 if len(active_limited_accts) > 0 else 0)
+        + (1 if total_failed_images > 0 else 0)
+        + (1 if (failed_jobs_count > 0 and stuck_jobs_count == 0) else 0)
+        + (1 if episode_errors_count > 0 else 0)
+        + (1 if video_errors_count > 0 else 0)
+    )
+    info_cnt = 1 if not latest_bkp else 0
+    health_status = "critical" if critical_cnt > 0 else ("warning" if warning_cnt > 0 else "ok")
+
+    return {
+        "settings": settings,
+        "channel": channel,
+        "browser_exe": browser_exe,
+        "browser_ok": browser_ok,
+        "needs_browser": needs_browser,
+        "db_ok": db_ok,
+        "db_size": db_size,
+        "latest_bkp": latest_bkp,
+        "disk": disk,
+        "lstats": lstats,
+        "ffmpeg_ok": ffmpeg_ok,
+        "uptime_sec": uptime_sec,
+        "accounts": accounts,
+        "enabled_accts": enabled_accts,
+        "active_bot_accts": active_bot_accts,
+        "active_auth_accts": active_auth_accts,
+        "active_limited_accts": active_limited_accts,
+        "total_failed_images": total_failed_images,
+        "failed_jobs_count": failed_jobs_count,
+        "stuck_jobs_count": stuck_jobs_count,
+        "stuck_where": stuck_where,
+        "stuck_params": stuck_params,
+        "episode_errors_count": episode_errors_count,
+        "video_errors_count": video_errors_count,
+        "q_state": q_state,
+        "q_msg": q_msg,
+        "blocked_id": blocked_id,
+        "blocked_name": blocked_name,
+        "workers_count": workers_count,
+        "critical_cnt": critical_cnt,
+        "warning_cnt": warning_cnt,
+        "info_cnt": info_cnt,
+        "health_status": health_status,
+    }
+
+
+def build_health_payload(
+    runner_obj: Any = None,
+    started_at: float | None = None,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build the /api/health payload using the exact same canonical counts as /api/debug/summary."""
+    from . import db
+
+    target_data_dir = Path(data_dir) if data_dir is not None else Path(DATA_DIR)
+    core = _collect_core_metrics(runner_obj, started_at=started_at, data_dir=target_data_dir)
+    dbg_dir = target_data_dir / "debug"
+    dbg_count = sum(1 for _ in dbg_dir.glob("*.png")) if dbg_dir.exists() else 0
+    accounts = core["accounts"]
+    return {
+        "ok": True,
+        "status": core["health_status"],
+        "db": {
+            "ok": core["db_ok"],
+            "path": str(db.DB_PATH),
+            "size_bytes": core["db_size"],
+            "latest_backup": core["latest_bkp"],
+        },
+        "browser": {
+            "channel": core["channel"],
+            "executable": core["browser_exe"],
+            "ok": core["browser_ok"],
+        },
+        "accounts": {
+            "total": len(accounts),
+            "enabled": len(core["enabled_accts"]),
+            "web_logged_in": sum(1 for a in accounts if a["kind"] == "web" and a.get("logged_in")),
+            "limited": len(core["active_limited_accts"]),
+            "auth_error": len(core["active_auth_accts"]),
+            "bot_check": len(core["active_bot_accts"]),
+        },
+        "queue": {
+            "state": core["q_state"],
+            "workers": core["workers_count"],
+            "blocked_account_id": core["blocked_id"],
+            "blocked_account_name": core["blocked_name"],
+        },
+        "issues": {
+            "critical": core["critical_cnt"],
+            "warning": core["warning_cnt"],
+            "total": core["critical_cnt"] + core["warning_cnt"],
+            "failed_images": core["total_failed_images"],
+            "failed_jobs": core["failed_jobs_count"],
+            "stuck_jobs": core["stuck_jobs_count"],
+            "episode_errors": core["episode_errors_count"],
+            "video_errors": core["video_errors_count"],
+        },
+        "storage": core["disk"],
+        "log": core["lstats"],
+        "ffmpeg_ok": core["ffmpeg_ok"],
+        "uptime_sec": core["uptime_sec"],
+        "debug_screenshots": dbg_count,
+        "checked_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None = None) -> dict[str, Any]:
     """Build a structured, actionable diagnostic & bug-triage payload for the live UI."""
     from . import db
     from .providers import account_pool as pool
-    from .providers.web_provider import find_browser_executable
 
-    settings = db.get_settings()
-    channel = str(settings.get("web_browser_channel", "chrome") or "chrome")
-    browser_exe = find_browser_executable(channel)
-    browser_ok = bool(browser_exe)
-    db_path = Path(DB_PATH)
-    db_ok = db_path.is_file()
-    db_size = db_path.stat().st_size if db_ok else 0
-    latest_bkp = db.latest_backup_info()
-    disk = storage_stats(DATA_DIR)
-    lstats = log_stats()
-    ffmpeg_ok = bool(shutil.which("ffmpeg"))
-    uptime_sec = max(0, int(time.time() - started_at)) if started_at else 0
+    core = _collect_core_metrics(runner_obj, started_at=started_at)
+    channel = core["channel"]
+    browser_exe = core["browser_exe"]
+    browser_ok = core["browser_ok"]
+    db_ok = core["db_ok"]
+    db_size = core["db_size"]
+    latest_bkp = core["latest_bkp"]
+    disk = core["disk"]
+    lstats = core["lstats"]
+    ffmpeg_ok = core["ffmpeg_ok"]
+    uptime_sec = core["uptime_sec"]
+    accounts = core["accounts"]
+    total_failed_images = core["total_failed_images"]
+    failed_jobs_count = core["failed_jobs_count"]
+    stuck_jobs_count = core["stuck_jobs_count"]
+    episode_errors_count = core["episode_errors_count"]
+    video_errors_count = core["video_errors_count"]
+    q_state = core["q_state"]
+    q_msg = core["q_msg"]
+    blocked_id = core["blocked_id"]
+    blocked_name = core["blocked_name"]
 
-    accounts = pool.list_accounts()
     problem_accounts: list[dict[str, Any]] = []
     for a in accounts:
-        status = str(a.get("status") or "ok")
+        raw_status = str(a.get("status") or "ok")
+        effective_status = "ok" if (raw_status == "limited" and not _is_actively_limited(a)) else raw_status
         last_err = redact_secrets(str(a.get("last_error") or "")).strip()
         fails = int(a.get("fail_count") or 0)
-        if status != "ok" or last_err or fails > 0:
-            err_cat = classify_error(last_err or status)
+        if effective_status != "ok" or last_err or fails > 0:
+            err_cat = classify_error(last_err or effective_status)
             problem_accounts.append(
                 {
                     "id": a["id"],
@@ -402,10 +786,10 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
                     "email": a.get("email") or "",
                     "enabled": int(a.get("enabled") or 0),
                     "logged_in": int(a.get("logged_in") or 0),
-                    "status": status,
+                    "status": effective_status,
                     "health_score": pool.account_health_score(a),
                     "fail_count": fails,
-                    "cooldown_until": a.get("cooldown_until"),
+                    "cooldown_until": a.get("cooldown_until") if effective_status == "limited" else None,
                     "last_error": last_err,
                     "error_category": err_cat,
                 }
@@ -424,7 +808,7 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
         "LEFT JOIN projects pr ON pr.id=e.project_id "
         "LEFT JOIN accounts a ON a.id=i.account_id "
         "WHERE i.status='failed' OR (i.error IS NOT NULL AND i.error!='') "
-        "ORDER BY i.id DESC LIMIT 50"
+        "ORDER BY CASE WHEN i.status='failed' THEN 0 ELSE 1 END, i.id DESC LIMIT 50"
     )
     failed_images: list[dict[str, Any]] = []
     for im in failed_images_raw:
@@ -449,9 +833,6 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
                 "error_category": classify_error(clean_err),
             }
         )
-
-    total_failed_images_row = db.one("SELECT COUNT(*) AS n FROM images WHERE status='failed'")
-    total_failed_images = int((total_failed_images_row or {}).get("n") or 0)
 
     episode_issues_raw = db.q(
         "SELECT e.id, e.project_id, e.name, e.status, e.workflow_stage, "
@@ -481,7 +862,8 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             }
         )
 
-    active_worker_count = len(getattr(runner_obj, "workers", {}) or {}) if runner_obj is not None else 0
+    stuck_where = core["stuck_where"]
+    stuck_params = core["stuck_params"]
     failed_jobs_raw = db.q(
         "SELECT j.id, j.image_id, j.state, j.attempts, j.priority, j.run_after, j.created_at, j.error, "
         "p.number AS plan_number, p.episode_id, e.name AS episode_name "
@@ -489,18 +871,12 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
         "LEFT JOIN images i ON i.id=j.image_id "
         "LEFT JOIN plans p ON p.id=i.plan_id "
         "LEFT JOIN episodes e ON e.id=p.episode_id "
-        "WHERE j.state='failed' OR (j.state='running' AND ?=0) "
-        "ORDER BY j.id DESC LIMIT 30",
-        (active_worker_count,),
+        f"WHERE j.state='failed' OR {stuck_where} "
+        "ORDER BY CASE WHEN j.state='running' THEN 0 ELSE 1 END, j.id DESC LIMIT 30",
+        stuck_params,
     )
     failed_jobs: list[dict[str, Any]] = []
-    stuck_jobs_count = 0
-    failed_jobs_count = 0
     for jb in failed_jobs_raw:
-        if jb["state"] == "running":
-            stuck_jobs_count += 1
-        elif jb["state"] == "failed":
-            failed_jobs_count += 1
         failed_jobs.append(
             {
                 "id": jb["id"],
@@ -539,7 +915,7 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
         for v in video_errors_raw
     ]
 
-    # Build smart, prioritized diagnostic triage cards
+    # Build smart, prioritized diagnostic triage cards (1-to-1 with _collect_core_metrics counts)
     diagnostics: list[dict[str, Any]] = []
 
     if not db_ok:
@@ -568,8 +944,7 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             }
         )
 
-    needs_browser = settings.get("provider") == "web" or any(a["kind"] == "web" and a["enabled"] for a in accounts)
-    if needs_browser and not browser_ok:
+    if core["needs_browser"] and not browser_ok:
         diagnostics.append(
             {
                 "id": "browser_missing",
@@ -582,10 +957,6 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             }
         )
 
-    q_state = getattr(runner_obj, "state", "idle") if runner_obj is not None else "idle"
-    q_msg = redact_secrets(str(getattr(runner_obj, "message", "") or "")) if runner_obj is not None else ""
-    blocked_id = getattr(runner_obj, "blocked_account_id", None) if runner_obj is not None else None
-    blocked_name = getattr(runner_obj, "blocked_account_name", None) if runner_obj is not None else None
     if q_state == "paused":
         diagnostics.append(
             {
@@ -600,9 +971,10 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             }
         )
 
-    bot_accts = [a for a in problem_accounts if a["status"] == "bot_check"]
-    auth_accts = [a for a in problem_accounts if a["status"] == "auth_error"]
-    limited_accts = [a for a in problem_accounts if a["status"] == "limited"]
+    # Only enabled accounts emit active critical/warning diagnostics
+    bot_accts = [a for a in problem_accounts if a["enabled"] and a["status"] == "bot_check"]
+    auth_accts = [a for a in problem_accounts if a["enabled"] and a["status"] == "auth_error"]
+    limited_accts = [a for a in problem_accounts if a["enabled"] and a["status"] == "limited"]
 
     for a in bot_accts:
         diagnostics.append(
@@ -649,11 +1021,11 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
         )
 
     if total_failed_images > 0:
-        # Summarize top failure reason
         reason_counts: dict[str, int] = {}
         for im in failed_images:
-            lbl = im["error_category"]["label"]
-            reason_counts[lbl] = reason_counts.get(lbl, 0) + 1
+            if im["status"] == "failed":
+                lbl = im["error_category"]["label"]
+                reason_counts[lbl] = reason_counts.get(lbl, 0) + 1
         top_reason = max(reason_counts.items(), key=lambda kv: kv[1])[0] if reason_counts else "خطای اجرا"
         diagnostics.append(
             {
@@ -687,31 +1059,31 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             }
         )
 
-    if episode_issues:
+    if episode_errors_count > 0:
         diagnostics.append(
             {
                 "id": "episode_issues",
                 "severity": "warning",
                 "category": "episode",
-                "title": f"{len(episode_issues)} اپیزود دارای خطا یا هشدار ثبت‌شده است",
+                "title": f"{episode_errors_count} اپیزود دارای خطا یا هشدار ثبت‌شده است",
                 "detail": "جزئیات خطای دکوپاژ، همگام‌سازی صدا یا هشدار اپیزودها در بخش پایین نمایش داده شده است.",
                 "action": None,
                 "action_label": "",
-                "count": len(episode_issues),
+                "count": episode_errors_count,
             }
         )
 
-    if video_errors:
+    if video_errors_count > 0:
         diagnostics.append(
             {
                 "id": "video_errors",
                 "severity": "warning",
                 "category": "video",
-                "title": f"{len(video_errors)} خطا در تولید ویدیو ثبت شده است",
-                "detail": video_errors[0]["error"] or "تولید برخی ویدیوهای مرحله ۵ ناموفق بوده است.",
+                "title": f"{video_errors_count} خطا در تولید ویدیو ثبت شده است",
+                "detail": (video_errors[0]["error"] if video_errors else "") or "تولید برخی ویدیوهای مرحله ۵ ناموفق بوده است.",
                 "action": None,
                 "action_label": "",
-                "count": len(video_errors),
+                "count": video_errors_count,
             }
         )
 
@@ -728,10 +1100,10 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             }
         )
 
-    critical_cnt = sum(1 for d in diagnostics if d["severity"] == "critical")
-    warning_cnt = sum(1 for d in diagnostics if d["severity"] == "warning")
-    info_cnt = sum(1 for d in diagnostics if d["severity"] == "info")
-    health_status = "critical" if critical_cnt > 0 else ("warning" if warning_cnt > 0 else "ok")
+    critical_cnt = core["critical_cnt"]
+    warning_cnt = core["warning_cnt"]
+    info_cnt = core["info_cnt"]
+    health_status = core["health_status"]
 
     # Compact, secret-free bug report ready for clipboard copy
     compact_lines = [
@@ -768,8 +1140,8 @@ def build_diagnostics_summary(runner_obj: Any = None, started_at: float | None =
             "failed_jobs": failed_jobs_count,
             "stuck_jobs": stuck_jobs_count,
             "problem_accounts": len(problem_accounts),
-            "episode_errors": len(episode_issues),
-            "video_errors": len(video_errors),
+            "episode_errors": episode_errors_count,
+            "video_errors": video_errors_count,
         },
         "diagnostics": diagnostics,
         "failed_images": failed_images,
@@ -804,13 +1176,13 @@ def build_diagnostic_report(include_log_tail: int = 500) -> str:
     lines.append(f"=== ANIM STUDIO DIAGNOSTIC REPORT ({datetime.now().isoformat(timespec='seconds')}) ===")
     lines.append(f"OS: {platform.platform()} | Python: {sys.version.split()[0]}")
     try:
-        from .providers.web_provider import find_browser_executable
-
-        lines.append(f"Browser: {find_browser_executable('chrome') or 'NOT_FOUND'}")
+        settings_raw = db.get_settings()
+        channel = str(settings_raw.get("web_browser_channel", "chrome") or "chrome")
+        lines.append(f"Browser({channel}): {_cached_browser_executable(channel) or 'NOT_FOUND'}")
     except Exception:
         pass
     disk = storage_stats(DATA_DIR)
-    lines.append(f"Disk: {disk['free_gb']} GB free / {disk['total_gb']} GB total ({disk['used_pct']}% used) | FFmpeg: {'OK' if shutil.which('ffmpeg') else 'MISSING'}")
+    lines.append(f"Disk: {disk['free_gb']} GB free / {disk['total_gb']} GB total ({disk['used_pct']}% used) | FFmpeg: {'OK' if _cached_ffmpeg_ok() else 'MISSING'}")
 
     try:
         s = _sanitize_settings(db.get_settings())
